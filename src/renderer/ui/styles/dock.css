@@ -90,11 +90,13 @@
 }
 
 .tabstrip {
-  display: grid;
-  /* 标签够多时只有第一列滚动。末列把可拖动的空白留在新建按钮之后。 */
-  grid-template-columns: minmax(0, max-content) max-content 1fr;
+  --tab-gap: 4px;
+  --tab-add-size: 25px;
+  display: flex;
+  /* 标签最大宽度由整条栏决定，标签列可以按截断后的宽度收紧。 */
+  container-type: inline-size;
   align-items: center;
-  gap: 4px;
+  gap: var(--tab-gap);
   height: 34px;
   padding: 0 6px;
   background:
@@ -128,7 +130,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: min(200px, 100%);
+  max-width: min(200px, calc(100cqi - var(--tab-add-size) - var(--tab-gap)));
   min-width: 0;
   align-self: stretch;
   padding: 0 6px 0 9px;
@@ -247,8 +249,8 @@
 }
 
 .tab-add {
-  width: 25px;
-  height: 25px;
+  width: var(--tab-add-size);
+  height: var(--tab-add-size);
   padding: 0;
   justify-content: center;
   background: transparent;

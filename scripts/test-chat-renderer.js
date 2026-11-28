@@ -267,7 +267,7 @@ async function run() {
   await delay(50);
   assert.equal(await execute("Boolean(document.querySelector('.msg-user-edit'))"), false);
 
-  // 引用提供上下文，只有本次输入的文字可以点名收件人。
+  // 重发历史消息时，暂存引用继续留给下一条新消息。
   await execute('window.__attachQuotes()');
   await delay(80);
   const remount = async (expected) => {
@@ -277,15 +277,8 @@ async function run() {
   };
   await remount(1);
   await execute(`document.querySelector('[data-msg-id="user-1"] button[title="重新发送"]').click()`);
-  const [, sentText, , mentionOffset] = await execute('window.__sent');
-  assert.match(sentText, /另一条引文 @预设:「coder」/);
-  assert.match(sentText, /> 引用 @部门:「设计部」/);
-  assert.equal(sentText.slice(mentionOffset), '请逐步检查并给出结论。');
-  assert.equal(sentText.split('另一条引文 @预设:「coder」').length - 1, 1);
-  await remount(2);
-  await execute(`document.querySelector('[data-msg-id="user-1"] button[title="重新发送"]').click()`);
-  const [, nextText] = await execute('window.__sent');
-  assert.equal(nextText, '请逐步检查并给出结论。', '已发送的引文不能在下次切回标签时复活');
+  assert.equal((await execute('window.__sent'))[1], '请逐步检查并给出结论。');
+  assert.equal(await execute('document.querySelectorAll(".composer .quote-badge").length'), 2);
 
   const until = async (label, check) => {
     for (let i = 0; i < 70; i++) {
@@ -304,6 +297,20 @@ async function run() {
     await until('提交按钮 ' + kind, () => execute('!!document.querySelector(' + JSON.stringify(button + ':not(:disabled)') + ')'));
     await execute('document.querySelector(' + JSON.stringify(button) + ').click()');
   };
+
+  // 引用只作为上下文，点名范围从本次输入起算。
+  await running(false);
+  await editDraft('带上刚才的引用');
+  await pressSubmit('.primary');
+  await until('新消息带上暂存引文', () => execute('window.__sent?.[1].endsWith("带上刚才的引用")'));
+  const [, sentText, , mentionOffset] = await execute('window.__sent');
+  assert.match(sentText, /另一条引文 @预设:「coder」/);
+  assert.match(sentText, /> 引用 @部门:「设计部」/);
+  assert.equal(sentText.slice(mentionOffset), '带上刚才的引用');
+  assert.equal(sentText.split('另一条引文 @预设:「coder」').length - 1, 1);
+  await remount(2);
+  assert.equal(await execute('document.querySelectorAll(".composer .quote-badge").length'), 0,
+    '已发送的引文不能在下次切回标签时复活');
 
   await running(false);
   await editDraft('旧回执普通正文');

@@ -121,11 +121,13 @@ module.exports = {
 
     const quietMs = Math.max(500, Math.min(10000, Number(api.param('quietMs', PARAMS.quietMs.default)) || 1500));
     const el = safeRequire('electron');
-    const root = el && el.app && typeof el.app.getAppPath === 'function' ? el.app.getAppPath() : '';
-    if (!root) {
+    // 品牌启动壳的 app 路径指向壳本身，构建和窗口仍使用启动器传入的源码目录。
+    const appPath = el?.app?.getAppPath?.();
+    if (!appPath) {
       api.log(t('拿不到应用目录（不在 Electron 里？），不盯界面源码了'));
       return;
     }
+    const root = path.resolve(process.env.ENSOUL_SOURCE_ROOT || appPath);
 
     let timer = null;
     let building = false;

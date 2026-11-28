@@ -34,7 +34,7 @@ import { t } from '../core/i18n';
 import { workspaceNow } from '../core/useWorkspace';
 import { annotGen, openAnnot, waitAnnot } from '../panel/chat/annot-drop';
 import { imeOwnsKey } from '../panel/chat/imeKeys';
-import { activePanelId } from './active-panel';
+import { activePanelId, focusedPanelId } from './active-panel';
 import { collect, composeMarks, remeasure, type BandRect, type Box, type Candidate } from './marker';
 
 /** 一条已经编上号的标记 */
@@ -46,6 +46,26 @@ interface Mark {
 
 /** 拖出这么小的一下当"单击"，不是框选 —— 免得手抖就清掉刚框好的一片 */
 const CLICK_SLOP = 6;
+const COMPOSER_INPUT = '.composer > textarea';
+
+function composerPanelId(field: Element | null): string {
+  if (!field?.isConnected || !field.getClientRects().length || getComputedStyle(field).visibility !== 'visible') return '';
+  return focusedPanelId(field);
+}
+
+/** 文件、预览和工具面板也能被标记。接收方必须是本窗里仍然打开的对话。 */
+function findReceiver(marks: Mark[], lastInput: Element | null): Element | null {
+  const available = [...document.querySelectorAll(COMPOSER_INPUT)]
+    .map(field => ({ field, id: composerPanelId(field) }))
+    .filter(({ id }) => id && annotGen(id));
+  const active = activePanelId();
+  const preferred = available.find(({ id }) => id === active) ?? available.find(({ field }) => field === lastInput);
+  if (preferred) return preferred.field;
+  const marked = new Set(marks.map(({ el }) => focusedPanelId(el)));
+  const inMarkedPanels = available.filter(({ id }) => marked.has(id));
+  if (inMarkedPanels.length === 1) return inMarkedPanels[0].field;
+  return available.length === 1 ? available[0].field : null;
+}
 
 function normRect(x1: number, y1: number, x2: number, y2: number): BandRect {
   return {
@@ -97,6 +117,7 @@ export function MarkerLayer() {
 
   // 标记层的按钮也会接收键盘焦点，保留这次标记期间用户最后编辑的输入框。
   const receiver = useRef<Element | null>(null);
+  const lastInput = useRef<Element | null>(null);
   const armedRef = useRef(armed);
   armedRef.current = armed;
   const altRef = useRef(false);
@@ -122,14 +143,10 @@ export function MarkerLayer() {
     if (pending.current) return;
     const list = marksRef.current.filter(mark => mark.el.isConnected);
     if (!list.length) return;
-    const field = receiver.current;
-    const target = field
-      ? field.closest<HTMLElement>('.panel-surface[data-panel-id]')?.dataset.panelId
-      : activePanelId() ||
-        candsRef.current.map(c => c.el.closest('[data-panel-id]')?.getAttribute('data-panel-id')).find(Boolean);
-    const generation = target ? annotGen(target) : 0;
-    const fieldAvailable = () => !field || (field.isConnected && !field.closest('[inert]'));
-    if (!target || !generation || !fieldAvailable()) {
+    const field = receiver.current ?? findReceiver(list, lastInput.current);
+    const target = composerPanelId(field);
+    const generation = annotGen(target);
+    if (!target || !generation) {
       setNote(t('原输入框不可用。打开要接收引用的面板后再试。'));
       return;
     }
@@ -144,7 +161,7 @@ export function MarkerLayer() {
       // 先截图，标记层仍显示编号和选区。
       const [file, root] = await Promise.all([captureMarks(list), repo]);
       if (pending.current !== operation) return;
-      if (annotGen(target) !== generation || !fieldAvailable()) {
+      if (annotGen(target) !== generation || composerPanelId(field) !== target) {
         setNote(t('截图时输入框已切换，本次未插入。'));
         return;
       }
@@ -190,11 +207,10 @@ export function MarkerLayer() {
    * 送到菜单栏去，keydown 不一定轮得到这里；而指针事件上的 altKey 是同一刻的真值。
    */
   useEffect(() => {
-    const rememberComposer = (el: EventTarget | null) => {
-      if (el instanceof Element && el.matches('.composer > textarea')) receiver.current = el;
-    };
     const onFocus = (e: FocusEvent) => {
-      if (armedRef.current) rememberComposer(e.target);
+      if (!(e.target instanceof Element) || !e.target.matches(COMPOSER_INPUT)) return;
+      lastInput.current = e.target;
+      if (armedRef.current) receiver.current = e.target;
     };
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
@@ -225,7 +241,8 @@ export function MarkerLayer() {
       if (e.altKey) {
         e.preventDefault();
         e.stopPropagation();
-        rememberComposer(document.activeElement);
+        const input = document.activeElement;
+        if (input?.matches(COMPOSER_INPUT)) receiver.current = input;
         setArmed(true);
         setNote('');
         dragging.current = { x: e.clientX, y: e.clientY };

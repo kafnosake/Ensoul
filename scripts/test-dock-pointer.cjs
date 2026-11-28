@@ -36,15 +36,20 @@ function mockApi() {
     componentRefs: ['cmp', 'cmp2'].map(id => ({ id, name: id, pinned: true, kind: 'text' })),
     floating: [{ id: 'float', root: tabs('float-tabs', ['a', 'b']) }],
     panels: Object.fromEntries(['a', 'b', 'c', 'd'].map(id => [id, {
-      id, kind: id === 'c' ? 'editor' : 'text', title: 'Panel ' + id, status: 'idle', look: {},
-      spec: { body: id === 'c' ? 'code' : 'text', text: id, actions: [], fields: [] },
+      id, kind: id === 'd' ? 'chat' : id === 'c' ? 'editor' : 'text', title: 'Panel ' + id, status: 'idle', look: {},
+      chat: [],
+      draft: id === 'd' ? '保留草稿' : undefined,
+      spec: { body: id === 'd' ? 'messages' : id === 'c' ? 'code' : 'text', text: id, actions: [], fields: [] },
     }])),
   };
-  let onWorkspaceState;
+  const workspaceListeners = new Set();
+  const broadcastWorkspace = () => {
+    for (const callback of workspaceListeners) callback(structuredClone(workspace));
+  };
   const methods = {
     workspace: {
       get: async () => structuredClone(workspace),
-      onState: callback => { onWorkspaceState = callback; return () => {}; },
+      onState(callback) { workspaceListeners.add(callback); return () => workspaceListeners.delete(callback); },
     },
     panel: {
       close: async id => {
@@ -54,7 +59,7 @@ function mockApi() {
             const group = location.hash ? workspace.floating[0].root : main.children[0];
             group.panels = group.panels.filter(panelId => panelId !== id);
             if (group.active === id) group.active = group.panels[0] ?? null;
-            onWorkspaceState?.(structuredClone(workspace));
+            broadcastWorkspace();
           };
           if (reply.holdLayout) window.commitCloseLayout = commit;
           else commit();
@@ -65,17 +70,22 @@ function mockApi() {
         ipcRenderer.send('operation', 'panel.activate', [id]);
         const group = location.hash ? workspace.floating[0].root : main.children[0];
         group.active = id;
-        onWorkspaceState?.(structuredClone(workspace));
+        broadcastWorkspace();
         return true;
       },
     },
-    ui: { getZoom: async () => 1 },
+    chat: {
+      running: async () => [], askState: async () => ({ ask: null }), liveState: async () => null,
+      getRejectedDrafts: async () => [],
+    },
+    ui: { getZoom: async () => 1, captureRect: async () => ({ ok: false }) },
     window: { probeCursor: () => ipcRenderer.invoke('probe') },
     components: { list: async () => workspace.componentRefs },
   };
   const namespace = group => new Proxy(methods[group] || {}, {
     get(obj, key) {
       if (obj[key]) return obj[key];
+      if (group === 'chat' && ['claimDraftMedia', 'setDraftMedia', 'getDraftReads'].includes(key)) return undefined;
       if (String(key).startsWith('on')) return () => () => {};
       return (...args) => {
         if (['dock', 'panel', 'window', 'components'].includes(group)) {
@@ -91,6 +101,10 @@ function mockApi() {
   });
   localStorage.setItem('ensoul_show_monitor', 'false');
   localStorage.setItem('ensoul_show_right_rail', 'false');
+  window.patchFixturePanel = (id, patch) => {
+    Object.assign(workspace.panels[id], patch);
+    broadcastWorkspace();
+  };
   window.nextFrame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   window.point = (selector) => {
     const el = document.querySelector(selector);
@@ -131,6 +145,7 @@ async function runElectron() {
     const window = new BrowserWindow({ show: false, width: 1000, height: 650, webPreferences: {
       offscreen: true, backgroundThrottling: false, nodeIntegration: true, contextIsolation: false,
     } });
+    window.webContents.on('console-message', event => { if (event.level === 'error') console.error(event.message); });
     await window.loadFile(path.join(__dirname, 'index.html'), { hash });
     const execute = source => window.webContents.executeJavaScript(source);
     const devtools = window.webContents.debugger;
@@ -144,9 +159,12 @@ async function runElectron() {
       await devtools.sendCommand('Input.dispatchKeyEvent', { ...params, type: 'keyUp' });
     };
     execute.type = text => devtools.sendCommand('Input.insertText', { text });
+    execute.mouse = (type, x, y, options = {}) => devtools.sendCommand(
+      'Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, ...options },
+    );
     execute.click = async (x, y) => {
       for (const type of ['mousePressed', 'mouseReleased']) {
-        await devtools.sendCommand('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+        await execute.mouse(type, x, y);
       }
     };
     for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -161,6 +179,89 @@ async function runElectron() {
     ({ url }, reply) => reply({ cancel: !/^(file|data):/.test(url) }));
   const main = await open('');
   const float = await open('floating');
+  const waitFor = async (label, condition) => {
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const result = await condition();
+      if (result) return result;
+      await delay(15);
+    }
+    throw new Error(label);
+  };
+
+  const addGap = (execute, groupId) => execute(`(() => {
+    const group = document.querySelector('[data-tab-id="${groupId}"]');
+    return group.querySelector('.tab-add').getBoundingClientRect().left
+      - [...group.querySelectorAll('.tabs .tab')].at(-1).getBoundingClientRect().right;
+  })()`);
+  for (const [execute, groupId] of [[main, 'main-right'], [main, 'main-left'], [float, 'float-tabs']]) {
+    const gap = await addGap(execute, groupId);
+    assert.ok(gap >= 0 && gap <= 8, `新建按钮应紧贴末尾标签：${groupId} 相距 ${gap}px`);
+  }
+  await main('patchFixturePanel("c", { title: "需要省略的长标签".repeat(30) })');
+  await waitFor('长标签没有更新', () => main('document.querySelector("[data-panel-id=c] .tab-title").textContent.startsWith("需要省略")'));
+  const longGap = await addGap(main, 'main-right');
+  await main('patchFixturePanel("c", { title: "Panel c" }); nextFrame()');
+
+  // 靠近按钮上沿按下，停一拍再抬手。位置偏移会把抬手送到背景上。
+  const reveal = '.right-rail-reveal';
+  const before = await main('document.querySelector("' + reveal + '").getBoundingClientRect().toJSON()');
+  const x = before.right - 6;
+  const y = before.top + 4;
+  await main.mouse('mouseMoved', x, y, { button: 'none' });
+  await main.mouse('mousePressed', x, y, { buttons: 1 });
+  await delay(180);
+  const pressedY = await main('document.querySelector("' + reveal + '").getBoundingClientRect().top');
+  await main.mouse('mouseReleased', x, y);
+  await main('nextFrame()');
+  const railOpened = await main('!!document.querySelector(".ebchat")');
+  if (railOpened) {
+    await main.click(...await main('point(".ebchat-x")'));
+    await waitFor('右栏收起后应恢复展开按钮', () => main('!!document.querySelector("' + reveal + '")'));
+    assert.equal(await main('document.querySelector("' + reveal + '").getBoundingClientRect().top'), before.top);
+  }
+
+  // 当前选中的是没有对话的文件面板。Alt 引用应当进入本窗口唯一可用的对话。
+  const source = '.tab[data-panel-id=c] .tab-select';
+  const destination = '.panel-surface[data-panel-id=d] .composer';
+  await waitFor('聊天输入框未挂载', () => main('!!document.querySelector(' + JSON.stringify(destination + ' textarea') + ')'))
+    .catch(async error => { throw new Error(error.message + ': ' + await main('document.querySelector("[data-tab-id=main-bottom] .tabs-body").innerHTML.slice(0, 1200)')); });
+  const markFileTab = async () => {
+    await main('document.querySelector(' + JSON.stringify(source) + ').focus()');
+    const box = await main('document.querySelector(' + JSON.stringify(source) + ').getBoundingClientRect().toJSON()');
+    await main.mouse('mousePressed', box.left - 1, box.top, { buttons: 1, modifiers: 1 });
+    await main.mouse('mouseMoved', box.right + 1, box.bottom, { buttons: 1, modifiers: 1 });
+    await main.mouse('mouseReleased', box.right + 1, box.bottom, { modifiers: 1 });
+    const [markX, markY] = await waitFor('Alt 拖选没有产生候选框', () => main(
+      `document.querySelector('.ensoul-mark-box') && point('.ensoul-mark-box')`,
+    ));
+    await main.click(markX, markY);
+    await waitFor('没能勾选标签作为引用', () => main('!!document.querySelector(".ensoul-mark-num")'));
+    await main.click(...await main('point(".ensoul-mark-btn.is-primary")'));
+    await main('nextFrame()');
+  };
+  await markFileTab();
+  const marker = await main(`({
+    quote: document.querySelector(${JSON.stringify(destination + ' .quote-badge-text')})?.title || '',
+    draft: document.querySelector(${JSON.stringify(destination + ' textarea')}).value,
+    status: document.querySelector('.ensoul-mark-hint')?.textContent || '',
+  })`);
+  console.log('操作回归', JSON.stringify({ longGap, rightRailButtonShift: pressedY - before.top, railOpened, marker }));
+  assert.ok(longGap >= 0 && longGap <= 8, '截断长标题后，新建按钮仍应紧邻该标签');
+  assert.ok(Math.abs(pressedY - before.top) < 1, '按住右栏展开按钮时位置应固定');
+  assert.equal(railOpened, true, '点击按钮边缘也能展开右栏');
+  assert.match(marker.quote, /Panel c/, marker.status || '引用应进入唯一可用的对话');
+  assert.equal(marker.draft, '保留草稿', '插入引用保留输入框原有内容');
+  const sibling = '.panel-surface[data-panel-id=a] .composer';
+  const fieldOf = selector => 'document.querySelector(' + JSON.stringify(selector + ' textarea') + ')';
+  const quotesIn = selector => 'document.querySelectorAll(' + JSON.stringify(selector + ' .quote-badge') + ').length';
+  await main('patchFixturePanel("a", { look: { showChat: true } })');
+  await waitFor('第二个聊天输入框未挂载', () => main('!!' + fieldOf(sibling)));
+  await main(fieldOf(sibling) + '.focus()');
+  await markFileTab();
+  assert.equal(await main(quotesIn(sibling)), 1, '两个输入框可用时使用最近编辑的对话');
+  assert.equal(await main(quotesIn(destination)), 1, '另一块对话的草稿不会收到这次引用');
+  await main('patchFixturePanel("a", { look: {} }); nextFrame()');
+
   const measure = async (execute, sequence) => {
     operations.length = 0;
     await execute(`(async () => {
@@ -268,8 +369,9 @@ async function runElectron() {
       host + ' 的方向键能浏览同一组的其他标题');
     assert.deepEqual(panelActions(), [], host + ' 的方向键只移动焦点');
     assert.equal(await execute('document.querySelector(".tab.is-on").dataset.panelId'), 'a');
-    assert.equal(await execute('getComputedStyle(document.activeElement).outlineStyle'), 'solid',
-      host + ' 的键盘焦点有可见轮廓');
+    assert.equal(await execute(`document.activeElement.matches(':focus-visible') &&
+      getComputedStyle(document.activeElement, '::after').borderBottomWidth === '2px'`), true,
+      host + ' 的键盘焦点有可见的下划线');
     await execute.press('Enter', 'Enter', 13);
     await execute('nextFrame()');
     assert.deepEqual(panelActions(), [{ name: 'panel.activate', args: ['b'] }], host + ' 的 Enter 只切换一次');
@@ -288,14 +390,6 @@ async function runElectron() {
     await execute('nextFrame()');
     assert.deepEqual(panelActions(), [{ name: 'panel.activate', args: ['b'] }], host + ' 的鼠标点击只切换一次');
   }
-  const waitFor = async (label, condition) => {
-    for (let attempt = 0; attempt < 80; attempt += 1) {
-      const result = await condition();
-      if (result) return result;
-      await delay(15);
-    }
-    throw new Error(label);
-  };
   const selector = id => '.tab[data-panel-id=' + id + ']';
   const closeButton = id => selector(id) + ' .tab-x';
   const textBox = '[data-tab-id=main-right] textarea.body-code';
@@ -370,7 +464,7 @@ async function run() {
   await Promise.all([
     fs.writeFile(path.join(box, 'mock.js'), source),
     fs.writeFile(path.join(box, 'main.cjs'), '(' + runElectron.toString() + ')().catch(error => { console.error(error); require("electron").app.exit(1); });'),
-    fs.writeFile(path.join(box, 'index.html'), '<link rel="stylesheet" href="bundle.css"><div id="root"></div><script src="mock.js"></script><script src="bundle.js"></script>'),
+    fs.writeFile(path.join(box, 'index.html'), '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="bundle.css"><div id="root"></div><script src="mock.js"></script><script src="bundle.js"></script>'),
   ]);
   const name = process.platform === 'win32' ? 'electron.exe' : process.platform === 'darwin'
     ? 'Electron.app/Contents/MacOS/Electron' : 'electron';

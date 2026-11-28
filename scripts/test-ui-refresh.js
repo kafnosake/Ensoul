@@ -10,6 +10,7 @@ const vm = require('node:vm');
 const filename = path.resolve(__dirname, '../plugins/ui-refresh/index.js');
 const source = fs.readFileSync(filename, 'utf8');
 const fixtureRoot = path.resolve(__dirname, '..', 'ui-refresh-in-memory');
+const brandedApp = path.join(fixtureRoot, '.electron', 'brand', 'resources', 'app');
 const renderer = pathToFileURL(path.join(fixtureRoot, 'dist', 'renderer', 'index.html')).href;
 const appUrl = (mode = 'main') => renderer + '?mode=' + mode;
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -34,7 +35,7 @@ function windowAt(url, state = 'ready') {
   return target;
 }
 
-function fixture(t, windows) {
+function fixture(t, windows, branded = false) {
   const watchers = new Map();
   const intervals = new Set();
   const timeouts = new Set();
@@ -47,16 +48,16 @@ function fixture(t, windows) {
   const module = { exports: {} };
   vm.runInNewContext(source, {
     module,
-    process: { platform: process.platform },
+    process: { platform: process.platform, env: branded ? { ENSOUL_SOURCE_ROOT: fixtureRoot } : {} },
     t: (value) => value,
     URL,
     require(name) {
       if (name === 'electron') return {
-        app: { getAppPath: () => fixtureRoot },
+        app: { getAppPath: () => branded ? brandedApp : fixtureRoot },
         BrowserWindow: { getAllWindows: () => windows },
       };
       if (name === 'fs') return {
-        existsSync: () => true,
+        existsSync: directory => !directory.startsWith(brandedApp + path.sep),
         watch(directory, _, listener) {
           watchers.set(directory, listener);
           return { close() { watchers.delete(directory); } };
@@ -89,7 +90,7 @@ function fixture(t, windows) {
     setRunning: (value) => { running = value; },
     duringBuild: (fn) => { onBuild = fn; },
     async edit() {
-      watchers.get(path.join(fixtureRoot, 'src', 'renderer'))('change', 'test.tsx');
+      watchers.get(path.join(fixtureRoot, 'src', 'renderer'))?.('change', 'test.tsx');
       for (const callback of [...timeouts]) { timeouts.delete(callback); callback(); }
       await flush();
     },
@@ -137,6 +138,16 @@ test('only the current Ensoul renderer can refresh and an editing window retries
   assert.equal(host.statuses.at(-1).reloaded, 2);
   assert.equal(host.intervals.size, 0);
   assert.equal(host.builds(), 1);
+});
+
+test('the branded launcher watches and refreshes the source checkout', async (t) => {
+  const sourceWindow = windowAt(appUrl());
+  const wrapperWindow = windowAt(pathToFileURL(path.join(brandedApp, 'dist', 'renderer', 'index.html')).href + '?mode=main');
+  const host = fixture(t, [sourceWindow, wrapperWindow], true);
+  await host.edit();
+  assert.equal(host.builds(), 1, 'editing the source must trigger a renderer build');
+  assert.equal(sourceWindow.reloads, 1);
+  assert.equal(wrapperWindow.checks, 0);
 });
 
 test('a task started during build still holds refresh until it finishes', async (t) => {

@@ -1188,11 +1188,12 @@
 .right-rail-reveal {
   position: absolute;
   right: 0;
-  top: 50%;
-  transform: translateY(-50%);
+  inset-block: 0;
+  margin-block: auto;
   z-index: 40;
-  width: 14px;
+  width: 18px;
   height: 56px;
+  justify-content: center;
   padding: 0;
   border: 1px solid var(--line);
   border-right: none;
@@ -1205,7 +1206,10 @@
 }
 
 .right-rail-reveal:hover {
-  width: 18px;
   color: var(--text);
   background: var(--card-2);
+}
+
+.right-rail-reveal:active {
+  transform: none;
 }
