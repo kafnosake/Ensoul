@@ -1,4 +1,5 @@
 import { t } from './i18n';
+import type { FileVersion } from './file-version';
 /**
  * CSP（Clip Studio Paint）那套可停靠面板系统的数据模型。
  *
@@ -27,17 +28,59 @@ export type PanelKind = string;
  * 四种工作模式 —— 会话框上方那四格。**只改提示词，不改工具表**（见 chat-core 的 WORK_MODE_RULES）。
  *
  * 为什么工具表不跟着切：① 工具表摆在请求最前面，它一变这块面板的 KV 缓存全废；
- * ② 「问答」模式本身就写着「用户要求时可以查看文件和 web search」—— 工具从表里删了，
+ * ② 「问答」模式允许用户明确要求时查看工作区文件，工具从表里删了，
  * 那句话当场兑现不了。（模式之间工具目录保持一致，就是为了这个。）
+ *
+ * **创造**（`create`，原先那格"推测"）：工具表照旧不变，但它把**工作面**从工作区挪到
+ * 这份软件自己身上 —— 见 chat-core 的 modeSection 与 fsapi 的 setCreativeSource。
+ * 改名留了迁移：老面板里存着的 `mode: 'guess'` 在读盘时归一成 `create`（store 的 load）。
  */
-export type PanelMode = 'auto' | 'guess' | 'chat' | 'exec';
+export type PanelMode = 'auto' | 'create' | 'chat' | 'exec';
+
+/**
+ * 四档的**权限层级** —— 数字越大权限越高。全软件只有这一份，别处不许再手写一份。
+ *
+ *   0 问答  只出话，不出手 —— 读都要用户点名，写/跑一律硬拦
+ *   1 执行  只做被点名的那件事 —— 工作区内可写，但**不许启停进程、不许装依赖**
+ *   2 自主  工作区满权（规划、并行、装依赖、启停项目），但工作面**不出工作区**
+ *   3 创造  自我改进：工作面 = 工作区 + 这份软件自己的源码树（见 fsapi 的 isCreative）
+ *
+ * 两件事它**不包含**（正交、只能用户自己在界面点）：
+ *   · 完全权限（`Panel.fullAccess`，任意路径）—— 连创造档也不自带；
+ *   · 重启 ensoul 自己 —— 即便创造档，也必须用户点头（见 plugins/restart-approval）。
+ *
+ * 门禁在 agent.ts 的 workModeGate 里按这张表判（工具执行入口，硬的）；
+ * 提示词那一侧是 chat-core.ts 的 modeSection（软的那一层）。
+ */
+export const MODE_TIER: Record<PanelMode, number> = {
+  chat: 0,
+  exec: 1,
+  auto: 2,
+  create: 3,
+};
+
+/** 档位的显示名（犯错的提示里要能说出"这一档叫什么"）—— 跟 WORK_MODES 里那四个名字同一份词 */
+export const MODE_NAME: Record<PanelMode, string> = {
+  chat: t('问答'),
+  exec: t('执行'),
+  auto: t('自主'),
+  create: t('创造'),
+};
+
+/** 某一档的一句话定位 —— 提权卡片、拒绝提示都照这一份说，不许另编 */
+export const MODE_LABEL: Record<PanelMode, string> = {
+  chat: t('只出话：默认不读文件、不跑工具'),
+  exec: t('只做被点名的事：工作区内可写，不启停进程、不装依赖'),
+  auto: t('工作区满权：自己判断自己拍板，但不出工作区'),
+  create: t('自我改进：工作面含 ensoul 自己的源码树'),
+};
 
 /** 四格的顺序、名字、一句话说明 —— 界面按这个顺序画，别处不许再手写一份 */
-export const WORK_MODES: { id: PanelMode; name: string; desc: string }[] = [
-  { id: 'auto', name: t('自主'), desc: t('自己判断自己拍板：能做的直接做完') },
-  { id: 'guess', name: t('推测'), desc: t('只了解与推理，按可能性排列，不动手') },
-  { id: 'chat', name: t('问答'), desc: t('闲聊，默认不读文件不跑工具') },
-  { id: 'exec', name: t('执行'), desc: t('按给定要求执行，不发散、不提方案') },
+export const WORK_MODES: { id: PanelMode; name: string; desc: string; tier: number }[] = [
+  { id: 'auto', name: t('自主'), desc: MODE_LABEL.auto, tier: MODE_TIER.auto },
+  { id: 'create', name: t('创造'), desc: MODE_LABEL.create, tier: MODE_TIER.create },
+  { id: 'chat', name: t('问答'), desc: MODE_LABEL.chat, tier: MODE_TIER.chat },
+  { id: 'exec', name: t('执行'), desc: MODE_LABEL.exec, tier: MODE_TIER.exec },
 ];
 
 /**
@@ -54,7 +97,7 @@ export const BUILTIN_KINDS = ['chat', 'files', 'editor', 'table', 'form', 'web']
  * 是不是**组件** —— 判据有两条，缺一不可：**面板上有组件声明**（`Panel.component`），
  * 而且它**不是员工工作面**（`Panel.noWorkspacePrompt`）。
  *
- * **类型不算数**：表格、番茄钟、网页面板没声明就还是普通面板，关上一样落进「历史会话」；
+ * **类型不算数**：表格等面板没声明就还是普通面板，关上一样落进「历史会话」；
  * 声明过的那块，家就在**组件库**（设置 → 组件）—— 关不关都在里面，只有用户点删除才会没。
  * 分家的两处按它走：关闭面板时回存、组件库里列条目。
  * "进没进顶上那条收纳区"是**另一件事**，看 `pinned` —— 声明不等于钉住。
@@ -71,6 +114,22 @@ export const BUILTIN_KINDS = ['chat', 'files', 'editor', 'table', 'form', 'web']
 export function isComponentPanel(p: { component?: string; noWorkspacePrompt?: boolean }): boolean {
   if (p.noWorkspacePrompt) return false;
   return !!(p.component && p.component.trim());
+}
+
+/**
+ * 是不是**派生会话** —— 别的面板派出来干活的那块隐藏会话（见 `Panel.derivedFrom`）。
+ *
+ * 判据两条，认新也认旧：
+ *   · 有 `derivedFrom`（新的写法，subagent / night-shift 建面板时都带上了）；
+ *   · `origin` 是个面板 id（老档案只有这一格 —— 那时 origin 本该写 'user'/'ai'，
+ *     写成一串 `panel-xxx` 就是派生会话留下的唯一记号）。
+ *
+ * 该判据仅供关闭归档和历史列表使用。识别为派生会话时省略通用历史，
+ * 仍保留原文件。
+ */
+export function isDerivedPanel(p: { derivedFrom?: string; origin?: string }): boolean {
+  if (typeof p.derivedFrom === 'string' && p.derivedFrom.trim()) return true;
+  return typeof p.origin === 'string' && p.origin.startsWith('panel-');
 }
 
 
@@ -99,6 +158,16 @@ export interface LiveTask {
   percent?: number | null;
   /** 过程预览图（磁盘绝对路径）—— 有就摆在容器里，就是生成中那张草稿 */
   preview?: string;
+  /**
+   * 这一行属于哪一轮跑动（= 那一轮助手消息的 id）。
+   *
+   * 为什么非得写上：写这一行的是**插件自己的定时器**（见 plugins/comfyui 的 liveBeats：
+   * 模块级、每 2 秒一次），而清它的是核心的 liveClear(panelId) —— 两边互不知道对方。
+   * 于是清完两秒，那条行又被贴回来，秒数照它自己的起点一路涨，看上去就是个死进程
+   * 赖在那儿，其实那一轮早结束了。核心凭这个 id 认主：这一轮已经收场（进了收场名单）
+   * 就拒写，插件的泵收到 false 自己收线。
+   */
+  runId?: string;
 }
 
 /**
@@ -119,11 +188,26 @@ export interface RetryView {
   delayMs: number;
 }
 
+/**
+ * 一条视频附件：**磁盘路径 + 首帧封面**。
+ *
+ * 为什么要单开一个类型、不塞进 images：`<img>` 解不了视频 —— 侧栏缩略图、
+ * 看图浮层、引用那些只认图的地方一碰到它就出裂框。分开存，各处各认各的。
+ *
+ * poster 是首帧封面（send_video 用 ffmpeg 抽的）：对话里先看见**画面**，不是文件名。
+ */
+export interface ChatVideo {
+  path: string;
+  poster?: string;
+}
+
 /** 一次推给界面的"此刻进行中的东西"—— 整份快照，不是增量（就这么点数据） */
 export interface LiveView {
   tasks: LiveTask[];
   /** 这一轮已经送进对话的图（磁盘路径） */
   images: string[];
+  /** 这一轮已经送进对话的视频（这一轮还没结束，消息还没定型，得先看得见） */
+  videos?: ChatVideo[];
   /** 此刻在不在重连（null = 没有） */
   retry?: RetryView | null;
 }
@@ -132,6 +216,8 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system' | 'tool';
   content: string;
+  /** 用户输入在正文中的起点，前面的卡片和引用不参与点名。 */
+  mentionOffset?: number;
   /** 每次模型回复的边界；content 继续保留累计正文。 */
   responses?: ChatResponse[];
   displayContent?: string;
@@ -152,6 +238,16 @@ export interface ChatMessage {
    * 截图塞进 workspace.json 会让这个文件越滚越大，读一次全量 JSON 就卡一次。
    */
   images?: string[];
+  /**
+   * 这条消息带的**视频**（磁盘路径 + 可选首帧封面）。
+   *
+   * 为什么不塞进 images：`<img>` 解不了视频 —— 侧栏缩略图、看图浮层、引用那些
+   * 只认图的地方一碰到它就出裂框。分开存，各处各认各的。
+   *
+   * poster 是 send_video 用 ffmpeg 抽出来的首帧：对话里先看见**画面**，
+   * 而不是一行文件名。抽不出来就不给，那时用浏览器自己解的首帧。
+   */
+  videos?: ChatVideo[];
   /** 这条回复的账：用量、速度、用时、动了哪些文件、评分、花了多少钱 */
   stats?: ChatStats;
   /**
@@ -184,12 +280,8 @@ export interface ChatMessage {
    */
   steer?: boolean;
   /**
-   * **进历史、不上屏**的一条用户消息 —— 插件注入的机器触发语（"某某交活了，接着办"）。
-   *
-   * 为什么不干脆不进对话：模型干完活回头一看，得知道**自己为什么跑这一轮**。
-   * 历史里没有它，下一轮就是一段"它自己忽然动起来"的空白。
-   * 那为什么不干脆显示：那不是人说的话 —— 用户没说过，凭什么在他的对话里冒充"我"。
-   * 所以两样都要：进历史（模型看得见）、不上屏（用户看不见）。
+   * 插件注入的内部事件。保留在模型历史中作为本轮触发依据，
+   * 渲染层不将它显示成用户发言。
    */
   silent?: boolean;
   /**
@@ -215,6 +307,27 @@ export interface ChatMessage {
    * 留在本轮消息里的只有**系统时间那一行** —— 它是唯一真的每轮都变的东西。
    */
   ctx?: boolean;
+  /**
+   * 这句话里 `@` 到的那几个**要派活的那一路**（部门 / 分身预设，输入框里挑的，
+   * 见 renderer/panel/MentionPicker.tsx）。
+   *
+   * 值是 `kind:id`（`dept:example` / `preset:researcher`）—— 名字会改、id 不会。
+   * 界面靠它把 `@部门:「名字」` 画成一枚"这活交给谁"的徽章（见 Message.tsx）。
+   *
+   * `#` 引用面板（`mentions`），`@` 指定委派目标（`assignees`）。
+   */
+  assignees?: string[];
+  /**
+   * 这句话里 `#` 到的**面板 id**（输入框里挑的那几块，见 renderer/panel/MentionPicker.tsx）。
+   *
+   * 只存 id，不存状态：状态（标题、规格、最近几句）每轮都在变，存进历史就是一份
+   * 会过期的快照 —— 模型下一轮读到的应该是**当时**那块的样子，那份事实每次现算，
+   * 拼在发给它的那一份输入里（见 index.ts 的 panelMentionBlock）。
+   *
+   * 界面拿它做什么：把 `#面板:「标题」` 从正文里剥出来、画成一枚引用徽章
+   * （见 renderer/panel/chat/Message.tsx）。徽章上点一下能跳过去看那块面板。
+   */
+  mentions?: string[];
   /**
    * **这一轮真正发给模型的那段开场正文**（可能比 content 长）。
    *
@@ -286,6 +399,18 @@ export interface ChatRunningState {
 }
 
 /**
+ * 「这个会话开跑 / 跑完」的广播。
+ *
+ * `runId` 是这次跑动的身份（助手那条消息的 id）：界面靠它对齐"我点插话的时候，
+ * 等的是哪一轮"。收尾时为空串 —— 空 = 现在没有任何一轮可插。
+ */
+export interface ChatRunningEvent {
+  panelId: string;
+  running: boolean;
+  runId?: string;
+}
+
+/**
  * 一条**还没发出去**的话：用户趁它在跑的时候敲的那句。
  *
  * 两种去处，语义完全不同：
@@ -302,10 +427,19 @@ export interface ChatRunningState {
 export interface OutboxItem {
   id: string;
   text: string;
+  /** 拼接引用后仍只从用户输入中识别收件人。 */
+  mentionOffset?: number;
   images?: string[];
   at: number;
   taskId?: string;
   taskWorkspace?: string;
+  /**
+   * 这条插话是奔着**哪一轮**去的（那一轮的助手消息 id）。
+   *
+   * 只有插话盒子里的条目带它：队列里的条目还没有目标（轮到它时才算）。
+   * 界面拿它做两件事 —— 插话条上标"等这一轮读"，以及换轮之后认出过期条目。
+   */
+  run?: string;
 }
 
 export type TaskStatus = 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed' | 'interrupted';
@@ -401,9 +535,18 @@ export interface ChatStats {
   /** 输入里没命中的那部分（按非命中价算钱）—— 等于 tokensIn - cacheHit */
   cacheMiss?: number;
   /**
+   * 这一轮**断了几次请求前缀** —— 由 prefix-guard 实测（见 src/main/prefix-guard.ts）。
+   *
+   * 断一次 = 从断点往后的整段历史按全价重读一次。它比命中率更直接：
+   * 命中率会被"这轮本来就很短"稀释，而次数是硬证据。稳态应当为 0。
+   */
+  prefixBreaks?: number;
+  /** 这些断点一共白读了多少 token（估算，口径同上下文占用面板） */
+  brokenTokens?: number;
+  /**
    * 这一轮是哪个模型（`provider::model`，就是会话区那个选择器的值）。
    *
-   * 为什么要记下来：钱是按**模型**算的（各家价不同、还有免费模型），
+   * 为什么要记下来：钱是按**模型**算的（各模型的定价可以不同，也可以留空），
    * 而一条账里只有三个 token 数时分不出它是哪一笔 —— 光看 `price` 也不行，
    * 单价是当时那一刻的快照，事后换过模型就对不回名字了。
    * 旧记录里没有这个字段，当空串看。
@@ -436,6 +579,13 @@ export interface PanelSpec {
   actions: { id: string; label: string; prompt: string }[];
   fields: { key: string; label: string; type: 'text' | 'number' | 'bool' }[];
   text: string;
+  /**
+   * 走 PTC（模型写 run_code 代码调工具）的开关。
+   *
+   * 默认走原生工具调用。PTC 让模型额外生成一层调用代码，
+   * 因此会增加输出 token 和历史体积。
+   * 想开回去：面板 `spec.ptcMode = true`，或启动前设环境变量 `ENSOUL_PTC=1`。
+   */
   ptcMode?: boolean;
 }
 
@@ -590,6 +740,38 @@ export interface PanelRevision {
   note: string;
 }
 
+/**
+ * 右边缘那一栏里的一页。
+ *
+ * 三种页共用一个形状：看一个文件 / 开一个网页 / 一棵目录树。
+ * 为什么不做成三个字段：页签要能混排（用户会把它们拖来拖去、关一个开一个），
+ * 分字段存就得每次自己拼顺序，早晚出错。
+ */
+export interface SideTab {
+  /** 页 id（只在 sideTabs 里唯一，不是面板 id） */
+  id: string;
+  kind: 'file' | 'browser' | 'files' | 'terminal' | 'panel';
+  /** kind = 'file'：看的哪个文件（绝对路径） */
+  file?: string;
+  /** kind = 'browser'：网页当前地址 */
+  url?: string;
+  /**
+   * kind = 'panel'：把哪一块面板画在这一栏里（面板 id）。
+   *
+   * 用于从当前面板查看子代理等后台会话，保持停靠布局。
+   */
+  panel?: string;
+  /**
+   * kind = 'panel'：页签上写什么字。
+   *
+   * 为什么要存它：嵌入的那块面板**天生是 hidden 的**，它的标题不进广播
+   * （见 store.publicState），界面这边拿不到 —— 于是页签以前只能写死一个「分身」，
+   * 派了三件活就是三个一模一样的「分身」。建页签的那一方知道它是谁，顺手写下来。
+   * 老页签没有这个字段，SideDock 会去问一次 `panel:body` 补上。
+   */
+  label?: string;
+}
+
 export interface Panel {
   id: string;
   title: string;
@@ -613,18 +795,40 @@ export interface Panel {
   pinned?: boolean;
   /** 正在编辑的文件（相对工作区根）—— 只有文本面板会用 */
   file?: string;
+  /**
+   * 打开这个文件时**磁盘上那一版的标识**（编辑器条件写入的基线）。
+   *
+   * 为什么存在面板上、而不是只活在组件里：面板是持久化的，重启之后草稿还在 ——
+   * 那时内存里那份"打开时版本"已经没了，保存就会退化成无条件覆盖（正是要防的）。
+   * 所以它跟着面板一起存；保存成功后由主进程写回新版本，读盘时自然对齐。
+   */
+  fileVersion?: FileVersion;
+  /** 主进程广播时根据文件基线判断，供编辑器重挂时恢复未保存状态。 */
+  fileDirty?: boolean;
   look: PanelLook;
   spec: PanelSpec;
   /** 工作情况（点点的颜色）；没写过当 idle 看 —— 老面板不用补数据 */
   status?: PanelStatus;
   /**
-   * 会话列的宽度（px）—— 会话区左右那两条几乎看不见的边拖出来的结果
-   * （见 `src/renderer/panel/chat/useSessionWidth.ts`）。
+   * **还没结算的派生任务有几件** —— 这块面板自己派出去、此刻还在跑的那些。
    *
-   * 为什么存在面板上：宽度是**这个面板**的会话区有多宽，重启一次、换台机器都该还在。
-   * 它**不是**便签的东西 —— 便签是右边缘那条宽度为 0 的刻度，住在这一列的留白里，
-   * 两者只是住得近，谁也不读谁。
+   * 为什么非得有它：一轮"话说完"跟"活干完"不是一回事。模型把一部分活派给分身
+   * 之后，这一轮照样会正常结束（endReason=done），于是面板变绿、侧栏说"已完成"——
+   * 可它派出去的那半还在跑，整件事一个字都没落地。用户看到的就是"我明明还没做完，
+   * 它却跟我报交付了"。
+   *
+   * 所以这个数由主进程在**每轮收尾时**现算（数 originPanelId 是这块、status 还活着的
+   * 任务记录），>0 就说明"这一轮说完了，但这件活还没做完"。结算推回来之后自动归零。
+   * 不落盘、不进历史 —— 它是"此刻的事实"，重启之后由 tasks.recover 重新数一遍。
    */
+  awaitingTasks?: number;
+  /**
+   * 上面那几件分别是谁在干（短名，会上屏）。
+   *
+   * 只留名字不留 id：用户要看的是"还差谁"，点进去的路子走会话流里那一排小方块。
+   * 条数封顶（见主进程 awaitingOf），免得一口气派二十件把状态条撑成一面墙。
+   */
+  awaitingNames?: string[];
   chatW?: number;
   /** 会话区停靠在**哪一边** —— 缺省（没这个字段）= 贴底部，就是一直的样子。
    *
@@ -649,6 +853,38 @@ export interface Panel {
    */
   uiZoom?: number;
   /**
+   * 右侧抽屉此刻打开的页。不写表示收起。
+   *
+   * 为什么住在面板上而不是 look 里：跟 chatSide / uiZoom 同一个道理 ——
+   * look 是「这块面板的做法」，store 靠「look 里还有没有键」判断做法搬过家没有
+   * （见 hasCraft），塞进去会让“空做法”重新非空。抽屉开不开是运行期的显示偏好。
+   */
+  sideView?: 'browser' | 'files' | 'file' | 'terminal' | 'panel';
+  /**
+   * 抽屉里正在看的**那个文件**（只给 sideView = 'file' 用）。
+   *
+   * 为什么单独开一个字段、不借用 panel.file：`file` 是“这块面板本身就是个查看器”
+   * （file-preview / editor 用它）；而对话面板看文件只是**右侧开了一栏**，
+   * 面板自己仍是对话。分开存储使 openPath 能区分独立查看器和右侧预览。
+   */
+  sideFile?: string;
+  /** 当前网页的地址，兼容仅保存了右栏投影的旧面板。 */
+  sideUrl?: string;
+  /** 抽屉的宽度（px）—— 拖它左缘改出来的结果。缺省按 380 算 */
+  sideW?: number;
+  /**
+   * 右边缘那一栏里**同时开着的那几页**（真源）。
+   *
+   * 同时保留多个文件和嵌入面板页签，可切换到已打开的页。
+   *
+   * sideView 和 sideFile 是当前页的投影。
+   * 每次写它俩一起写 —— 于是只认 sideFile 的老代码（file-preview 插件拿它决定
+   * 放不放行工作区外的文件）不用改一个字。
+   */
+  sideTabs?: SideTab[];
+  /** 哪一页是当前这页（sideTabs 里的 id） */
+  sideActive?: string;
+  /**
    * 输入框里**还没发出去**的那段话 —— 切标签、换窗口、重启之后都还在
    * （存法见 `src/renderer/panel/chat/drafts.ts`）。
    *
@@ -665,6 +901,28 @@ export interface Panel {
    * 以前这是整个工作区一个开关，在任何一块面板上点一下，所有会话一起变成了完全权限。
    */
   fullAccess?: boolean;
+  /**
+   * **不留痕**：这一个会话的内容一个字都不写盘。
+   *
+   * 跟 fullAccess 摆在一起，因为它们是同一类事：**这个会话此刻的规矩**。
+   * 但两者管的东西完全不同 —— fullAccess 管“能碰哪里”，这个管“留不留下来”。
+   *
+   * 开启后跳过落盘的位置（清单见 store 的 purgePanelData 注释，两份别走岔）：
+   *   · `panels/<id>.json` 正文与 `workspace.json` 里的 chat
+   *   · 关闭时的归档 `closed/<id>.json`
+   *   · 插件按面板分槽的状态（histconv 历史抽屉、notes 便签……）
+   *   · 语义索引（它从磁盘扫，没落盘就天然扫不到）
+   *   · 崩溃报告里那 60 条输出
+   *
+   * **不是“不联网”**：请求照旧发给 provider，那边的日志这个软件管不着。
+   * 所以界面上的文案得写“本会话不留记录”，写“不联网”就是骗人。
+   *
+   * **不许兼作组件**：组件声明 = 永久保存（见 isComponentPanel），
+   * 而这一档要求关掉即销毁，两者不能同时成立 —— 申明入口要先拦住。
+   * 反过来：面板一旦带着这个标记从盘上读回来，就一律丢弃（见 store 的 load）。
+   * 那条兜底比“关闭时清理”重要：强杀 / 断电 / 崩溃都不会跑清理那段。
+   */
+  privacy?: boolean;
   /**
    * **这一个会话的工作模式**（会话框上方那四格）。不写 = auto（自主）—— 老面板一个字不用改。
    *
@@ -695,7 +953,7 @@ export interface Panel {
   lockedModel?: boolean;
   /**
    * **我是员工面板** —— dispatch 开工作面时打的标（建面板的插件打，读它的两处互不认识，只认这个字段）：
-   *   · agents-md：工作区根下那份 AGENTS.md / CLAUDE.md（全局提示词）不发给这块面板；
+   *   · agents-md：工作区根下那份 AGENTS.md（全局提示词）不发给这块面板；
    *   · chat-core：系统提示走 **agent 底座**（buildAgentSystemPrompt，约 700 字），不发编辑器那 3200 字
    *     —— 员工只干活不改软件，build/restart、面板体系、编辑提案那些纪律对他全是噪声。
    *
@@ -703,6 +961,25 @@ export interface Panel {
    * 全局说明和编辑器说明都不在里面。
    */
   noWorkspacePrompt?: boolean;
+  /**
+   * **不许再叫人** —— 装配工具表时剔掉"派活"的那几样（`subagent_run` / `dispatch` /
+   * `delegate_agent`，见 `agent.ts` 的 `NO_DELEGATE_TOOLS`）。
+   *
+   * 为**分身**而设：子代理存在的意义是收窄作用域，而它拿到的工具表如果原样带着
+   * `subagent_run`，它就能再派一层 —— 没人特意思考过这件事，是能力透传的副产品。
+   * 深度 3 就是 1×N×N 条循环（账单是指数不是加法），更麻烦的是**结算链断在中间时
+   * 发起方看不见**：它只知道"派出去的那单还没回"，不知道自己派出去的那个又派了三个。
+   *
+   * 为什么单开一个字段、不跟 `noWorkspacePrompt` 合用：
+   *   · `noWorkspacePrompt` 换的是**系统提示底座**（员工工作面那一套），分身不点预设时
+   *     要继承父面板的角色，换底座就把人设弄丢了；
+   *   · 而且它只在 `kind !== 'chat'` 时才连带上 `tools` 白名单 —— 分身恰恰是 chat。
+   * 两件事本来就不该绑在一起，这里解耦。
+   *
+   * 明写才认（跟 `noBlock` / `longFlow` 同一把尺子），所以**不影响任何已存在的面板**；
+   * 老分身关掉就进历史会话了，不必回头批量迁移。
+   */
+  noDelegate?: boolean;
   /**
    * **待发队列**：趁它还在跑的时候先敲好、排在后面等着的那些话。
    *
@@ -713,6 +990,8 @@ export interface Panel {
    * 此刻正在跑的那一轮，一旦那一轮结束就没有意义了。
    */
   outbox?: OutboxItem[];
+  /** 已发送消息的原位编辑版本，条数不变时也能按需更新窗口里的正文。 */
+  chatEditRevision?: number;
   chat: ChatMessage[];
   /**
    * 跑着的那一轮的**实时账**（进行中的累计用量）。
@@ -773,6 +1052,26 @@ export interface Panel {
    */
   hidden?: boolean;
   /**
+   * **长流会话**：这块面板的对话是"一条无限长的线"，不是一串可以回档的分段。
+   *
+   * 长流会话在历史、界面和关闭路径上有专门行为。
+   *   · `plugins/histconv` **跳过它**（不切段、不归档、左边那条历史抽屉一个字都不收），
+   *     否则一段长流会被切成几十版，点回去等于把它腰斩；
+   *   · 界面不摆 `HistRail`（见 ChatDock 的 minimal）；
+   *   · 关掉它**不算结束**：`closePanel` 走 hidden 那一支，这样才能"一直在那儿"。
+   *
+   * 上下文照旧越聊越长 —— 那由核心的压缩管（`panel.compact`）：压缩是**发给模型的
+   * 那一份变瘦**（旧的折叠成摘要、最近 16% 逐字留着），原文一条都不删、界面上照样翻。
+   */
+  longFlow?: boolean;
+  /**
+   * 后台跑着也不算"挡住重启"的那一类会话（Ebot 这种统筹打杂的助手）。
+   *
+   * 它不该去干关键工作，所以它手里的一轮也不该拦住整个软件的重启 / 换工作区。
+   * 读这一格的是 `src/main/index.ts` 里那两处 `running.size` 守卫。
+   */
+  noBlock?: boolean;
+  /**
  * 压缩记录。
    *
    * 历史涨到模型上下文窗口的 80% 时，把最旧的那一段交给模型摘要，
@@ -785,6 +1084,25 @@ export interface Panel {
     upTo: number;
     at: number;
     /**
+     * **无模型预修剪的水位**：chat 里第几条之前的旧工具结果 / 旧图片已经按"投影"修剪过
+     * （见 index.ts 的 projectOldMessage；只改发给模型的那一份，原文一个字不动）。
+     *
+     * 为什么存成水位而不是每轮现算：投影会改掉请求前缀的字节，而缓存按前缀命中 ——
+     * 每轮都按"最新状态"投影一次，服务商的 KV 缓存就永远命中不了。水位只在压缩判定
+     * 那一刻往前挪一次，挪完之前投影必须**逐字节稳定**（确定性、不带时间戳/随机数）。
+     *
+     * 缺省（老面板）= 0 = 还没修剪过。
+     */
+    prunedUpTo?: number;
+    /**
+     * **这份摘要是哪个模型写的**。
+     *
+     * 为什么要留：压缩是一次真实发生的模型调用，而它的产物会替换掉整段历史 ——
+     * 事后觉得「摘要写得不对、漏了东西」时，第一件要问的就是「谁写的」。
+     * 没有这两个字段，只能翻日志碰运气。也是「拿同一段原文重放一次」需要的凭据。
+     */
+    by?: { provider?: string; model?: string };
+    /**
      * 这个会话历次压缩留下的**分界标记**（新的在后）。
      *
      * 为什么要存下来：压缩是「凭空少掉一截历史」这种事，用户回头看对话时得有个交代 ——
@@ -795,6 +1113,24 @@ export interface Panel {
      * 对话区清零，那种情况没有 afterId，标记落在对话区最上面。count = 这一次压掉了多少条。
      */
     marks?: { id: string; afterId?: string; at: number; count?: number }[];
+    /**
+     * **在途标记**：一次压缩已经开始了、还没收尾。
+     *
+     * 为什么必须落盘：压缩要等模型写完摘要，那是几秒到几十秒的空窗。进程要是正好
+     * 崩在这段里，光看 `summary` 分不清「压完了」和「压到一半」—— 前者是真的，
+     * 后者可能只写了一半、`upTo` 还没对上，接着往下跑就会**重复压同一段**。
+     *
+     * 这是从 DeepSeek Harness 的压缩锁学来的一手：那边把 `compaction/start` 与
+     * `compaction/end` 成对写进日志，**最后才释放锁** —— 于是崩溃表现为「有 start 没 end」
+     * 这种可检测的状态，而不是一个虚假声称完成的 end。这里没有事件日志，就用这一个字段
+     * 承担同样的活：写了没清 = 上一次没收尾。
+     */
+    pending?: {
+      /** 这一趟的开始时刻 */
+      at: number;
+      /** manual = 用户敲的 /compress；auto = 涨满窗口自动压的 */
+      source: 'manual' | 'auto';
+    };
     /**
      * `/<压缩>` 这类"另起一个分支"的压缩留下的原本上下文：从对话区挪到这里隐性保存，不在界面上显示。
      * 这是它和 /clear 的分水岭 —— /clear 连这份存档一起清掉，这里留着，翻得回来。
@@ -833,6 +1169,20 @@ export interface Panel {
       appliedOnce?: boolean;
     }>;
   };
+  /**
+   * **派生会话**：这块面板不是用户亲手开的，是别的面板派出来的 —— 子代理分身
+   * （plugins/subagent）、夜班的那一单（plugins/night-shift）、以及一切"后台开工的
+   * 隐藏会话"都是这一类。值是发起它的那块面板 id。
+   *
+   * 为什么必须和普通会话分家：它不是一段"对话记录"，是一次派出去干活的执行轨迹。
+   * 用户没开过它、也没打算回头捞它 —— 让它落进「历史会话」，等于把自己干过的活
+   * 混进自己聊过的天里（实测 closed/ 里 205 份归档有 22 份是这类，全是"提炼会话经验
+   * 第 N 批""拆 phase_encounter 的外部依赖"这种）。所以关掉时**不留档**，
+   * 已经落在 closed/ 里的那些也不再列进历史会话（文件不删，只不显示）。
+   *
+   * 判据见 `isDerivedPanel` —— 它也认老档案（那批只写了 `origin: '<panel id>'`）。
+   */
+  derivedFrom?: string;
   origin: 'user' | 'ai';
   createdAt: number;
   updatedAt: number;
@@ -897,11 +1247,18 @@ export interface ModelConfig {
   /**
    * 这个模型的上下文窗口（token）—— 压缩阈值拿它当分母，**逐条 pick 生效**。
    *
-   * 从前这里没有它，核心写着一个 128K 的常数管所有模型：32K 的免费模型撞上 API 超长
+   * 从前这里没有它，核心写着一个 128K 的常数管所有模型：32K 的短窗口模型撞上 API 超长
    * 都轮不到压缩，1M 的长窗口模型则永远摸不到门槛。解不出来（没配、模型被删）时
    * 退 `DEFAULT_CONTEXT_WINDOW`，行为跟以前一样。
    */
   contextWindow?: number;
+}
+
+/** 来自会话菜单的修改按当前面板及提供方目录校验，程序化调用可选择自定义模型。 */
+export interface ModelSelectionPatch {
+  pick?: string;
+  think?: string;
+  fromCatalog?: boolean;
 }
 
 /**
@@ -926,6 +1283,30 @@ export interface ModelInfo {
  */
 export type HostKey = string;
 export const MAIN_HOST: HostKey = 'main';
+
+/**
+ * 输入框里可以用 `@` 点名的那一样东西 —— **一个部门 / 一套预设**。
+ *
+ * 和「面板」是两回事：`#` 指的是"这块面板"，`@` 指的是"谁来干"。
+ *
+ * @ 提及以部门为派单目标，由 dispatch 根据 dept 参数执行部门内的人员选择。
+ *
+ * 只带**上屏要用**的几样字段：名字、一句话说明、归属。真正派活要的那份东西
+ * （部门的成员表、经理是谁、角色卡全文、预设的提示词与工具子集）**一个字都不进广播**：
+ * 它留在这份登记表指着的插件那儿（见 index.ts 里按 `kind` + `id` 回去找）。
+ */
+export interface MentionTarget {
+  /** 谁登记的：`dept`（dispatch 的部门）| `preset`（subagent 的分身预设） */
+  kind: 'dept' | 'preset';
+  /** 稳定标识：部门是部门名（派单也是按名字认），预设是 name（researcher / coder / reviewer） */
+  id: string;
+  /** 名字 —— 插进输入框的就是它 */
+  name: string;
+  /** 一句话说明（这个部门管什么） */
+  hint?: string;
+  /** 归在哪（公司名 / 「分身预设」），只用于分组显示 */
+  group?: string;
+}
 
 /**
  * 状态部件上的一块**可点下拉**（纯数据）。
@@ -959,6 +1340,18 @@ export interface Workspace {
   layout: DockNode;
   floating: FloatingWindow[];
   /**
+   * 输入框里敲 `@` 能点名的那几样 —— **部门**（编制里的）与**分身预设**。
+   *
+   * 为什么由插件登记、核心只负责发下去：谁知道"现在编制里有哪几个部门"只有 dispatch（它读
+   * 名册与部门文件）和 subagent（它的 PRESETS 就写在自己那份代码里）。
+   * 核心既不该去读插件的目录，也不该抄一份名册 —— 抄一份就必然和真源漂开。
+   * 所以接口是 `api.addMentions(fn)`：插件交一份**现算**的清单，广播时现取。
+   *
+   * 这份清单**不进模型上下文**（它每轮都可能变，部门一多就是几千字）—— 它只上屏，
+   * 用户挑完之后真正发给模型的只有挑中的那一个名字（见 index.ts 的 agentMentionBlock）。
+   */
+  mentionables?: MentionTarget[];
+  /**
    * 挂件窗口（见 Panel.widget）—— 面板被摆成独立小窗的那几块。
    * 索引：面板 id + 那扇窗的位置大小。窗口层靠它开窗，渲染层靠它知道"这一块在哪扇窗里"。
    */
@@ -978,6 +1371,17 @@ export interface Workspace {
    * 是估值不是接口报的实数：它算的是「这一轮要送出去多少」，而那正是用户想看的那个量。
    */
   context?: Record<string, { used: number; window: number }>;
+  /**
+   * 每块面板的**跑动节奏**：这个会话走到第几轮、一共走了多少步、此刻多快（tok/s）。
+   *
+   * 为什么也由核心算：三个数都只有主进程凑得齐 ——
+   *   · 轮 / 步要数**完整**的对话（广播里那份是摘要版，正文不在），
+   *   · tok/s 跑着的时候要读内存里的实时账（见 store.setLiveStats），那份不落盘、不给界面。
+   * 界面自己再数一遍就会和"它真的调了几次工具"漂开，数字就成了装饰。
+   *
+   * 缺省（老主进程）= 不显示这一格，界面按"没有就不画"处理。
+   */
+  pace?: Record<string, { turns: number; steps: number; tps: number }>;
   /** 工作区根目录 —— 一个工作区就是一个长期项目目录，在左上角切换，不在设置里 */
   workspace: string;
   /** 最近开过的工作区目录，新的在前 */
@@ -1002,6 +1406,16 @@ export interface Workspace {
   componentRefs?: ComponentRef[];
   /** 收纳区最多摆几个，超出的收进右边的「»」下拉 */
   componentBarMax?: number;
+  /**
+   * **新会话的默认权限**（设置 → 通用设置 → 默认权限）。
+   *
+   * 它只决定**新建面板**的起点：true = 一落地就是「完全权限」（能读写工作区之外的路径），
+   * 不写或 false = 夹在「工作区内」—— 老工作区一个字节都不用迁移，行为跟从前一模一样。
+   *
+   * 为什么不让它回头改已经开着的会话：那些面板各自存着自己那一份（见 Panel.fullAccess），
+   * 在这儿统一改写等于把用户逐个做过的决定抹平。改单个会话仍然走输入框上那枚盾牌。
+   */
+  defaultFullAccess?: boolean;
   /** 收纳区/组件的手动排序顺序（组件 id 列表，支持手动拖拽排序且使用/释放后不自动重排） */
   componentOrder?: string[];
 }
@@ -1042,6 +1456,10 @@ export interface ComponentRef {
   craftOnly?: boolean;
   /** 做法那份文件的文件名（`craftOnly` 时有）—— 界面用它说清"这份是从哪来的" */
   craftFile?: string;
+  /** 模板摘要供列表识别来源和修改，不需要读取完整做法。 */
+  craftSource?: 'global' | 'ws' | 'app';
+  craftVersion?: string;
+  craftNote?: string;
 }
 
 /** 收纳区默认摆几个 —— 没人改过就用这个 */
@@ -1083,6 +1501,78 @@ export interface ClosedRef {
   file: string;
 }
 
+/**
+ * 「彻底删除」干完之后的实话：**到底清了哪几份**。
+ *
+ * 为什么要把路径返回给界面：一块面板会在好几处留下名字（归档、左侧历史抽屉、
+ * 便签、插件分槽、私有产物……），用户点一下只看到“已删除”是没法验收的。
+ * 把清单摆出来，他能一眼看出有没有漏 —— 也能在“拖删了”时知道上哪儿找回。
+ */
+export interface PurgeReport {
+  /** 真正删掉的绝对路径 */
+  removed: string[];
+  /** 报了错没删掉的（被占用 / 没权限），并没什么可干的，但得让人知道 */
+  failed: string[];
+}
+
+/**
+ * 关闭一块面板**为什么**没关掉。
+ *
+ * 只有三条：面板本来就不在、组件回存写盘失败、普通归档写盘失败
+ * （后两条是 `store.closePanel` 里仅有的两个 `return false`）。这里的意图不是
+ * 复刻 store 的内部分支，而是让界面能说一句**准确、能照着查**的话 —— 别只说"关闭失败"。
+ *
+ * ⚠ 这两条 false 的**现场并不一样**（实测，见下面 `kept` 那段）：组件回存失败时面板
+ * 真的还在原位；存归档失败时 `lift()` 已经跑过、面板与正文都已摘掉，只剩命令还活着。
+ */
+export type PanelCloseReason = 'panel-not-found' | 'component-write-failed' | 'archive-write-failed';
+
+export interface RecentPanelClose {
+  workspace: string;
+  ticket: number;
+}
+
+export type RecentPanelReopenResult = 'restored' | 'stale' | 'failed';
+
+/**
+ * `panel:close` 的回执 —— **三态，不是一个 boolean**。
+ *
+ * 为什么要多这一层：以前它只回 true/false，而 false 背后其实有两种完全不同的意思，
+ * 调用方分不出来，只能在界面上装死。更关键的是主进程自己也没分清：`hidden` 那一支
+ * （长流会话退后台）返回的是 true，但面板其实还在面板表里、右栏终端也活着 ——
+ * 它不该跟"真关闭"同一条处置。
+ *
+ *   closed=true   真关闭：面板已从 `ws.panels` 摘掉，终端与执行账本一起收。
+ *   closed=false  面板还在（退到后台 / 关闭失败），终端一律保留。
+ *   ok=false      关闭失败，`reason` 说清是哪一种；终端一律保留。
+ *
+ * ── `kept` 为什么要单独一格（实测出来的，不是推想）────────────────────
+ *
+ * `store.closePanel` 的两个 `return false` 分支现场**并不一样**：
+ *   · 组件回存失败：`writeStow` 抛错在 `lift()` **之前** → 面板真的还在面板表里、
+ *     还在布局里，右栏的终端也活着。
+ *   · 存归档失败：`lift()` 已经跑过了（面板已从内存与布局摘掉、正文文件也收了），
+ *     失败分支只是不再 `save()` —— 面板身上那点内容**已经没了**。
+ * 这个差别界面上必须说出来（否则提示会给用户"东西都还在"的错觉），但它不该由界面
+ * 去猜，所以由主进程在回执里带一格。注意：这**不是**在改 `closePanel` 的 boolean 契约。
+ */
+export interface PanelCloseResult {
+  /** 仅关闭请求来自所属窗口且普通页签已写入归档时返回。 */
+  recentArchive?: RecentPanelClose;
+  /** 这一次关成了没有（真关闭与退后台都是 true；失败是 false） */
+  ok: boolean;
+  /** 面板是不是**真的没了** —— 只有它为 true，右栏的终端才会被收掉 */
+  closed: boolean;
+  /**
+   * 失败那一刻面板**是否还在面板表里**（ok=false 时才有意义）。
+   *   true  = 原位还留着一块面板（组件回存失败那一支）
+   *   false = 面板已经不在了（存归档失败那一支；内容没能留下）
+   */
+  kept?: boolean;
+  /** ok=false 时给的原因，界面据此说一句人话 */
+  reason?: PanelCloseReason;
+}
+
 /** 主进程内部用的完整形态：模型选择分**会话级**和**窗口级**两层，密钥不在这里 */
 export interface WorkspaceFull extends Omit<Workspace, 'models'> {
   /**
@@ -1095,7 +1585,7 @@ export interface WorkspaceFull extends Omit<Workspace, 'models'> {
   /**
    * **会话级**：键是面板 id，值是 `provider::model`。面板自己选过就自己用，
    * 没选过的落到 `lastPick`（上一次手动选过的），再没有才是老的窗口级 / 内置默认。
-   * 换个模型不连累别的会话，靠的就是这一层。
+   * 没有键时首次读取会固定当时的默认模型。空串表示用户明确选择持续跟随默认。
    */
   panelModels?: Record<string, string>;
   /**
@@ -1108,7 +1598,7 @@ export interface WorkspaceFull extends Omit<Workspace, 'models'> {
   lastPick?: string;
   /**
    * 思考水平：键跟 `panelModels` 同一套（面板 id 或宿主 key），值是 off / low / medium / high。
-   * **没存就是不发参数** —— 老工作区因此一个字节都不用迁移，行为也不会变。
+   * 会话未设置时沿用宿主，空串表示明确使用接口默认的思考水平。
    */
   thinks?: Record<string, string>;
   /** 被关掉的技能名 —— 默认全开，所以新写一个技能不用登记就能用 */
@@ -1123,7 +1613,7 @@ export interface WorkspaceFull extends Omit<Workspace, 'models'> {
  * 一个技能：某个技能根里的一份 `SKILL.md`（或根上的一个 `.md`）。
  * 系统提示只带 name 和 description，正文由 use_skill 按需取。
  *
- * 技能根有多个（工作区 `.ensoul/skills`、`.agents/skills`、
+ * 技能根有多个（工作区 `.ensoul/skills`、
  * 插件自带的、用户级的、软件自带的），所以这里带上 "它从哪来"。
  */
 export interface SkillInfo {
@@ -1185,6 +1675,22 @@ export interface PluginPanelDecl {
    * 面板），要自己那块实心件写 pointer-events:auto 才点得着 —— 见 core 的 float.css。
    */
   floatBare?: boolean;
+  /**
+   * 切走标签时**不要把这张脸卸掉**（常驻）。
+   *
+   * 默认关：插件脸大多每 1~3 秒读一次状态文件（番茄钟、git、派单队列……），
+   * 一块面板常驻 = 这份轮询在后台一直跑。六标签三块叠一起就是十几路定时器
+   * 和 IPC 白烧，还可能替用户偷偷做事 —— 所以这不是默认行为，谁需要谁声明。
+   *
+   * 声明后切走的标签保持挂载并隐藏（visibility:hidden + inert），保留 DOM 和 React 状态。
+   * 见 dock/DockTree.tsx 的 tabs-body。
+   */
+  keepAlive?: boolean;
+}
+
+export interface FileListOptions {
+  /** 默认查询文件大小。仅需文件名时可设为 false，所有条目的 size 返回 0。 */
+  includeSize?: boolean;
 }
 
 /**
@@ -1197,6 +1703,15 @@ export interface PluginPanelDecl {
 export interface PanelFaceProps {
   panel: Panel;
   setText(text: string): void;
+  /**
+   * **定点**改桌面组件里某一张便签的文本（只给 desktop-ui 那类脸用）。
+   *
+   * 为什么不直接 `setText(整份 JSON)`：那是把渲染时那份快照整份回写，
+   * 同面板别的组件在这期间被改过就会被静默盖掉（建议 20261126-0141）。
+   * 这条由主进程现取现合并，只动 path 指向的那一个节点。**可选** ——
+   * 别的脸拿不到它，行为与从前一致。
+   */
+  patchNote?(path: number[], value: string, baseline?: string | null): Promise<import('./desktop-note').NotePatchResult>;
   /** 改自己的其它字段（标题、外观……） */
   patch(patch: Partial<Panel>): void;
   /** 读写工作区里的文件，相对路径；跟对话里那些工具走的是同一道门 */
@@ -1209,7 +1724,7 @@ export interface PanelFaceProps {
      * 快照文件可能被撑过 fs:read 的 300KB 上限，那时 read 回来的是一句占位文字，
      * 喂进 JSON.parse 就是白屏一次（头像内联撑爆快照那次就是这么来的）。
      */
-    list(rel: string): Promise<{ name: string; dir: boolean; path: string; size: number }[]>;
+    list(rel: string, options?: FileListOptions): Promise<{ name: string; dir: boolean; path: string; size: number }[]>;
   };
 }
 
@@ -1388,6 +1903,67 @@ export interface PluginToolInfo {
   description: string;
   /** 所属的套件组列表（如果声明了） */
   kits?: string[];
+  /**
+   * 这个工具至少要多高权限才给模型看见（read / write / full）—— 不写就是 full。
+   * 外部模型判断"我在这块面板上能不能用它"时要看这一条。
+   */
+  level?: string;
+  /** 只在这些面板类型上出现（kind 列表）；不写 = 到处都给 */
+  scope?: string[];
+}
+
+/**
+ * 一个插件对外的**接口契约**（`module.exports.protocol`）。
+ *
+ * 为什么要有它：外部模型（尤其是不认识这个仓库的）想操作某个插件，只能在几十个
+ * `index.js` 里翻——工具签名散在 addTool 里、命令文件在另一个常量里、状态结构在
+ * 一个 normalize 函数里。全塞进系统提示又会按轮计价、打掉缓存前缀。折中是：
+ * **插件自己声明一份契约，模型按需用 `plugin_spec` 取**（见 skills/add-tool）。
+ *
+ * 全是纯数据（要过 IPC）：形状跟这个文件里其它插件声明一样，宁可浅一点。
+ */
+export interface PluginProtocolDecl {
+  /** 一句话说清它是谁、面板为什么只是它的遥控器 */
+  summary?: string;
+  /** 状态文件（插件写、面板读）—— 相对工作区的路径，如 `.ensoul/state/git.json` */
+  state?: string;
+  /** 命令文件（面板写、插件读）—— 每条命令必须带 panelId 与递增 seq */
+  cmd?: string;
+  /**
+   * 命令文件认哪些 `cmd`，每个什么参数。
+   * 例：`{ toggle: {}, preset: { work: 'number', short: 'number' } }`
+   */
+  commands?: Record<string, Record<string, string>>;
+  /** 状态里值得外部知道的结构（自由形式的说明，一句一条） */
+  fields?: string[];
+  /** 面板要读哪份状态、要往哪份命令里写 —— 脸那边照这个来 */
+  notes?: string[];
+}
+
+/**
+ * 一个插件对外那一面的快照（`api.pluginSpecs()` 的返回项）。
+ *
+ * 为什么单开一份而不复用 `PluginInfo`：那份是给**设置面板**看的（从哪个根装的、启没启用、
+ * 错误是什么），这边是给**要操作它的模型**看的（有什么口子、参数什么形状）。混成一份，
+ * 界面字段会跟着一起进模型眼睛。
+ */
+export interface PluginSpecView {
+  name: string;
+  description: string;
+  enabled: boolean;
+  /** 相对所在根，形如 plugins/git */
+  dir: string;
+  /** 来自哪个根：「软件自带」还是「工作区」 */
+  source: string;
+  /** 它自带的面板类型（kind / label / body / floatBare……） */
+  panel?: PluginPanelDecl;
+  /** 它注册的工具：名字 + 给模型的那句说明（参数表太长，按需另取） */
+  tools: PluginToolInfo[];
+  /** 它声明的可调参数（声明 + 当前值） */
+  params: PluginParamDecl[];
+  values: Record<string, string | number | boolean>;
+  /** 它自己在 `module.exports.protocol` 里写的契约 —— 没声明就没有 */
+  protocol?: PluginProtocolDecl;
 }
 
 /** 一个插件：某个插件根里的 `plugins/<名字>/index.js` */
@@ -1405,11 +1981,26 @@ export interface PluginInfo {
   source: string;
   /** 加载或 setup 出错时的原因 —— 有错的插件照样列出来，不然用户找不到 */
   error?: string;
+  /**
+   * **重新加载失败，正在沿用上一版**（不是"什么都没有"）。
+   *
+   * 和 error 的区别是装配层的行为：error 意味着这个插件此刻零贡献；stale 意味着它
+   * 照旧贡献工具/钩子/状态，只是跑的是上一次成功加载的那份代码。
+   *
+   * 编辑中的插件文件可能暂时无法加载。保留上次成功加载的工具和钩子，
+   * 避免文件写入期间它们从会话工具表消失。
+   */
+  stale?: boolean;
   /** 它声明的可调参数（没有就是没参数可调）—— 设置面板照着这份声明画控件 */
   params: PluginParamDecl[];
   /** 这些参数**此刻生效的值**（声明里的默认值已填好）；改过哪些，跟 default 比一下就知道 */
   values: Record<string, string | number | boolean>;
+  /** 它自己声明的接口契约（`module.exports.protocol`）—— 没声明就没有，见 PluginProtocolDecl */
+  protocol?: PluginProtocolDecl;
 }
+
+/** 渲染进程挂载一种插件面板时使用的声明。 */
+export type PluginPanelInfo = Pick<PluginInfo, 'name' | 'enabled' | 'panel'>;
 
 /**
  * 插件注册工具时给的声明。形状跟 agent 的 ToolSpec.function 一致，

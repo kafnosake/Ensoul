@@ -1,37 +1,62 @@
 import { BrowserWindow, Menu, app, dialog, ipcMain as rawIpcMain, shell } from 'electron';
-import { rpcChannels, rpcCount, wrapIpcMain } from './rpc';
-import { rpcToken, startRpcServer } from './server';
+import { wrapIpcMain } from './rpc';
 import { host as HOST, setHost } from './host';
 import { electronHost } from './host-electron';
+import { keepShot, saveShot, shotPart } from './chat-attachments';
+import { DraftMedia, registerDraftMediaIpc } from './draft-media';
 import { appDir, appVersion, userDataPath } from './paths';
-import { environmentConfigFile, environmentRoot, readEnvironmentConfig } from './environments';
+import { ensureToastIdentity } from './toast-identity';
+import { registerEnvironmentIpc } from './environment-ipc';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { ChatMessage, ChatStats, DockTarget, FloatingWindow, LiveTask, ModelConfig, OutboxItem, Panel, PanelMode, PanelRevision, RetryView } from '../shared/types';
-import { MAIN_HOST } from '../shared/types';
+import type { ChatMessage, ChatStats, ChatVideo, FloatingWindow, LiveTask, ModelConfig, ModelSelectionPatch, Panel, PanelMode, PanelRevision, RetryView, TaskApi, TaskRecord } from '../shared/types';
+import { MAIN_HOST, MODE_NAME, MODE_TIER } from '../shared/types';
+import { agentMentionTitles, describePlace, mentionStart, panelMentionBlock, resolveMentions, routeToAssignees } from './chat-mentions';
+import { referencedFiles } from '../shared/chat-references';
+import { keptMentionOffset } from '../shared/mention-offset';
 import { ChatResponseBuffer } from '../shared/chat-responses';
-import { expandChatResponses, normalizeAnswerText } from '../shared/chat-history';
+import { isHumanMessage, isMachineLabel, normalizeAnswerText } from '../shared/chat-history';
+import { buildApiMessage, buildHistoryMessages, projectHistory } from './turn-history';
 import appIdentity from '../shared/app-identity.json';
 import { planPluginPack } from '../shared/ensoulpack';
 import { matchPanelAvatarFamily } from '../shared/panel-avatars';
-import { executeRunCode, getRunCodeToolSpec, renderToolFind, renderToolsSdk } from './ptc';
+import { executeRunCode, getRunCodeToolSpec, releaseAllRunCodeRuntimes, releaseRunCodeRuntime, renderToolFind, renderToolsSdk } from './ptc';
+import { DISPATCH_TOOL, normalizeDispatchArgs, toolsDigest } from './tool-surface';
+import { createToolLedger, type ToolLedger } from './tool-table';
+import { TurnUsage, forgetTurnPrefix } from './turn-usage';
 import { commitPromptBaseline, consumePromptDeltas } from './prompt-composer';
-import { askOnce, buildPanelSnapshot, buildSystemPrompt, buildTurnReferences, canonicalToolArgs, extractEditProposal, failLabel, modeSection, runAgent, shapeToolResult, splitPanelSnapshot, summarizeSession, conversationForSummary, type SteerItem } from './chat-core';
-import { describeTool, runTool, runToolConfirmed, setExtensions, toolsForPanel } from './agent';
+import { TurnContext } from './turn-context';
+import { askView, PendingApprovals, type PendingAsk } from './pending-approvals';
+import {
+  capSummaryInput, compactLimits, compactModelOf, ContextBudget, contextTokensOfPanel, estimateTokens,
+  estTextTokens, fixedContextTokens, fmtTok, isContextOverflow, ptcEnabled, retainContextTokens,
+  STEP_COMPACT_MAX, wirePlanOf,
+} from './context-budget';
+import { askOnce, buildPanelSnapshot, buildSystemPrompt, buildTurnReferences, canonicalToolArgs, extractEditProposal, failLabel, modeSection, runAgent, shapeToolResult, splitPanelSnapshot, streamChat, summarizeSession, conversationForSummary } from './chat-core';
+import { buildToolRouter } from './tool-router';
+import { describeTool, panelToolCatalog, runTool, runToolConfirmed, setExtensions, toolsForPanel, type ToolSpec } from './agent';
 import { readSkill, scanSkills, skillRoots, skillsDir } from './skills';
-import { loadPlugins, preparePluginStorage, pluginsDir, runSettingsAction, setAskHandler, setChatClearer, setChatCompressor, setChatSender, setChatSteerer, setLiveSink, setRunningProbe, setChatEnqueuer, setModelAsker, setModelCatalog, setPluginParam, setProviderUpserter, setCredentialReader, setCredentialWriter, setRefresher, setToolLister, settingsSectionView, settingsSections, type AskSpec, type SlashCommandReg, type StatusItem } from './plugins';
+import { loadPlugins, registeredKitDefinitions, mountedSettingsSectionView, preparePluginStorage, pluginPanelList, pluginsDir, runSettingsAction, setAskHandler, setChatClearer, setChatCompressor, setChatSender, setChatSteerer, setLiveSink, setRunningProbe, setChatEnqueuer, setModelAsker, setModelStreamer, setModelCatalog, setPanelFocuser, setPluginParam, setProviderUpserter, setCredentialReader, setCredentialWriter, setRefresher, setToolLister, settingsSectionView, settingsSections, type AskSpec } from './plugins';
 import type { PluginPrompt, ToolContext } from './plugins';
 import { emitReasoning, setContextUsageSource } from './plugins';
 import { describeLayout } from './layout-report';
 import { store } from './store';
+import { closeAllTerminals } from './terminal';
 import { migrateUserData, migrateWorkspaceState } from './migrate';
-import { listDir, readText, readJsonSnapshot, setUnconfinedSource, setWorkspaceRoot as setFsRoot, workspaceRoot, writeBytes, writeText } from './fsapi';
+import { panelSpaceDir, readTextVersioned, setCreativeSource, setSelfRootSource, setUnconfinedSource, setWorkspaceRoot as setFsRoot, workspaceRoot, writeBytes, writeText } from './fsapi';
 import { PRESETS, catalog, costOf, describePick, listModels, load as loadProviders, priceOf, providersPath, remove as removeProvider, resolvePick, upsert } from './providers';
 import { keyOf as credentialOf, setKey as setCredential } from './credentials';
-import { windows, type DropHit } from './windows';
-import { applyTo, getZoom, loadZoom, setZoom, ZOOM_MAX, ZOOM_MIN } from './zoom';
+import { windows } from './windows';
+import { registerBrowserGuestIpc } from './browser-guest';
+import { registerComponentIpc } from './component-ipc';
+import { registerDockIpc } from './dock-ipc';
+import { registerFileIpc } from './file-ipc';
+import { registerPanelIpc } from './panel-ipc';
+import { registerTerminalIpc } from './terminal-ipc';
+import { registerWidgetIpc } from './widget-ipc';
+import { getZoom, loadZoom, setZoom } from './zoom';
 import { getLang, loadLang, setLang } from './lang';
-import { installCrashGuard } from './crash';
+import { installCrashGuard, setCrashReportsAllowed } from './crash';
 import { daemonActive, destroyTray, markQuitting, onBeforeRelaunch, quitApp, setupTray, syncDockWithWidgets } from './daemon';
 import * as W from './workspace';
 import { t } from '../shared/i18n';
@@ -39,7 +64,11 @@ import { RunRegistry } from './run-registry';
 import { setProjectBuilder, setTaskApi } from './plugins';
 import { build as buildProject, buildRenderer, buildApp } from './project';
 import { TaskService } from './task-service';
-import { migrateRuntimeData, projectDataPath, registerProjectStorage, runtimePath } from './storage';
+import { ChatOutbox } from './chat-outbox';
+import { ChatSteering } from './chat-steering';
+import { migrateRuntimeData } from './storage';
+import { WorkspaceMigration } from './workspace-migration';
+import { reconcileAllTurnTools, reconcileTurnTools, sweepJournal, turnEnd, turnStart, turnStep, turnToolAppend, finishTurnJournal, forgetPanelJournal } from './turn-journal';
 import { installPluginFiles, pluginInstallDirectory } from './extension-storage';
 import type { ExtensionInstallScope } from '../shared/storage';
 
@@ -49,14 +78,60 @@ import type { ExtensionInstallScope } from '../shared/storage';
 // 两份实例还要抢同一份 .ensoul/state 和 store。
 app.setName('ensoul');
 process.title = 'ensoul';
-if (process.platform === 'win32') app.setAppUserModelId(appIdentity.appId);
-const gotSingleLock = app.requestSingleInstanceLock();
+
+/**
+ * 无头模式用于在无窗口的测试宿主中运行核心。
+ *
+ * 开关：`ENSOUL_HEADLESS=1`（或启动参数 `--headless`）。
+ *
+ * 无头模式下**刻意**不动这四样（少一样都会出错，不是少一样更省事）：
+ *   · 不建主窗口；`refresh()` 里那句 `windows.sync()` 也跳过 ——
+ *     没有屏还要去开浮窗/挂件，建一个抛一个；
+ *   · 不建托盘（容器里没有系统栏，建不起来，还会把"关窗即退出"那条老路带上）；
+ *   · **不装 electronHost** —— 宿主换回 host.ts 那份空实现：弹不出对话框时它
+ *     老实返回"取消了"，而不是卡在那儿等一个永远不会出现的窗口；
+ *   · `window-all-closed` 不许退出 —— 这里从头到尾一扇窗都没有。
+ */
+const HEADLESS =
+  ['1', 'true', 'yes', 'on'].includes(String(process.env.ENSOUL_HEADLESS ?? '').trim().toLowerCase()) ||
+  process.argv.includes('--headless');
+const gotSingleLock = app.requestSingleInstanceLock({ headless: HEADLESS });
 if (!gotSingleLock) {
   app.exit(0);
+} else if (!HEADLESS && process.platform === 'win32') {
+  app.setAppUserModelId(appIdentity.appId);
+  /*
+   * 只有 AUMID 还不够 —— 通知卡片头那行字和图标，Windows 是拿 AUMID 去
+   * **登记表**里问的，问不到才去开始菜单里翻同 AUMID 的快捷方式。
+   * 这份软件从来没登记过，翻到的又是 Electron 自己写的那条 `Electron.lnk`，
+   * 于是卡片头写着 "Electron" + 蓝色原子（截图见 toast-identity.ts 文件头）。
+   * 补登记 + 挪走那条影子 lnk，都在那一个函数里；失败只记日志，不挡启动。
+   */
+  ensureToastIdentity(appIdentity.appId);
 }
 
 // 越早装越好：晚一秒，就有一秒的死法是静默的
 installCrashGuard();
+
+/**
+ * 把“此刻还有没有不留痕会话开着”同步给崩溃报告那边。
+ *
+ * 只要有一块开着就整个进程不写 crash/ —— 报告是**全局一份**的，它里面那 60 条
+ * 渲染输出不按面板分家，不可能只“剔掉那一块”的几行（真跳得出来也不该赌）。
+ * 宁可丢掉一份现场，也不能让不留痕在一次崩溃里静默泄露。
+ *
+ * 调用点：开关拨动时、面板关掉时、启动读盘之后各一次。
+ */
+function syncPrivacyGuard() {
+  let any = false;
+  for (const p of store.state.panels ? Object.values(store.state.panels) : []) {
+    if (p && p.privacy === true) {
+      any = true;
+      break;
+    }
+  }
+  setCrashReportsAllowed(!any);
+}
 
 /*
  * 装上**真正的宿主实现**（见 host.ts / host-electron.ts）。
@@ -68,19 +143,31 @@ installCrashGuard();
  *   · `HOST.windowFromEvent(e)` 永远 null → 窗口按钮点了没反应、
  *     `win:tearEnd` 直接 return（松手也算不出往哪儿落）。
  * 两件事都不报错，只是安静地不工作 —— 所以必须在这里显式装上。
+ * **无头模式是例外**：那时装真宿主反而更糟 —— pickOpenFile 会去要一扇窗口
+ * （哪怕是 showOpenDialog 也要个 parent），没有窗口时某些平台会直接卡住等。
+ * 空实现在那种情况下回一句"取消了"，业务照旧往下走。
  */
-setHost(electronHost);
+if (!HEADLESS) setHost(electronHost);
 
 if (process.platform === 'win32') {
   // 消除 Windows 无边框窗口遮挡探测带来的输入排队与光标/键盘迟滞
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,CalculateNativeWinOcclusionAfterInit');
 }
 
-app.on('second-instance', () => {
-  const w = BrowserWindow.getAllWindows()[0];
-  if (!w) return;
-  if (w.isMinimized()) w.restore();
-  w.focus();
+app.on('second-instance', (_event, argv, _cwd, launch) => {
+  // 常驻模式下主窗口可能**已经被关掉**（窗口连同渲染进程一起销毁、主进程还活着）。
+  // 原来这里取 getAllWindows()[0]：那时要么一扇窗都没有（`if (!w) return;` 什么都不做），
+  // 要么拿到的是挂件 / 浮窗 —— 于是界面再也打不开，只能整个退出重来。
+  // 判据必须是 main 那一扇：没了就重建，还在就顶上来（见 windows.showMainWindow）。
+  //
+  // 还没 ready 时不动手：那时建窗口会直接抛（Electron 不许 ready 之前建窗），
+  // 而第一份自己马上就把主窗口立起来了，起来之后它自然在。
+  // 后台实例也可能遇到桌面实例持有的锁。只有再次打开桌面应用才需要唤起窗口。
+  if (!app.isReady() || HEADLESS || argv?.includes('--headless')) return;
+  if (launch && typeof launch === 'object' && 'headless' in launch && launch.headless === true) return;
+  windows.showMainWindow();
+  // showMainWindow 只管窗口；refresh 还要跟上 Dock / 广播那一套（幂等）
+  refresh();
 });
 
 /**
@@ -115,8 +202,30 @@ function installAppMenu() {
   );
 }
 
-const refresh = () => {
-  windows.sync();
+const draftMedia = new DraftMedia(() => store.state, (panelId) => {
+  try {
+    HOST.broadcast('chat:rejectedDraftsChanged', { panelId });
+  } catch (error) {
+    console.warn('[草稿恢复] 窗口通知失败', error);
+  }
+}, (panelId, createdAt) => {
+  try {
+    return store.hasDraftArchive(panelId, createdAt);
+  } catch {
+    // 归档暂时不可读时保留内存稿，下一次布局更新再检查。
+    return true;
+  }
+}, (panelId) => {
+  try {
+    HOST.broadcast('chat:draftReadsChanged', { panelId });
+  } catch (error) {
+    console.warn('[附件读取] 窗口通知失败', error);
+  }
+  windows.closeFinishedDraftWindows();
+});
+windows.keepsDraftReads = (webContentsId) => draftMedia.readingFrom(webContentsId);
+
+const publishWindowState = () => {
   /*
    * macOS：Dock 露不露脸。
    *
@@ -131,6 +240,13 @@ const refresh = () => {
   windows.broadcast();
 };
 
+const refresh = () => {
+  draftMedia.reconcile();
+  // 无头模式没有窗口可对齐：windows.sync() 会去开浮窗/挂件，没屏时一次一次抛
+  if (!HEADLESS) windows.sync();
+  publishWindowState();
+};
+
 /**
  * 待用户点头的请求。键是面板 id —— 请求是"这个会话提出来的"。
  *
@@ -141,30 +257,31 @@ const refresh = () => {
  * 这一轮还没跑完 —— 回复只在内存里、没进 store。自动执行等于把刚写的那段一起杀掉。
  * 用户不点，什么都不会发生。
  */
-interface PendingAsk {
-  host: string;
-  kind: string;
-  text: string;
-  confirm: string;
-  cancel: string;
-  /** 第三个按钮：等所有会话都跑完再做（插件给文字，核心判时机），没这条就是两个按钮 */
-  defer?: string;
-  /** 用户已经选了"等所有会话结束"——请求留在原地，核心替它盯着时机 */
-  armed?: boolean;
-  /**
-   * 一批结构化的问题 —— 给界面画问题表单用。
-   *
-   * 有它 = 这是一条"阻塞式问答"：模型正卡在一次工具调用上等人回答，
-   * 所以用户提交答案时这一轮**本来就还在跑** —— 底下那个 running 守卫要放行它。
-   * 没有它 = 老样子（请用户点头，点了核心替插件跑一次工具调用）。
-   */
-  questions?: any[];
-  then: { tool: string; args?: any };
-}
-const pendingAsk = new Map<string, PendingAsk>();
+const pendingAsk = new PendingApprovals();
+
+/**
+ * 换档申请卡片的自动接受时限：**120 秒**。
+ *
+ * 为什么不是"到点自动拒"：模型正卡在那次 request_mode 上 —— 卡片一撤、回执一句"没变"，
+ * 这一轮就白烧了，用户还得重发一遍刚才那句话。而换档只改一个内存里的档位数字，
+ * 它不收进程、不碰没落盘的回复，最坏结果只是权限高了一格（下一次申请照旧摆卡片）。
+ * 「沉默 = 接受」在这里是对的，在重启那种事上是灾难 —— 所以这个数只发给换档申请。
+ */
+const MODE_ASK_AUTO_MS = 120_000;
+
+/**
+ * 同一块面板、同一目标档被拒了几次（面板 id → 目标档 → 次数）。
+ * 只活在内存里：进程重启就清零 —— 它管的是"这个会话里别拿打扰当策略"，不是一条持久权限记录。
+ */
+const modeDenials = new Map<string, Map<PanelMode, number>>();
+const noteDenial = (pid: string, target: PanelMode) => {
+  const m = modeDenials.get(pid) ?? new Map<PanelMode, number>();
+  m.set(target, (m.get(target) ?? 0) + 1);
+  modeDenials.set(pid, m);
+};
 
 /** 全局是否有已挂起（等全部会话结束）的重启任务 */
-const isRestartArmed = () => [...pendingAsk.values()].some((a) => a.then?.tool === 'restart_project' && a.armed);
+const isRestartArmed = () => pendingAsk.restartArmed();
 
 /**
  * 开机接力：真重启会把旧进程整个收掉，等着接力那个 setTimeout 根本活不到那时候 ——
@@ -173,122 +290,145 @@ const isRestartArmed = () => [...pendingAsk.values()].some((a) => a.then?.tool =
 let bootResumeOutbox: () => void = () => {};
 
 /**
- * 一轮的**流水条**：开工写一条 running、每走一步更新一步、收尾改掉状态。
+ * 这块面板自己派出去、**还没结算**的活有几件 —— 一次算全部面板，连名字一起给。
  *
- * 为什么非要有它：进程被杀 / 断电的时候，收尾那个 catch **一次都不会执行**，
- * 界面上的 error 也来不及写 —— 事后只能靠"事前落过一张纸"认出来。
- * 手法跟 pending-resume.json 一样，只是那个只管"重启前压着的一句话"，这个管每一轮。
+ * 为什么这件事必须由核心来算，而不是让界面自己看 `api.tasks.list`：
+ * 任务表是插件那本账，界面手里只有摘要（见 store.summarizedPanel），
+ * 而"它到底做完没有"是**面板的状态**，得跟 status 一样随广播走 —— 否则
+ * 侧栏、标签点点、会话框头部三处各读各的，口径必然不一致。
  *
- * 开机时扫一遍：还挂着 running 的，就是上一个进程崩在半路留下的，改成 crashed 留证。
+ * 判据只有两条：`originPanelId` 是这块面板（它派出去的），`status` 还活着
+ * （queued / running / cancelling）。**不数它自己承接的那条**：那件的
+ * originPanelId 是派给它的人，属于"我要交付的"，归 deliver_result 那条线管。
+ *
+ * 只扫一页账（`list()` 已经按时间倒序截到 100 条）而不是按面板各查一遍：
+ * 这个方法会在每次任务账变动时被叫一次，按面板循环等于同一份账数二十遍。
  */
-const TURN_JOURNAL = ".ensoul/state/turn-journal.json";
-let journalCache: any[] = [];
-let journalLoadedFor = '';
-registerProjectStorage('turn-journal', [TURN_JOURNAL]);
-const journalFile = () => projectDataPath(TURN_JOURNAL, workspaceRoot());
-function journalRead(): any[] {
-  const file = journalFile();
-  if (journalLoadedFor === file) return journalCache;
-  journalLoadedFor = file;
+const AWAITING_NAME_MAX = 4;
+const AWAITING_LIVE = ['queued', 'running', 'cancelling'];
+/**
+ * 任务服务的句柄 —— 由 boot 那段 `setTaskApi(tasks)` 旁边一起挂上。
+ *
+ * 为什么不直接读 plugins.ts 里那份：那个 `taskApi` 是插件宿主的私货，
+ * 没开出去读的口子。这里只要"能 list 一遍"这一件能力，自己攥一个句柄最省事，
+ * 也不给插件那边多开一个导出的口子。
+ */
+let taskApiRef: TaskApi | null = null;
+function awaitingMap(): Map<string, { count: number; names: string[] }> {
+  const out = new Map<string, { count: number; names: string[] }>();
+  if (!taskApiRef) return out;
+  let list: TaskRecord[] = [];
   try {
-    const j = JSON.parse(fs.readFileSync(journalFile(), "utf8"));
-    journalCache = Array.isArray(j && j.turns) ? j.turns : [];
+    list = taskApiRef.list();
   } catch {
-    journalCache = [];
+    // 还没选工作区 / tasks.json 坏了：这不是"没有在跑的活"，但也拿不出数来。
+    // 给空表而不是抛 —— 状态算不出来不该把这一轮收尾搞崩。
+    return out;
   }
-  return journalCache;
-}
-function journalWrite() {
-  const list = journalRead().slice(-20);
-  journalCache = list;
-  try {
-    fs.mkdirSync(path.dirname(journalFile()), { recursive: true });
-    fs.writeFileSync(journalFile(), JSON.stringify({ at: Date.now(), turns: list }, null, 2), "utf8");
-  } catch {}
-}
-/** 开工：落一条 running —— 这是"它现在真在跑"的唯一凭据 */
-function turnStart(panelId: string, at: number, text: string) {
-  journalRead().push({ panelId, at, step: "", note: "", text: String(text || "").slice(0, 120), status: "running" });
-  journalWrite();
-}
-function turnStep(panelId: string, step: string, note: string) {
-  const list = journalRead();
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    if (list[i].panelId === panelId && list[i].status === "running") {
-      list[i].step = step;
-      list[i].note = String(note || "").slice(0, 160);
-      break;
+  const byId = new Map<string, TaskRecord>();
+  for (const task of list) byId.set(String(task.id), task);
+  /**
+   * 这件活**真正归谁**：往上追到最顶上那条还没跨出本面板的祖先。
+   *
+   * 为什么不能只认 `originPanelId`：一件活派下去之后还会再派（工位 → 分身），
+   * 孙辈的 originPanelId 是工位面板，不是发起它的那块。只认直接发起的话，
+   * 「工位那一轮收工了、它派出去的分身还在跑」这段空档就数不出来 ——
+   * 界面于是说「交付完成」，而实际上还有人在干。
+   *
+   * 只认父子链上第一个存在的祖先（最多上溯 8 层，防坏账成环）。
+   */
+  const rootOwner = (task: TaskRecord): string => {
+    let cur: TaskRecord | undefined = task;
+    let owner = String(task.originPanelId || '');
+    for (let depth = 0; depth < 8 && cur; depth += 1) {
+      owner = String(cur.originPanelId || owner);
+      const parentId: string = String(cur.parentTaskId || '');
+      cur = parentId ? byId.get(parentId) : undefined;
     }
-  }
-  journalWrite();
-}
-function turnEnd(panelId: string, status: string) {
-  const list = journalRead();
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    if (list[i].panelId === panelId && list[i].status === "running") {
-      list[i].status = status;
-      list[i].endedAt = Date.now();
-      break;
+    return owner;
+  };
+  for (const task of list) {
+    if (!task || !AWAITING_LIVE.includes(String(task.status))) continue;
+    const owner = rootOwner(task);
+    if (!owner) continue;
+    const slot = out.get(owner) ?? { count: 0, names: [] };
+    slot.count += 1;
+    if (slot.names.length < AWAITING_NAME_MAX) {
+      // 标题就是界面上那么叫它的（分身的名字 / 工位的「员工名 · 任务名」），
+      // 取前一段当短名 —— 跟会话流里那一排小方块同一个口径（见 chat/subagents.ts）。
+      const title = String(task.title || '').trim();
+      const head = title.split(/\s*·\s*/)[0] || '';
+      slot.names.push(head || title || t('一件派生任务'));
     }
+    out.set(owner, slot);
   }
-  journalWrite();
-}
-function sweepJournal(): number {
-  let n = 0;
-  for (const t of journalRead()) {
-    if (t.status === "running") { t.status = "crashed"; t.endedAt = Date.now(); n += 1; }
-  }
-  if (n) journalWrite();
-  return n;
+  return out;
 }
 
-/** 只把该给界面看的那几个字段给界面：谁提的、点了之后跑什么，渲染层不用认识 */
-const askView = (a?: PendingAsk) =>
-  a
-    ? {
-        text: a.text,
-        confirm: a.confirm,
-        cancel: a.cancel,
-        defer: a.defer ?? '',
-        armed: Boolean(a.armed),
-        // 问题表单：渲染层照着它画（翻页 / 单选多选 / 自定义 / 跳过），核心不认识题目内容
-        ...(a.questions && a.questions.length ? { questions: a.questions } : {}),
-      }
-    : null;
+/**
+ * 「这一轮说完了」与「这件活做完了」是两件事，这条函数就是让两边都还看得见。
+ *
+ * `panel.status` **一个字不动** —— 它讲的是"这一轮怎么落的"，那是主进程在
+ * 收尾那一刻写死的既成事实（done / confirm / error）。这里只把"还差几件"
+ * 摆到面板上；"算不算交付"由读它的一方判（界面、侧栏、确认验收那道闸）。
+ *
+ * 判据因此只有一句：**awaitingTasks > 0 就不许说交付。**
+ */
+function recomputeAwaiting(): void {
+  const live = awaitingMap();
+  let dirty = false;
+  for (const [id, panel] of Object.entries(store.state.panels) as [string, Panel][]) {
+    const hit = live.get(id);
+    const before = Number(panel.awaitingTasks) || 0;
+    const after = hit ? hit.count : 0;
+    if (after > 0) {
+      if (before !== after || String(panel.awaitingNames || '') !== String(hit!.names)) dirty = true;
+      panel.awaitingTasks = after;
+      panel.awaitingNames = hit!.names;
+    } else if (before > 0 || panel.awaitingTasks !== undefined) {
+      delete panel.awaitingTasks;
+      delete panel.awaitingNames;
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    store.save();
+    refresh();
+  }
+}
 
+/**
+ * 任务账一变（派出去 / 结算 / 撤单）就重算一次 —— 但允许合并。
+ *
+ * 为什么合并：一次派单连着提交三件，每条都 commit 一次；一个面板收工同时结算
+ * 父子两条也各 commit 一次。每次都全量重算 + 存盘 + 广播纯属白烧。
+ * 60ms 的窗口足够把同一批动作并成一次，而人眼根本看不出这 60ms。
+ */
+let awaitingTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleAwaiting(): void {
+  if (awaitingTimer) return;
+  awaitingTimer = setTimeout(() => {
+    awaitingTimer = null;
+    try {
+      recomputeAwaiting();
+    } catch (e: any) {
+      console.error('[收尾] 重算派生任务账失败：', e?.message ?? e);
+    }
+  }, 60);
+  awaitingTimer.unref?.();
+}
 /** 推给所有窗口：每个窗口里的对话区自己挑自己那条 */
 function toAllWindows(channel: string, payload: any) {
   HOST.broadcast(channel, payload);
 }
 
 /**
- * 面板此刻住在哪 —— 告诉模型，它才知道自己在什么位置上被改写。
- *
- * 挂件窗口要单独说：它不在停靠树里（findPanel 找不到），但它照样是**活的面板**、
- * 照样会被对话改写。以前这里一律回“不在任何停靠位置” —— 模型看到那句就以为
- * 自己在对着一个不存在的东西说话，位置类的问题（“它在哪、多大”）它只能瞎猜。
- */
-function describePlace(panelId: string): string {
-  const w = store.panel(panelId)?.widget;
-  if (w) {
-    const bits = [
-      t('自己是一扇挂在屏幕上的挂件窗口'),
-      Math.round(w.x) + ',' + Math.round(w.y) + "  " + Math.round(w.width) + '×' + Math.round(w.height),
-      w.transparent ? t('背景透明') : w.card ? t('近黑卡面') : '',
-      w.onTop === false ? t('不置顶') : t('常驻置顶'),
-    ].filter(Boolean);
-    return bits.join(' · ') + t('（不在停靠树里；收回用 widget_dock action=off）');
-  }
-  const at = W.findPanel(store.state, panelId);
-  if (!at) return t('不在任何停靠位置');
-  return at.where === 'main' ? t('主窗口的标签组里') : t('一个独立浮窗里');
-}
-
-/**
  * 插件每轮交上来的补充说明（`api.addPrompt` 的产物）。
  *
- * 拼在本轮用户消息的末尾：它每轮都可能变（比如任务清单的进度），
- * 越容易变的东西越往后放，前面的缓存前缀才不会被它作废。
+ * 产物**不进本轮尾巴**，而是并进 `ctxBody` 走 `turnContext.sync`（见 doSend 里那段长注释）：
+ * 它可能时而变（任务清单进度、git 状态），越容易变的东西越往后放；
+ * 而"在历史里追加一条"比"每轮拼在尾巴上"便宜一个数量级 —— 稳定的轮次直接命中。
+ * 只有"每轮必然不同"的才该去尾巴（现在只有时钟那一行）。
  * 一个插件出错不许影响别的插件，更不许影响这一轮对话。
  */
 function pluginExtras(ctx: { panelId: string; host: string; kind: string }, fns: PluginPrompt[]): string {
@@ -307,86 +447,24 @@ function pluginExtras(ctx: { panelId: string; host: string; kind: string }, fns:
   return parts.join('\n\n');
 }
 
-/**
- * 模型条目没填 contextWindow 时的兜底窗口（token）。
- * 真值**逐条模型**给（providers 的 contextWindowOf 从 providers.json 里读），这里只是最后一道保险：
- * 从前它是唯一的来源，于是 32K 的免费模型和 1M 的长窗口模型共用一个分母，两边都是错的。
- */
-const FALLBACK_CONTEXT_TOKENS = 128_000;
-
-/** 这一轮这个模型的窗口 —— 解不出来就退兜底 */
-const contextTokensOf = (cfg: ModelConfig): number =>
-  typeof cfg.contextWindow === 'number' && Number.isFinite(cfg.contextWindow) && cfg.contextWindow > 0
-    ? Math.floor(cfg.contextWindow)
-    : FALLBACK_CONTEXT_TOKENS;
+const contextBudget = new ContextBudget(store);
 
 /**
- * 门槛按**这个模型自己的窗口**算：热时 80% 才压缩，逐字保留最近 16%。
- * 这个 80% 只在**缓存还热**时算数 —— 空闲过后门槛降到 25%（见 CACHE_IDLE_MS）。
- */
-const HOT_COMPACT_RATIO = 0.8;
-const COLD_COMPACT_RATIO = 0.25;
-const RETAIN_RATIO = 0.16;
-/**
- * 空闲到这一步，服务商的缓存基本已经过期。
+ * 执行侧的**声明账本**，按面板 id 复用。
  *
- * TTL 是服务端的事（各家从 5 分钟到几小时不等），客户端问不到也改不了 —— 只能估。
- * 这里取 4 小时，对齐 DeepSeek 文档给的下限（"几小时到几天"）：只在人明显离开过之后才认冷。
- * 判错的方向是不对称的，所以宁可判成"热"：判热只是放弃一次提前压（回到 80% 阈值，没有额外损失），
- * 判冷却可能在缓存还热着时动手，把本该命中的一轮打成全价。
- * 已知代价：对 TTL 只有 5 分钟的 Anthropic，这个门槛几乎永不触发 —— 它那侧的"空闲提前压"等于停用。
+ * 为什么按面板而不是按轮：修订号要能**跨轮连续**（模型上一轮取的表、这一轮又调
+ * 同名工具时才判得出"你手上那份已经过期了"）。轮内新建一本，跨轮就永远是 fresh，
+ * 等于这个账本不存在。面板关掉 / 会话从头开始时由 execLedgersForget 清掉。
  */
-const CACHE_IDLE_MS = 4 * 60 * 60_000;
-/**
- * 缓存反正已经冷时，压缩是白捡的：那一轮每个 token 本来就要全价重算，
- * 把长会话压短，这一次就便宜 —— 所以门槛从 80% 降到 25%，且不看时间也别等它涨满。
- * 两个门槛都按**那一轮模型自己的窗口**算，见下面 compactAt 那几行。
- */
+const execLedgers = new Map<string, ToolLedger>();
 
-/** 粗估 token：中文约一个字一个，代码/英文约四字符一个，取三折中；结构化工具存档（toolCalls）同样要计入。
- *  带 `sent` 的消息（运行时快照、参考件那一类）模型看到的是 `sent` 那一份，按它算才准。 */
-const estimateTokens = (msgs: ChatMessage[]) =>
-  Math.round(
-    msgs.reduce(
-      (n, m) =>
-        n
-        + (m.sent ?? m.content)?.length / 3
-        + (m.toolCalls?.reduce((t, c) => t + c.args.length + c.result.length, 0) ?? 0) / 3
-        + (m.role === 'user' ? (m.images?.length ?? 0) : 0) * 800,
-      0,
-    ),
-  );
-
-/**
- * 压缩时用哪个模型写纪要：**问一遍插件**（`api.addCompactPick`），没人答、或者答的那个
- * 已经没了（提供方被删、模型被去掉），就用这块面板自己选的那个。
- *
- * 为什么要有这一问：写纪要是"把旧对话缩成条目"，不需要挑模型时看重的那个智商，
- * 而用户为了让聊天聪明往往把面板挂在最贵的一档 —— 压缩于是白付那份钱。
- * 挑谁是**策略**，不是核心该写死的道理，所以核心只留"问一句"这个动作。
- * 手动 /compress 与自动压缩共用这一份，改一处两条路都生效。
- */
-function compactModelOf(
-  picks: ((ctx: ToolContext | null) => string)[],
-  ctx: ToolContext,
-  fallback: ModelConfig,
-): ModelConfig {
-  for (const fn of picks) {
-    let pick = '';
-    try {
-      pick = String(fn(ctx) ?? '').trim();
-    } catch (e: any) {
-      // 一个插件出错只算它没意见，压缩照常
-      console.error('[插件] addCompactPick 出错：', e?.message ?? e);
-      continue;
-    }
-    const r = pick ? resolvePick(pick) : null;
-    // 还得真有密钥：配了提供方却忘了填 key 的话，用它去压只会拿到一个 401，
-    // 那比"多花点钱"糟 —— 退回面板自己那个，压缩照常。
-    if (r && r.apiKey) return { ...r, think: fallback.think };
-  }
-  return fallback;
-}
+/** 面板没了就把它那本账一起丢掉（不清的话长跑下来这里会攒一堆死条目） */
+const execLedgersForget = (panelId: string): void => {
+  const hit = execLedgers.get(String(panelId || ''));
+  if (!hit) return;
+  hit.forget();
+  execLedgers.delete(String(panelId || ''));
+};
 
 /*
  * 便签（`==…==` 圈出来的重点）**不住在核心里**。
@@ -404,868 +482,64 @@ function compactModelOf(
  *      核心仍然不认识便签，它只认识"有插件想在摘要里留一句话"。
  */
 
-/**
- * 剪贴板里的图落到磁盘。
- * 不把 base64 存进 workspace.json：那是全量读写的 JSON，塞几张截图进去，
- * 之后每次 save 都要序列化几 MB。
- */
-function saveShot(dataUrl: string): string {
-  const m = /^data:(image\/[a-z+]+);base64,(.+)$/i.exec(String(dataUrl || ''));
-  if (!m) return '';
-  const ext = m[1].split('/')[1].toLowerCase().replace('jpeg', 'jpg').replace('+xml', '');
-  const dir = userDataPath('shots');
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.${ext}`);
-    fs.writeFileSync(file, Buffer.from(m[2], 'base64'));
-    return file;
-  } catch {
-    return '';
-  }
-}
-
-/** 磁盘上的图读回成模型要的形态 */
-function shotPart(file: string) {
-  const url = imageUrl(file);
-  return url ? { type: 'image_url', image_url: { url } } : null;
-}
-
-/**
- * 一张图变成模型认的 URL —— **两种都给得进来**：
- *   · data URL：界面粘进输入框、还没落盘的那种；
- *   · 磁盘路径：待发队列里的那条（排队那一刻就已经落过盘了，路径才是它的原样）。
- * 读不动就返回 null（一张图不该把整轮对话打死）。
- */
-function imageUrl(file: string): string | null {
-  const s = String(file || '');
-  if (!s) return null;
-  // data URL 原样交给接口，不落盘也不解 base64
-  if (/^data:image\//i.test(s)) return s;
-  const ext = path.extname(s).slice(1).toLowerCase() || 'png';
-  const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
-  try {
-    return `data:${mime};base64,${fs.readFileSync(s).toString('base64')}`;
-  } catch {
-    return null;
-  }
-}
-
-/** 排队 / 接力时收一张图：data URL 落盘成路径，已经是路径的原样留下（别丢） */
-function keepShot(v: string): string {
-  const s = String(v || '');
-  if (/^data:image\//i.test(s)) return saveShot(s);
-  return s && fs.existsSync(s) ? s : '';
-}
-
-/**
- * 把插件的状态部件接上。**启动时和每轮对话前各要一次** ——
- * 只在对话里接的话，重启之后到第一次发消息之前，输入框那一排是空的，
- * 看着就像这个功能没了。
- *
- * 插件里写的函数可能是烂的，所以逐个包一层 try：一个坏部件不能让整次广播挂掉。
- */
-function wireStatus(items: StatusItem[]) {
-  // 留一行痕迹：插件到底加载进来没有、挂上了几个部件。
-  // 这东西出问题时的表现只是"界面空着"，没有日志就只能靠猜（今天就猜错了两轮）。
-  try {
-    fs.appendFileSync(
-      userDataPath('plugins.log'),
-      `[${new Date().toISOString()}] 状态部件 ${items.length} 个：${items.map((i) => i.id).join(', ') || '（无）'}\n`,
-    );
-  } catch {
-    /* 记不上就算了，不能因为写日志挡住功能 */
-  }
-
-  store.setStatusSource((pid) =>
-    items
-      .map((s) => {
-        try {
-          const text = s.text(pid, null);
-          if (!text) return null;
-          // 菜单是可选的：没有就是一块死字，跟以前长一样
-          const menu = s.menu?.(pid, null) || undefined;
-          return { id: s.id, slot: s.slot === 'head' ? ('head' as const) : ('composer' as const), text, title: s.title?.(pid, null), menu };
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean) as { id: string; slot: 'composer' | 'head'; text: string; title?: string; menu?: import('../shared/types').PluginStatusMenu }[],
-  );
-}
-
-/**
- * 插件注册的斜杠命令接上，和状态部件同一批线：开机、以及每条消息前各一次 ——
- * 插件可能刚被改过，候选表要跟着新。handler 不过 IPC，广播里只放画弹层要的字段。
- */
-function wireCommands(items: SlashCommandReg[]) {
-  store.setCommandSource(() => items.map(({ id, label, hint }) => ({ id, label, hint })));
-}
-
-/**
- * 把能力清单落盘。
- *
- * 为什么不只打一行日志：启动器用的是 `stdio: 'ignore'`（见 scripts/launch.js），
- * stdout 直接丢掉 —— 日志根本读不到。落盘才是**能被外部读到**的证据，
- * 顺带还是一件真有用的东西：从此"这软件有哪些能力"可以被程序问出来，
- * 而不是只存在于 Electron 的 ipcMain 里。
- */
-function dumpRpcTable() {
-  const channels = rpcChannels();
-  const msg = `[能力清单] rpc 表里 ${rpcCount()} 条：${channels.slice(0, 8).join(', ')} …`;
-  console.log(msg);
-  try {
-    const file = userDataPath('rpc-channels.json');
-    fs.writeFileSync(file, JSON.stringify({ at: Date.now(), count: channels.length, channels }, null, 2));
-  } catch (e: any) {
-    console.error('[能力清单] 落盘失败：', e?.message ?? e);
-  }
-}
+const workspaceMigration = new WorkspaceMigration({ migrateLegacy: migrateWorkspaceState, prepare: preparePluginStorage, migrate: migrateRuntimeData });
 
 function registerIpc() {
-  // 把真的 ipcMain 包一层：每条 handle 顺手抄进 rpc 表（见 rpc.ts）。
-  // 下面这 100 条 handler **一个字都没改**，行为与包装前完全一致，
-  // 多出来的只是：世上终于有一份知道"这软件有哪些能力"的清单。
+  // 注册 Electron 的通道，同时保留进程内的通道表供无窗口验证使用。
   const ipcMain = wrapIpcMain(rawIpcMain);
+  registerBrowserGuestIpc(rawIpcMain, {
+    workspace: workspaceRoot,
+    panel: (id) => store.panel(id),
+    patch: (id, patch) => {
+      if (store.patchPanel(id, patch)) refresh();
+    },
+  });
+  const draftOwnerFromEvent = (event: unknown) => {
+    const win = HOST.windowFromEvent(event);
+    if (!win || win.isDestroyed()) return null;
+    const webContentsId = win.webContentsId;
+    const hostKey = windows.isMain(webContentsId) ? MAIN_HOST : windows.windowIdOf(webContentsId);
+    return hostKey ? { webContentsId, hostKey } : null;
+  };
+  registerDraftMediaIpc(rawIpcMain, draftMedia, draftOwnerFromEvent, (panelId, draft) =>
+    Boolean(store.patchPanel(panelId, { draft })));
+
+  const nativeDraftSubmission = (panelId: string, draft: unknown, event: unknown) => {
+    let retain = draftMedia.captureRejection(panelId, draft, draftOwnerFromEvent(event));
+    let accepted = false;
+    return {
+      onAccepted: () => {
+        accepted = true;
+        retain = undefined;
+      },
+      finish: <T extends { ok: boolean }>(result: T) => {
+        const retainedDraftId = !accepted && !result.ok ? retain?.() : undefined;
+        return { ...result, accepted, ...(retainedDraftId ? { retainedDraftId } : {}) };
+      },
+    };
+  };
+  const submissionFailure = (error: unknown) => ({
+    ok: false, error: error instanceof Error ? error.message : String(error),
+  });
+  const pendingReadFailure = () => ({ ok: false as const, error: t('还有图片在读取中，请稍后再发送。') });
 
   // ------------------------------------------------------------ 工作区
   ipcMain.handle('ws:state', () => store.publicState());
 
-  // 布局骨架：抓当前工作区的形状 / 照一份形状重排。
-  // 核心只知道"形状"，不知道"切片"这回事 —— 存在哪、叫什么名，全是用它的人的事。
-  ipcMain.handle('layout:sketch', () => store.sketchLayout());
-  ipcMain.handle('layout:apply', (_e, sketch: any, extra?: any) => {
-    const ok = store.applySketch(sketch, extra);
-    refresh();
-    return ok;
+  registerPanelIpc(ipcMain, {
+    store,
+    refresh,
+    openWidgetEditor: (id) => windows.openWidgetEditor(id),
+    forgetExecution: execLedgersForget,
+    reopen: (id) => outbox.reopen(id, workspaceRoot()),
+    hasDraftMedia: (id) => draftMedia.hasContent(id),
+    ownsDraft: (id, event) => draftMedia.isOwnedBy(id, draftOwnerFromEvent(event)),
   });
-
-  // ------------------------------------------------------------ 面板
-  ipcMain.handle('panel:create', (_e, partial: Partial<Panel>, target?: DockTarget) => {
-    const panel = store.createPanel(partial ?? {}, target);
-    refresh();
-    return panel;
-  });
-
-  // 关闭 = 收进"最近关闭"，不是真删 —— 手滑关掉还能捞回来
-  ipcMain.handle('panel:close', (_e, id: string) => {
-    const ok = store.closePanel(id);
-    refresh();
-    return ok;
-  });
-
-  ipcMain.handle('panel:patch', (_e, id: string, patch: Partial<Panel>) => {
-    const next = store.patchPanel(id, patch);
-    // 纯草稿更新只持久化到 store，不向全窗口广播整棵工作区树，避免打字期间产生界面卡顿
-    const keys = patch ? Object.keys(patch) : [];
-    const onlyDraft = keys.length === 1 && keys[0] === 'draft';
-    if (!onlyDraft) refresh();
-    return next;
-  });
-
-  ipcMain.handle('panel:activate', (_e, id: string) => {
-    if (store.panel(id)?.widget) windows.openWidgetEditor(id);
-    else store.activate(id);
-    refresh();
-    return true;
-  });
-
-  /**
-   * 一块面板的完整正文 —— 广播里只发骨架，正文按需拉。
-   * 只有真正要画对话的那一块（ChatDock）会调它，一次一条，不再每广播一次拖十几 MB。
-   */
-  ipcMain.handle('panel:body', (_e, id: string) => store.panelFull(String(id || '')));
-
-  ipcMain.handle('panel:rollback', (_e, id: string) => {
-    const panel = store.panel(id);
-    if (!panel || !panel.revisions || panel.revisions.length === 0) return false;
-    const last = panel.revisions.pop()!;
-    // 留存当前状态到 redo 栈（防止点错，支持双向恢复）
-    if (!panel.redoRevisions) panel.redoRevisions = [];
-    panel.redoRevisions.push({
-      at: Date.now(),
-      kind: panel.kind,
-      title: panel.title,
-      look: JSON.parse(JSON.stringify(panel.look || {})),
-      spec: JSON.parse(JSON.stringify(panel.spec || {})),
-      note: last.note ? `改动前：${last.note}` : t('回退前的状态'),
-    });
-    if (last.kind && last.kind !== panel.kind) {
-      panel.kind = last.kind;
-    }
-    panel.title = last.title;
-    panel.look = last.look;
-    panel.spec = last.spec;
-    panel.updatedAt = Date.now();
-    store.save();
-    refresh();
-    return true;
-  });
-
-  ipcMain.handle('panel:redo', (_e, id: string) => {
-    const panel = store.panel(id);
-    if (!panel || !panel.redoRevisions || panel.redoRevisions.length === 0) return false;
-    const next = panel.redoRevisions.pop()!;
-    if (!panel.revisions) panel.revisions = [];
-    panel.revisions.push({
-      at: Date.now(),
-      kind: panel.kind,
-      title: panel.title,
-      look: JSON.parse(JSON.stringify(panel.look || {})),
-      spec: JSON.parse(JSON.stringify(panel.spec || {})),
-      note: next.note,
-    });
-    if (next.kind && next.kind !== panel.kind) {
-      panel.kind = next.kind;
-    }
-    panel.title = next.title;
-    panel.look = next.look;
-    panel.spec = next.spec;
-    panel.updatedAt = Date.now();
-    store.save();
-    refresh();
-    return true;
-  });
-
-  // ---------------------------------------------------------- 修订历史
-
-  /** 某个面板改过哪些版本（新的在前） */
-  ipcMain.handle('panel:history', (_e, panelId: string) => store.history(panelId));
-
-  /** 恢复到指定那一版 —— 不用一版一版往回退 */
-  ipcMain.handle('panel:restore', (_e, panelId: string, index: number) => {
-    const ok = store.restoreRevision(panelId, index);
-    refresh();
-    return ok;
-  });
-
-  // ---------------------------------------------------------- 收纳区（顶上那条）
-
-  ipcMain.handle('cmp:list', () => store.componentRefs());
-
-  /** 这一页的两处来源各在哪、各几条 —— 空着的时候用它说清"为什么空" */
-  ipcMain.handle('cmp:where', () => store.componentDirs());
-
-  /** 把面板收进收纳区：整个面板（对话、草稿、状态）搬走，布局里把它摘掉 —— 顺手声明 + 钉住 */
-  ipcMain.handle('cmp:save', (_e, panelId: string, name: string, targetIndex?: number) => {
-    const c = store.stowPanel(panelId, name, targetIndex);
-    refresh();
-    return c;
-  });
-
-  /**
-   * 把**整个标签组**收进收纳区：组里每个面板各收一件。
-   *
-   * 一组标签没有"本体"（收进去的是一个个面板），所以走的是同一段批量收纳，
-   * 只是名单换成这一组里的全部。返回真收成的件数 —— 界面上要凭它说话。
-   */
-  ipcMain.handle('cmp:saveGroup', (_e, tabId: string, windowId?: string, targetIndex?: number) => {
-    const n = store.stowTabGroup(tabId, windowId, targetIndex);
-    refresh();
-    return n;
-  });
-
-  /** 收纳区组件手动排序：拖拽重排后持久化保存 */
-  ipcMain.handle('cmp:reorder', (_e, order: string[]) => {
-    const ok = store.reorderComponents(order);
-    refresh();
-    return ok;
-  });
-
-  /**
-   * 给一块面板写下**组件声明** —— 组件由这条进来才算数（类型不算数）。
-   * 面板继续开着：声明只是把它永久保存下来，立刻出现在 设置 → 组件。
-   * **不往顶上那条收纳区加东西** —— 那是 `cmp:pin` 的事，声明 ≠ 钉住。
-   */
-  ipcMain.handle('cmp:declare', (_e, panelId: string, name: string) => {
-    const c = store.declareComponent(panelId, name);
-    refresh();
-    return c;
-  });
-
-  /** 给一条组件**改名**：声明名和面板标题一起改，做法文件跟着走 */
-  ipcMain.handle('cmp:rename', (_e, id: string, name: string) => {
-    const ok = store.renameComponent(id, name);
-    refresh();
-    return ok;
-  });
-
-  ipcMain.handle('cmp:remove', (_e, id: string) => {
-    store.removeComponent(id);
-    refresh();
-    return store.componentRefs();
-  });
-
-  /** 收进顶上那条收纳区（钉住）—— 内容不动，只是条上多一格 */
-  ipcMain.handle('cmp:pin', (_e, id: string) => {
-    const ok = store.pinComponent(id);
-    refresh();
-    return ok;
-  });
-
-  /**
-   * **释放**：从顶上那条撤下来。跟删除是两回事 —— 本体一个字符不丢，
-   * 组件库里那一条照旧在、照样能打开。
-   */
-  ipcMain.handle('cmp:unpin', (_e, id: string) => {
-    const ok = store.unpinComponent(id);
-    refresh();
-    return ok;
-  });
-
-  /** 克隆一条组件：照它这一刻的样子**再开一块新的**（新 id、新对话线程），原件不动 */
-  ipcMain.handle('cmp:clone', (_e, id: string, target?: DockTarget, index?: number) => {
-    const p = store.cloneComponent(id, target, index);
-    refresh();
-    return p?.id ?? null;
-  });
-
-  // 从收纳区打开面板：带了 target 就是"拖到哪儿就开在哪儿"。
-  // 打开的是**同一个面板**（id 和对话都接着原来那份），不是照它复制一个；
-  // 条目不消费 —— 已经开着就切过去/挪到落点，不开第二份，文件也一个字不动。
-  ipcMain.handle('cmp:create', (_e, id: string, target?: DockTarget, index?: number) => {
-    const p = store.openComponent(id, target, index);
-    refresh();
-    return p?.id ?? null;
-  });
-
-  /** 收纳区上最多摆几个 —— 纯显示偏好，但存进工作区，重启和换窗口都还在 */
-  ipcMain.handle('cmp:setBarMax', (_e, n: number) => {
-    store.setComponentBarMax(Number(n));
-    refresh();
-    return store.componentBarMax();
-  });
-
-  /**
-   * 把一条组件**导出成一个文件** —— 导的是**做法**（类型、外观、提示词、按钮），
-   * **对话不带**：那是这台机器上的工作记录，送组件不送聊天。
-   */
-  ipcMain.handle('cmp:export', async (_e, id: string) => {
-    const pack = store.exportComponent(String(id || ''));
-    if (!pack) return { ok: false, error: t('找不到这条组件的本体。') };
-    // 文件名里不能出现 \ / : * ? " < > |，有些系统直接拒绝
-    const safe = pack.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || 'component';
-    const opts = {
-      title: t('把这条组件导出成一个文件'),
-      defaultPath: `${safe}.ensoul.json`,
-      filters: [{ name: t('EnSoul 组件'), extensions: ['json'] }],
-    };
-    const r = await HOST.pickSaveFile(opts);
-    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
-    try {
-      fs.writeFileSync(r.filePath, pack.json, 'utf8');
-    } catch (e) {
-      return { ok: false, error: `写不进去：${e instanceof Error ? e.message : String(e)}` };
-    }
-    return { ok: true, path: r.filePath, bytes: Buffer.byteLength(pack.json, 'utf8') };
-  });
-
-  /** 导入一个组件文件 —— 落到 设置 → 组件 里（新面板 id，跟原件各是各的） */
-  ipcMain.handle('cmp:import', async () => {
-    const opts = {
-      title: t('挑一个组件文件导进来'),
-      properties: ['openFile' as const],
-      filters: [{ name: t('EnSoul 组件'), extensions: ['json'] }],
-    };
-    const r = await HOST.pickOpenFile(opts);
-    if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
-    try {
-      const raw = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8'));
-      const ref = store.importComponent(raw);
-      if (!ref) return { ok: false, error: t('这个文件不像导出的组件（缺 component 那一段）。') };
-      refresh();
-      return { ok: true, name: ref.component || ref.name, id: ref.id };
-    } catch (e) {
-      return { ok: false, error: `读不了这个文件：${e instanceof Error ? e.message : String(e)}` };
-    }
-  });
-
-  // ---------------------------------------------------------- 最近关闭
-
-  ipcMain.handle('closed:list', () => store.closedPanels());
-
-  /** 把收起来的面板放回来 */
-  ipcMain.handle('closed:reopen', (_e, id: string) => {
-    const ok = store.reopenPanel(id);
-    refresh();
-    return ok;
-  });
-
-  /** 彻底忘掉一条 */
-  ipcMain.handle('closed:forget', (_e, id: string) => {
-    store.forgetClosed(id);
-    refresh();
-    return store.closedPanels();
-  });
-
-  // ------------------------------------------------------------ 停靠（拖放的落点）
-  /**
-   * 唯一入口。mode = center 就是并入那个标签组；四边之一就是在那旁边
-   * 自然分成新的一块 —— 没有单独的"切分"命令，分块是拖出来的结果。
-   */
-  ipcMain.handle('dock:drop', (_e, panelId: string, target: DockTarget, index?: number) => {
-    if (!store.panel(panelId)) return false;
-    store.dock(panelId, target, index);
-    refresh();
-    return true;
-  });
-
-  ipcMain.handle('dock:dropTab', (_e, tabId: string, target: DockTarget, fromWindowId?: string) => {
-    store.dockTab(tabId, target, fromWindowId);
-    refresh();
-    return true;
-  });
-
-  /** 标签栏高度（浮窗和主窗口同一条，见 .tabstrip）—— 新浮窗的锚点压在它中间 */
-  const STRIP_MID = 17;
-
-  /** 把整个标签组拖出去 → 它自己变成一个新浮窗（组里的面板一起走） */
-  ipcMain.handle('tabs:detach', (_e, tabId: string, fromWindowId?: string, rawSize?: any) => {
-    const size = windows.floatSize(rawSize);
-    // 和拖动途中撕出来的走**同一个锚点**：从哪条标签栏拖出去，手感都一样
-    const win = store.detachTabGroup(tabId, anchoredAt(size, rawSize), fromWindowId, size);
-    refresh();
-    return Boolean(win);
-  });
-
-  ipcMain.handle('split:ratio', (_e, splitId: string, ratio: number, windowId?: string) => {
-    store.setRatio(splitId, ratio, windowId);
-    refresh();
-    return true;
-  });
-
-  ipcMain.handle('tabs:close', (_e, tabId: string, windowId?: string) => {
-    store.closeTabGroup(tabId, windowId);
-    refresh();
-    return true;
-  });
-
-  // ------------------------------------------------------------ 浮窗
-  /**
-   * 面板被拖出了**原来那条标签栏**（不再要求拖到整个窗口外面）。落到哪儿由光标下面的窗口决定：
-   *   还是原来那个窗口 → 它自己变成一块新的浮窗（浏览器那种手感：拖出来就是拿出来）
-   *   主窗口     → 停靠回主窗口的标签组
-   *   别的浮窗   → 并进那个浮窗（浮窗也是容器，所以这是天然的）
-   *   哪儿都不是 → 它自己变成一个新的浮窗
-   */
-  ipcMain.handle('panel:openFloat', (_e, panelId: string, size?: { width: number; height: number }) => {
-    // size 由渲染层量出来（CSS 像素），窗口要的是屏幕 DIP —— 缩放开着时差一个乘区
-    const f = getZoom();
-    const s = size
-      ? { width: Math.max(360, Math.round(size.width * f)), height: Math.max(360, Math.round(size.height * f)) }
-      : { width: 540, height: 620 };
-    const win = store.detachPanel(panelId, undefined, s);
-    refresh();
-    return Boolean(win);
-  });
-
-  ipcMain.handle('panel:detach', (_e, panelId: string, fromWindowId?: string, rawSize?: any) => {
-    // 判断“光标底下是谁”要用**真实**光标点；夹取过的那个是给“新窗口开在哪儿”用的 ——
-    // 它先减了 60/24 再往工作区里塞，贴着屏幕边拖的时候会把判定带到别的窗口上去。
-    const cursor = windows.cursorPoint();
-    const size = windows.tearSize(rawSize);
-    const at = anchoredAt(size, rawSize);
-    const under = windows.windowAt(cursor);
-    // 光标底下就是它**原来待的那个窗口**：本意是"从标签栏里拿出来"，不是"拖回去"。
-    // 旧行为是并回主窗口 —— 那时只有一路拖到窗口外才走到这儿，现在离开标签栏就会走到。
-    const sameHost = under?.kind === 'main' ? !fromWindowId : under?.kind === 'floating' && under.windowId === fromWindowId;
-    if (sameHost) {
-      store.detachPanel(panelId, at, size);
-      refresh();
-      return true;
-    }
-    if (under?.kind === 'main') {
-      store.dock(panelId, { where: 'main', tabId: W.firstTabGroup(store.state.layout).id, mode: 'center' });
-    } else if (under?.kind === 'floating') {
-      const win = store.state.floating.find((w) => w.id === under.windowId);
-      if (win && !W.tabOfPanel(win.root, panelId)) {
-        store.dock(panelId, { where: 'floating', windowId: win.id, tabId: W.firstTabGroup(win.root).id, mode: 'center' });
-      } else {
-        store.detachPanel(panelId, at, size);
-      }
-    } else {
-      store.detachPanel(panelId, at, size);
-    }
-    refresh();
-    return true;
-  });
-
-  /** 归一化：浮窗整棵树并回主窗口 */
-  ipcMain.handle('window:attach', (_e, windowId: string) => {
-    store.attachWindow(windowId);
-    refresh();
-    return true;
-  });
-
-  // ------------------------------------------------------------ 窗口
-  ipcMain.handle('win:control', (e, action: 'minimize' | 'maximize' | 'close') => {
-    const win = HOST.windowFromEvent(e);
-    if (!win || win.isDestroyed()) return false;
-    if (action === 'minimize') win.minimize();
-    // 主窗口走系统最大化；浮窗是 resizable: false（为了关掉系统缩放边框），
-    // 系统最大化在那种窗口上会被忽略 —— 由我们自己改 bounds
-    else if (action === 'maximize') {
-      if (win.isResizable()) {
-        if (win.isMaximized()) win.unmaximize();
-        else win.maximize();
-      } else {
-        windows.toggleMaximize(win.raw as never);
-      }
-    } else win.close();
-    return true;
-  });
-
-  /**
-   * 拖浮窗的标题栏、拉大小。界面只上报"按下 / 移动 / 松开"三个信号，
-   * 指针坐标由主进程用 screen.getCursorScreenPoint() 自己取 ——
-   * 渲染层的 screenX 单位随平台和缩放而变，从渲染层传坐标再换算会把位置算飞。
-   */
-  const windowIdOfSender = (e: Electron.IpcMainEvent) => {
-    const win = HOST.windowFromEvent(e);
-    return win ? windows.windowIdOf(win.webContentsId) : null;
-  };
-
-  /** 发信号的是哪个窗口：main 或浮窗 id。拖动途中撕下来的那块要认它 */
-  const sourceKeyOf = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): string | null => {
-    const win = HOST.windowFromEvent(e);
-    if (!win || win.isDestroyed()) return null;
-    if (windows.isMain(win.webContentsId)) return 'main';
-    return windows.windowIdOf(win.webContentsId);
-  };
-
-  // 落点探测的答复通道：光标底下那扇窗算完落点，从这里回给主进程
-  ipcMain.on('drop:probe:reply', (_e, id: number, hit: unknown) => windows.answerProbe(id, hit));
-
-  /**
-   * 「光标底下是谁、它说落在哪」—— 把一个标签拖到**别的窗口**上时唯一的判定入口。
-   *
-   * 由**光标底下那扇窗**自己用 DOM 回答（windows.probeAt → 渲染层的 probeAt），
-   * 和拖浮窗共用同一条通道：提示和落地动作必然是同一个判定，不会各说各的。
-   * `own` = 光标还在发问那扇窗自己里面（那就不该走这条，窗口内那套更准）。
-   */
-  ipcMain.handle('win:probeCursor', async (e, draw = false) => {
-    const key = sourceKeyOf(e);
-    const res = await windows.probeAt(windows.cursorPoint(), undefined, Boolean(draw));
-    if (!res) return { target: null, hit: null, own: false };
-    return { target: res.target, hit: res.hit, own: res.target === key };
-  });
-
-  /**
-   * 松手之后这扇窗去哪儿 —— 拖浮窗和「拖动途中撕下来」共用这一段。
-   *
-   * 落点由**光标底下那扇窗**回答（windows.probeAt），这里只把答案翻译成归宿。
-   * 四种归宿和面板拖拽那套是同一份语义，所以界面上说的和真正发生的一定是一件事：
-   *   标签栏 → 并进那组标签；
-   *   四边   → 在那块面板旁边分栏；窗口边上 → 在根上分一块（侧窗，均等）；
-   *   哪扇窗都不是（含「丢回自己来的那扇」）→ 留在原地当浮窗
-   */
-  const landWindow = (
-    windowId: string,
-    res: { target: string; hit: DropHit | null } | null,
-  ) => {
-    const me = store.state.floating.find((w) => w.id === windowId);
-    /*
-     * 落在**顶上那条收纳区**上：把这一拖带来的面板收进收纳区，这块窗口随之消失。
-     *
-     * 这一段必须排在"没有落点就什么都不做"**前面**：收纳区在主窗口的顶栏上，
-     * 不在任何标签组里，往下走就会被当成"停在空处"，浮窗原样留在屏幕上 ——
-     * 界面上一句"收进收纳区"说完，什么都没发生。
-     *
-     * 面板一旦离开标签栏就当场撕成浮窗（浏览器那套），所以"拖到收纳区上"这条路上，
-     * 光标底下压着的是**这一拖自己那块窗口**，而不是原来那一组 —— 名单只能靠它带下来。
-     */
-    if (res?.hit && res.hit.bar) {
-      /*
-       * 收的是这扇窗里装着的面板。
-       *
-       * 用不着另记一份"这一拖带来了什么"：撕下来的那块窗口本来就是新开的，
-       * 里面只装着这一拖带来的东西（一个面板，或者一整组标签）。
-       * 拖**整块浮窗**那条路也落在同一句话上 —— 窗口压在收纳区上，
-       * 意思就是"把它装的东西收起来"，跟它是怎么被拖过来的无关。
-       *
-       * 哪些收不动（这一轮还在跑的面板、空壳）由 store 那边一件件判，
-       * 这里不重复一遍规则：两处各写一份，早晚会有一处漏掉。
-       */
-      const root = me?.root;
-      const ids = root ? W.tabGroupsOf(root).flatMap((t) => t.panels) : [];
-      store.stowPanels(ids, res.hit.barIndex);
-      return;
-    }
-    if (!res || !res.hit) {
-      /*
-       * 没有落点 = 停在空处，或者停在**面板主体**上（离标签栏和四条边缘带都够远）。
-       *
-       * 这里**什么都不做**，尤其不许"并回去"。并入只有一个入口：**落到标签栏上**。
-       *
-       * 上一版在这里加过一条"光标还在另一扇窗身上就并进去"，本意是修"并不回来"，
-       * 结果是：从窗口里往外拖一块标签，松手时人还在主体上 —— 想分出来的那块浮窗
-       * 当场被并回去，浮窗根本立不起来。主体内不是标签栏，它的意思是"就留在这儿"。
-       */
-      // 落在桌面上（哪扇窗都不是）：本来挂着的、而且已经拖离宿主了 —— 这才是「拽出来」
-      // （只是想在宿主上挪个位置，不该被判成脱离）
-      if (me?.parent && !windows.cursorInside(me.parent)) store.setWindowParent(windowId, undefined);
-      return;
-    }
-    const { target, hit } = res;
-    const where = target === 'main' ? { where: 'main' as const } : { where: 'floating' as const, windowId: target };
-    /*
-     * 浮窗之间**只并标签，不分栏**。
-     *
-     * 浮窗是"临时拎出来看的一块"，里面再切成左右两栏，界面就成了一份缩小的次级本体 ——
-     * 和主窗口抢同一件事，还挤得看不清。所以落在浮窗的边上、或者贴到它的外沿，
-     * 一律降级成"并进它那一组标签"；分栏只发生在主窗口里（那边有地方）。
-     */
-    const hostIsFloat = target !== 'main';
-    if (hit.tabId && hit.mode === 'tabs') {
-      // 标签栏 → 并进这组标签。这是**唯一**的并入入口，浮窗和主窗口都一样
-      store.mergeWindowInto(windowId, target, hit.tabId, hit.index);
-    } else if (hit.tabId && hit.mode === 'center' && !hostIsFloat) {
-      /*
-       * 正中 → **嵌成挂件**：浮窗里那块面板贴到这块区域上，浮窗本身随之消失。
-       *
-       * 只认**单面板**的浮窗：多面板的浮窗在这里会被拆成一堆挂件叠在一起，
-       * 那不是"嵌进去"，是把它打散。多面板要走这条得先在浮窗里合并成一个标签。
-       */
-      store.floatWindowInto(windowId, where, hit.tabId);
-    } else if (hit.tabId && hit.mode && !hostIsFloat) {
-      store.dockWindowBeside(windowId, where, hit.tabId, hit.mode as 'left' | 'right' | 'top' | 'bottom');
-    } else if (hit.side && !hostIsFloat) {
-      store.dockWindowAtSide(windowId, where, hit.side);
-    } else if (hostIsFloat) {
-      // 浮窗身上只有"标签栏"这一个落点（见渲染层 onlyTabs），走到这儿只可能是
-      // 中心区（center）那一种 —— 那也是并进去
-      store.mergeWindowInto(windowId, target, hit.tabId, hit.index);
-    }
-    // 主窗口的其余落点：什么都不做。**不要**在这里加"总有归宿"的兜底 ——
-    // 兜底会让"停在主体上"被解释成某个归宿，撕出来的浮窗当场被并回去。
-  };
-
-  ipcMain.on('float:dragBegin', (e) => {
-    const id = windowIdOfSender(e);
-    if (id) windows.beginGrab(id);
-  });
-
-  ipcMain.on('float:dragMove', (e) => {
-    const id = windowIdOfSender(e);
-    if (id) windows.moveGrab(id);
-  });
-
-  ipcMain.on('float:dragEnd', async (e) => {
-    const id = windowIdOfSender(e);
-    if (!id) return;
-    // 先问落点、再收会话：draw: false 是因为马上要落地了，不必再画一个提示框
-    const res = await windows.probeAt(windows.cursorPoint(), id, false, true);
-    windows.endGrab(id);
-    landWindow(id, res);
-    store.reapEmptyWindows();
-    refresh();
-  });
-
-  // ------------------------------------ 拖动途中就把标签撕下来（浏览器那套）
-
-  /**
-   * 一离开标签栏就立一块浮窗挂在光标下，松手只决定它落到哪。
-   *
-   * 撕出来的窗口**不许抢焦点**（markLive）—— 源窗口那边正按着指针捕获，
-   * 一抢焦点，那条捕获链当场断，这一拖就死在半路。
-   */
-  /** 这一拖撕出来的窗口：源窗口键 → 窗口 id。松手时以它为准，别处那份登记只当加速 */
-  const tears = new Map<string, string>();
-
-  const tearOff = (
-    sourceKey: string | null,
-    make: () => { id: string } | null,
-    anchor?: { dx?: number; dy?: number },
-  ) => {
-    if (!sourceKey) return false;
-    const win = make();
-    if (!win) return false;
-    // 摘面板和开窗口必须同一步做完：中间隔一次广播同步，就会出现
-    // "面板已经不在布局里、窗口却还没来" 的空档 —— 那块面板就成了关不掉的幽灵
-    windows.markLive(win.id);
-    // 窗口没开出来就等于没撕下来：把面板原样并回去。
-    // 绝不能留一块"既不在布局里、也没有窗口"的面板 —— 那种面板看不见、关不掉。
-    if (!windows.openFloating(win.id)) {
-      store.attachWindow(win.id);
-      return false;
-    }
-    tears.set(sourceKey, win.id);
-    refresh();
-    windows.beginLive(sourceKey, win.id, anchor);
-    /*
-     * 窗口上屏要几百毫秒。要是它始终没上屏，那块面板就等于丢在空里 ——
-     * 看不见、也关不掉。到点把它并回布局：宁可这一拖白费，也不留一块点不动的白板。
-     */
-    const fallback = setTimeout(() => {
-      tearTimers.delete(win.id);
-      // 这一拖早结算完了（落地会撤掉这个定时器，这里是第二道保险）
-      if (!windows.isLive(win.id)) return;
-      if (windows.isShown(win.id)) return;
-      for (const [key, id] of [...tears]) if (id === win.id) tears.delete(key);
-      store.attachWindow(win.id);
-      refresh();
-    }, 1600);
-    tearTimers.set(win.id, fallback);
-    return true;
-  };
-
-  /** 撕下来那块的兜底定时器：这一拖一落地就撤掉，绝不让它事后拆掉一块好窗口 */
-  const tearTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-  /** 这一拖的收尾：问一句光标底下落到哪，然后落地 —— 正常松手和看门狗兜底共用这一段 */
-  const finishTear = async (windowId: string, why: string) => {
-    /*
-     * 这一拖有结论了，先把"没上屏就并回布局"那道兜底撤掉。
-     *
-     * 它是撕下来那一刻挂的 1.6 秒定时器，落地之后它还在跑：到点一判，就把一块
-     * 已经好好落地的窗口的底板抽走 —— 面板既不在布局里、也没了窗口，界面上就是
-     * 卡死变灰、关不掉。日志里抓到过同一扇窗先"上屏"、1.6 秒后又"一直没上屏"。
-     */
-    const pending = tearTimers.get(windowId);
-    if (pending) {
-      clearTimeout(pending);
-      tearTimers.delete(windowId);
-    }
-    const res = await windows.probeAt(windows.cursorPoint(), windowId, false, true);
-    landWindow(windowId, res);
-    store.reapEmptyWindows();
-    refresh();
-  };
-  // 松手信号丢了的时候，主进程自己看表收尾（见 windows.watchLive）
-  windows.onLiveStale = (windowId: string) => void finishTear(windowId, t('心跳停了'));
-
-  /**
-   * 新窗口该开在哪 —— **固定锚点**：光标压在新窗口那个标签的**中心**。
-   *
-   * 锚点由渲染层量了传过来（`raw.dx/dy` = 光标在窗口里该待的位置）。它是个常数，
-   * 和"从哪一块拖出来、拖的是哪一块"都无关，所以每次出来的手感完全一致。
-   *
-   * 以前这里是"指针在原块里的偏移 × 按新尺寸等比缩放"：可新窗口是方的、原块往往是
-   * 宽扁的，横竖两个缩放系数差得远，指针落点就跟着原块的宽高比漂 —— 每次错开一截，
-   * 而且每块都不一样。
-   *
-   * 位置**不夹**：夹一下指针在新窗口里的位置就变了 —— 贴着屏幕边拖出来时，看到的会是
-   * "窗口自己跑到光标底下摊开"，鼠标和窗口当场错开，那就是"脱手"。宁可让它半截探出屏幕
-   * （浏览器也这样），也要保证指针还压在锚点上。
-   */
-  /**
-   * 新窗口先摆在哪 —— 用**渲染层量的那个常数锚点**（标签中心）。
-   *
-   * 这里只是个起点：真值由**新窗口自己**上屏前一量、当场纠正（见 win:anchor）。
-   * 那一步才是准的，因为源窗口量不出新窗口的几何。
-   *
-   * 位置**不夹**：夹一下指针在新窗口里的位置就变了 —— 贴着屏幕边拖出来时，看到的会是
-   * "窗口自己跑到光标底下摊开"，鼠标和窗口当场错开，那就是"脱手"。宁可让它半截探出屏幕
-   * （浏览器也这样），也要保证指针还压在锚点上。
-   */
-  const anchoredAt = (size: { width: number; height: number }, raw?: { dx?: number; dy?: number }) => {
-    const c = windows.cursorPoint();
-    /*
-     * raw.dx/dy 是**源窗口渲染层量出来的 CSS 像素**（标签中心），size 也已经换算成 DIP 了
-     * （见 windows.floatSize）—— 所以这两个偏移要单独乘一次乘区，两边才是同一个尺子。
-     */
-    const f = getZoom();
-    const dx = (raw?.dx ?? size.width / 2 / f) * f;
-    const dy = (raw?.dy ?? STRIP_MID) * f;
-    return { x: Math.round(c.x - dx), y: Math.round(c.y - dy) };
-  };
-
-  const tearOrigin = (raw?: { width?: number; height?: number; dx?: number; dy?: number }) => {
-    const size = windows.tearSize(raw);
-    return { size, at: anchoredAt(size, raw), anchor: { dx: raw?.dx, dy: raw?.dy } };
-  };
-
-  ipcMain.handle('panel:tear', (e, panelId: string, rawSize?: any) => {
-    const { size, at, anchor } = tearOrigin(rawSize);
-    // keepSource：撕下来的这一拖，源窗口在松手前不能死（见 store.detachPanel 的说明）
-    return tearOff(sourceKeyOf(e), () => store.detachPanel(panelId, at, size, true), anchor);
-  });
-
-  ipcMain.handle('tabs:tear', (e, tabId: string, rawSize?: any) => {
-    const key = sourceKeyOf(e);
-    const { size, at, anchor } = tearOrigin(rawSize);
-    // 最后一个参数 = keepSource：拖动途中撕下来，源窗口在松手之前不能死
-    return tearOff(
-      key,
-      () => store.detachTabGroup(tabId, at, key === 'main' ? undefined : key ?? undefined, size, true),
-      anchor,
-    );
-  });
-
-  /** 跟手：源窗口每帧报一句「还在拖」，主进程据此挪那块浮窗，顺便问一句落点 */
-  ipcMain.on('win:tearMove', (e) => {
-    const key = sourceKeyOf(e);
-    if (key) windows.moveLive(key);
-  });
-
-  /** 拖动中的"还按着"证据：手停住不动也照发，主进程靠它区分"还按着"和"松手信号丢了" */
-  ipcMain.on('win:tearTick', (e) => {
-    const key = sourceKeyOf(e);
-    if (key) windows.tickLive(key);
-  });
-
-  /** 撕下来那块已经上屏 → 广播一句，源窗口据此把手上的吊牌收掉（不让两边叠着） */
-  ipcMain.on('win:liveReady', () => {
-    HOST.broadcast('win:liveReady');
-  });
-
-  /**
-   * 撕下来那块窗口**自己**量出了标签中心 → 用它当下面的跟手锚点。
-   *
-   * 这一步不能省：上面算的锚点是拿**源窗口**的几何推的，而源窗口只知道*自己*那条
-   * 标签栏长什么样（左边距、把手、这个标签排第几个）。新窗口里它就一个标签、永远在最左端，
-   * 两边的几何根本不是一回事 —— 于是指针落偏，而且拖第几个标签就偏多少。
-   * 它自己一量，偏多少当场归零；而且这是**常数**，整场拖动都不会再漂。
-   */
-  ipcMain.on('win:anchor', (e, dx: number, dy: number) => {
-    const id = windowIdOfSender(e);
-    // 它量的是自己页面里的 CSS 像素，主进程这儿比的是屏幕 DIP —— 差一个乘区
-    const f = getZoom();
-    if (id) windows.setAnchor(id, dx * f, dy * f);
-  });
-
-  /** 这块窗口是不是"刚被撕下来、正挂在光标下"的那一块 */
-  ipcMain.handle('win:isLive', (e) => {
-    const win = HOST.windowFromEvent(e);
-    if (!win || win.isDestroyed()) return false;
-    const id = windows.windowIdOf(win.webContentsId);
-    return Boolean(id && windows.isLive(id));
-  });
-
-  /** 松手：会话收掉，落点由光标底下那扇窗回答（和拖浮窗共用 landWindow） */
-  ipcMain.on('win:tearEnd', async (e) => {
-    const key = sourceKeyOf(e);
-    if (!key) return;
-    const windowId = windows.endLive(key)?.windowId ?? tears.get(key);
-    tears.delete(key);
-    if (!windowId) {
-      /*
-       * 收到一个"已经不存在的这一拖"的松手：会话早就结算过了。说明还有窗口攥着一份
-       * **过期的拖拽状态**，当场广而告之，让它自己清掉，别带着过期状态继续用下去。
-       */
-      windows.sendAll('drag:end');
-      return;
-    }
-    await finishTear(windowId, t('松手'));
-  });
-
-  ipcMain.on('float:resizeBegin', (e) => {
-    const id = windowIdOfSender(e);
-    if (id) windows.beginResize(id);
-  });
-
-  ipcMain.on('float:resizeMove', (e) => {
-    const id = windowIdOfSender(e);
-    if (id) windows.resizeMove(id);
-  });
-
-  // 松手必须销毁缩放会话 —— 残留的旧锚点就是"按住不放窗口不断变大"的病根
-  ipcMain.on('float:resizeEnd', (e) => {
-    const id = windowIdOfSender(e);
-    if (id) windows.endResize(id);
-  });
-
-  // ------------------------------------------------------------ 工作区文件
-  // ---------------------------------------------------------- 悬浮面板
+  registerTerminalIpc(ipcMain);
+
+  const ownsDraft = (id: string, event: unknown) => draftMedia.isOwnedBy(id, draftOwnerFromEvent(event));
+  registerComponentIpc(ipcMain, { store, host: HOST, refresh, ownsDraft });
+  registerDockIpc(ipcMain, { store, windows, host: HOST, getZoom, refresh, ownsDraft });
 
   // ------------------------------------------------------------ 界面缩放
   /*
@@ -1273,6 +547,34 @@ function registerIpc() {
    * 真正落下去的倍数由这里钳过再发回来，免得两边各算一套、越算越不一样。
    */
   ipcMain.handle('ui:zoom:get', () => getZoom());
+
+  /*
+   * 截一块屏幕交给界面 —— 元素标记要能带上一张图（Snipaste 那种体验）。
+   *
+   * `rect` 是窗口内的 CSS 像素（就是 getBoundingClientRect 那套），主进程负责
+   * 乘上窗口自己的 zoomFactor 再截 —— 两边单位不对齐就截偏。
+   * 不发 base64 给界面：界面拿到 data URL 只能往 draft 里塞（而 draft 存在
+   * workspace.json，几 MB 的串会把每 1.5 秒一次的全量广播撑爆）；落盘给路径，
+   * 跟贴图走同一条路。
+   */
+  ipcMain.handle('ui:captureRect', async (e, rect: { x: number; y: number; width: number; height: number }) => {
+    try {
+      const win = BrowserWindow.fromWebContents(e.sender);
+      if (!win || win.isDestroyed()) return { ok: false, error: 'no-window' };
+      const f = win.webContents.getZoomFactor() || 1;
+      const r = {
+        x: Math.round(Math.max(0, rect.x) * f),
+        y: Math.round(Math.max(0, rect.y) * f),
+        width: Math.max(1, Math.round(rect.width * f)),
+        height: Math.max(1, Math.round(rect.height * f)),
+      };
+      const img = await win.webContents.capturePage(r);
+      const file = saveShot('data:image/png;base64,' + img.toPNG().toString('base64'));
+      return file ? { ok: true, file } : { ok: false, error: 'save-failed' };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  });
 
   // ------------------------------------------------------------ 语言
   /*
@@ -1300,122 +602,12 @@ function registerIpc() {
     return next;
   });
 
-  /** 脱离布局，浮成一张便签（anchor = 它落进去的那块区域） */
-  ipcMain.handle('panel:float', (_e, panelId: string, host: string, anchor: string, rect: any) => {
-    store.floatPanel(panelId, host, anchor, rect);
-    refresh();
-    return true;
-  });
-
-  /** 便签归位：给了目标就并到那儿，没给就放回主窗口 */
-  ipcMain.handle('panel:dockFloat', (_e, panelId: string, target: DockTarget | null, index?: number) => {
-    if (target) store.dockFloatingPanel(panelId, target, index);
-    else store.unfloatPanel(panelId);
-    refresh();
-    return true;
-  });
-
-  /** 挪动/改大小。拖动过程在渲染层本地走，只有松手才调这里一次 */
-  ipcMain.handle('panel:moveFloat', (_e, panelId: string, patch: any) => {
-    store.moveFloat(panelId, patch);
-    refresh();
-    return true;
-  });
-
-  /**
-   * 挂件窗口：面板变成一扇独立小窗（见 Panel.widget）。
-   *
-   * 这一跳只是「登记 + 刷新」：开窗由 windows.sync() 按 store 对齐着来 ——
-   * 渲染层和插件都不该直接碰窗口，不然 store 和屏幕上的窗口迟早各说各话。
-   */
-  ipcMain.handle('panel:widget', (_e, panelId: string, box: any) => {
-    const p = store.panel(String(panelId || ''));
-    if (!p) return false;
-    store.floatWidget(String(panelId), box ?? {});
-    refresh();
-    return true;
-  });
-
-  ipcMain.handle('widget:edit', (e, panelId: string) => {
-    const id = String(panelId || '');
-    const query = new URL(e.sender.getURL()).searchParams;
-    if (!store.panel(id)?.widget || query.get('panel') !== id || query.get('mode') !== 'widget') return false;
-    windows.openWidgetEditor(id);
-    return true;
-  });
-
-  ipcMain.handle('widget:menu', (e, panelId: string) => {
-    const id = String(panelId || '');
-    const p = store.panel(id);
-    const win = BrowserWindow.fromWebContents(e.sender);
-    if (!p?.widget || !win) return false;
-    const query = new URL(e.sender.getURL()).searchParams;
-    if (query.get('panel') !== id || query.get('mode') !== 'widget') return false;
-    Menu.buildFromTemplate([
-      { label: t('编辑组件'), click: () => windows.openWidgetEditor(id) },
-      { label: p.component ? t('更新收藏') : t('收藏组件'), click: () => { store.declareComponent(id, p.title); refresh(); } },
-      { type: 'separator' },
-      { label: t('删除桌面组件'), click: () => { store.closePanel(id); refresh(); } },
-    ]).popup({ window: win });
-    return true;
-  });
-
-  ipcMain.handle('widget:move', (_e, panelId: string, patch: any) => {
-    windows.moveWidget(String(panelId || ''), patch ?? {});
-    store.moveWidget(String(panelId || ''), patch ?? {});
-    refresh();
-    return true;
-  });
-
-  /** 挂件归位：取消 widget 状态，摆回主窗口的停靠树 */
-  ipcMain.handle('widget:restore', (_e, panelId: string) => {
-    const id = String(panelId || '');
-    const panel = store.panel(id);
-    if (!panel?.widgetReturn || panel.widget) return false;
-    store.floatWidget(id, panel.widgetReturn);
-    refresh();
-    return true;
-  });
-
-  ipcMain.handle('widget:close', (_e, panelId: string) => {
-    store.unwidget(String(panelId || ''));
-    refresh();
-    return true;
-  });
-
-  ipcMain.handle('fs:root', () => workspaceRoot());
-  ipcMain.handle('fs:list', (_e, rel: string) => {
-    try {
-      return listDir(rel || '.');
-    } catch (e: any) {
-      return [{ name: `打不开：${e?.message ?? e}`, dir: false, path: '', size: 0 }];
-    }
-  });
-  ipcMain.handle('fs:read', (_e, rel: string) => {
-    try {
-      return readText(rel);
-    } catch (e: any) {
-      return `读取失败：${e?.message ?? e}`;
-    }
-  });
-  ipcMain.handle('fs:readJson', (_e, rel: string) => readJsonSnapshot(rel));
-  /** 编辑器保存：写回工作区里的文件 */
-  ipcMain.handle('fs:write', (_e, rel: string, text: string) => {
-    try {
-      writeText(rel, text);
-      return { ok: true };
-    } catch (e: any) {
-      return { ok: false, error: String(e?.message ?? e) };
-    }
-  });
-  ipcMain.handle('panel:openFile', (_e, rel: string) => {
-    try {
-      store.openFile(rel, readText(rel));
-    } catch (e: any) {
-      store.openFile(rel, `读取失败：${e?.message ?? e}`);
-    }
-    refresh();
-    return true;
+  registerWidgetIpc(ipcMain, { store, windows, refresh });
+  registerFileIpc(ipcMain, {
+    openFile: store.openFile.bind(store),
+    refresh,
+    copyCreated: event => HOST.broadcast('fs:copyCreated', event),
+    recordEditorSave: store.recordEditorSave.bind(store),
   });
 
   // ------------------------------------------------------------ 模型
@@ -1425,15 +617,24 @@ function registerIpc() {
   // （'main' / 浮窗 id）就改那个窗口的兜底 —— 窗口里没单独选过的会话跟着它走。
   const info = (key: string) => {
     const k = key || MAIN_HOST;
-    return { ...describePick(store.pickOf(k)), think: store.thinkFor(k) };
+    return { ...describePick(store.pickOf(k)), think: store.thinkFor(k), followsDefault: store.followsDefault(k) };
   };
   ipcMain.handle('model:get', (_e, key: string = MAIN_HOST) => info(key || MAIN_HOST));
   ipcMain.handle('model:catalog', () => catalog());
-  ipcMain.handle('model:set', (_e, key: string, patch: { pick?: string; think?: string }) => {
+  ipcMain.handle('model:set', (_e, key: string, patch: ModelSelectionPatch) => {
     const k = key || MAIN_HOST;
+    if (patch?.fromCatalog === true) {
+      const panel = store.panel(k);
+      if (!panel) throw new Error(t('面板不存在'));
+      if (panel.lockedModel) throw new Error(t('由角色卡指定'));
+      const pick = patch.pick;
+      if (pick && !catalog().some(p => p.models.some(m => `${p.key}::${m.id}` === pick))) {
+        throw new Error(t('模型列表已更新，请刷新后重新选择。'));
+      }
+    }
     // 两件事分开给：只改思考水平时**不能**把已经选好的模型清掉，反过来也一样
     if (typeof patch?.pick === 'string') store.setModelFor(k, patch.pick);
-    if (typeof patch?.think === 'string') store.setThinkFor(k, patch.think);
+    if (typeof patch?.think === 'string') store.setThinkFor(k, patch.think, patch.fromCatalog === true);
     refresh();
     return info(k);
   });
@@ -1463,6 +664,8 @@ function registerIpc() {
     /** 宿主版本 —— 装扩展包时拿它比 manifest 里声明的 host（见 docs/plugin-spec.md §5） */
     version: appVersion(),
     providers: catalog(),
+    /** 新会话的默认权限（设置 → 通用设置 → 默认权限）—— 只影响之后新建的面板 */
+    defaultFullAccess: store.defaultFullAccess(),
   }));
 
   /**
@@ -1475,46 +678,80 @@ function registerIpc() {
     return store.panelFullAccess(String(panelId || ''));
   });
   /**
+   * **新会话的默认权限**：设置 → 通用设置 → 默认权限 里那两档。
+   * 只写一个工作区级的默认值，管的是以后新建面板的起点（见 store.createPanel）——
+   * 已经开着的那批会话一个都不动，改单个会话仍然走输入框上那枚盾牌。
+   */
+  ipcMain.handle('settings:setDefaultFullAccess', (_e, on: boolean) => {
+    store.setDefaultFullAccess(Boolean(on));
+    return store.defaultFullAccess();
+  });
+  /**
+   * 不留痕：**按会话**算，跟完全权限同一个道理。
+   *
+   * 顺手拨一下崩溃报告那个开关：只要此刻**还有任何一块**不留痕会话开着，
+   * 整个进程都不写 crash/。宁可丢掉一份报告，也不能让“不留痕”在一次崩溃里
+   * 静默泄露（理由见 crash.ts 的 allowReports）。
+   */
+  ipcMain.handle('settings:setPrivacy', (_e, panelId: string, on: boolean) => {
+    const id = String(panelId || '');
+    store.setPanelPrivacy(id, Boolean(on));
+    try {
+      if (store.panelPrivacy(id)) forgetPanelJournal(id);
+    } finally {
+      syncPrivacyGuard();
+      refresh();
+    }
+    return store.panelPrivacy(id);
+  });
+  /**
    * 工作模式：**按会话**算 —— 改的是哪一块面板的模式，只有它自己立刻生效。
    * 四种模式共用同一张工具表，这里只落一个字段，提示词那段由 chat-core 现拼。
+   * （`create` 那一档还多一件事：fsapi 按它把边界放开到源码树，见 setCreativeSource。）
    */
   ipcMain.handle('settings:setPanelMode', (_e, panelId: string, mode: PanelMode) => {
     store.setPanelMode(String(panelId || ''), mode);
     refresh(); // 会话框上方那四格要跟着换高亮
     return store.panelMode(String(panelId || ''));
   });
-  /** 换工作区：写进 store、换 fsapi 的根、把新状态推给所有窗口 */
-  const openWorkspace = async (dir: string) => {
-    if (running.size) throw new Error('请先结束当前任务，再切换工作区');
-    const previousRoot = workspaceRoot();
-    try {
-      migrateWorkspaceState(dir);
-      preparePluginStorage(dir);
-      const migration = await migrateRuntimeData(dir);
-      if (migration.errors.length) throw new Error(`应用数据迁移失败：${migration.errors.map(item => `${item.source}: ${item.error}`).join('; ')}`);
-    } catch (error) {
-      preparePluginStorage(previousRoot);
-      throw error;
+  /**
+   * "还有会话在跑吗" —— **只数那些会挡住动作的**。
+   *
+   * 只计算会阻挡工作区切换或等待重启的会话，允许 Ebot 等后台任务继续独立运行。
+   *
+   * 判据在面板上（`Panel.noBlock`），不在这里写死 kind：哪个面板算"不挡事"是那块面板
+   * 自己的属性，核心不该替它记一份名单。
+   */
+  const busyCount = () => {
+    let n = 0;
+    for (const panelId of running.keys()) {
+      if (store.panel(panelId)?.noBlock) continue;
+      n += 1;
     }
-    const root = setFsRoot(dir, { trust: true });
-    store.setWorkspaceRoot(root);
-    // 根换好了，才轮到做法那摊事（拆老的单文件、把本体里的做法搬进工作区）——
-    // 反过来做会照旧根拼路径、写进上一个工作区
-    store.syncCraftFiles();
-    // 冻在文本面板里的那句"读取失败"到此为止 —— 换成真读到的内容
-    store.refreshFailedFiles((rel) => readText(rel));
-    tasks.recover();
-    loadPlugins(store.disabledPlugins());
-    refresh();
-    return root;
+    return n;
   };
+
+  /** 换工作区：写进 store、换 fsapi 的根、把新状态推给所有窗口 */
+  const openWorkspace = (dir: string) => workspaceMigration.open(
+    dir, workspaceRoot(), busyCount,
+    selected => setFsRoot(selected, { requireDirectory: true }),
+    root => {
+      store.setWorkspaceRoot(root);
+      // 文件根换好后，再同步做法和预览，所有项目路径都按新根解析。
+      store.syncCraftFiles();
+      store.refreshFailedFiles(readTextVersioned);
+      tasks.recover();
+      loadPlugins(store.disabledPlugins());
+      refresh();
+    },
+  );
 
   ipcMain.handle('settings:setWorkspace', async (_e, dir: string) => openWorkspace(dir));
 
   /** 弹系统目录选择器挑一个工作区 */
-  ipcMain.handle('ws:pick', async () => {
+  ipcMain.handle('ws:pick', async (event) => {
     const opts = { properties: ['openDirectory' as const], defaultPath: workspaceRoot() || undefined };
-    const r = await HOST.pickOpenFile(opts);
+    const r = await HOST.pickOpenFile(opts, event);
     if (r.canceled || !r.filePaths.length) return null;
     return openWorkspace(r.filePaths[0]);
   });
@@ -1533,30 +770,53 @@ function registerIpc() {
 
   // ------------------------------------------------------------ 对话
   const running = new RunRegistry<{ runId: string; ctrl: AbortController; msg: ChatMessage }>();
+  const restartBlockedOutboxes = new Set<string>();
   const tasks = new TaskService(workspaceRoot, {
     enqueue: (task) => {
-      const p = store.panel(task.panelId);
-      if (!p) throw new Error('任务目标面板已关闭');
-      p.outbox ??= [];
-      if (!p.outbox.some((item) => item.taskId === task.id)) {
-        p.outbox.push({ id: task.id, taskId: task.id, taskWorkspace: task.workspace, text: task.text, at: task.createdAt });
-        store.save();
-        refresh();
-      }
-      queueMicrotask(() => pumpTaskQueue(task.panelId));
+      outbox.addTask(task);
+      queueMicrotask(() => pumpOutbox(task.panelId));
     },
-    remove: (ids) => {
-      const remove = new Set(ids);
-      for (const p of Object.values(store.state.panels)) {
-        if (p.outbox?.some((item) => item.taskId && remove.has(item.taskId))) {
-          p.outbox = p.outbox.filter((item) => !item.taskId || !remove.has(item.taskId));
-        }
-      }
-      store.save();
-      refresh();
+    remove: (ids) => outbox.removeTasks(ids),
+    changed: () => {
+      /*
+       * 任务账一变，发起人手上"还差几件"就变了 —— 派出去、跑完、失败、撤单
+       * 全走这一条。重算放在这儿而不是各自的调用点：那是**一处**，
+       * 而调用点是六七处（submit / finish / cancelTree / delivered / recover …）。
+       *
+       * 合并调度（scheduleAwaiting）是有意的：一次派三件会 commit 三次，
+       * 一个面板收工也会连着记父子两条，每次都存盘 + 广播纯属白烧。
+       */
+      scheduleAwaiting();
+      HOST.broadcast('tasks:changed');
     },
-    changed: () => HOST.broadcast('tasks:changed'),
   });
+  const outbox = new ChatOutbox(store, tasks, refresh);
+
+  function focusLivePanel(id: string): boolean {
+    if (!Object.hasOwn(store.state.panels, id)) return false;
+    try {
+      return windows.focusPanel(id);
+    } catch (error) {
+      console.warn('[面板] 打开目标窗口失败', error);
+      return false;
+    } finally {
+      // 归档或后台面板可能已经恢复。只发布这次的状态，不重新拉起所有窗口。
+      draftMedia.reconcile();
+      publishWindowState();
+    }
+  }
+
+  // 在浏览器工作台点击引用时由该客户端导航，这个通道仅供原生渲染窗口调用。
+  rawIpcMain.handle('panel:focus', (event, id: unknown) => {
+    const source = HOST.windowFromEvent(event);
+    if (!source || source.isDestroyed() || typeof id !== 'string' || !id) return false;
+    if (!Object.hasOwn(store.state.panels, id)) {
+      if (!store.closedPanels().some(panel => panel.id === id) || !outbox.reopen(id, workspaceRoot())) return false;
+    }
+    return focusLivePanel(id);
+  });
+
+  const steering = new ChatSteering(running, (panelId, items) => toAllWindows('chat:steer', { panelId, items }));
   setProjectBuilder((target, scope) => scope === 'app' ? buildApp(target) : target === 'renderer' ? buildRenderer() : buildProject());
 
   /**
@@ -1572,6 +832,11 @@ function registerIpc() {
   const liveTasks = new Map<string, Map<string, LiveTask>>();
   const liveImages = new Map<string, string[]>();
   /**
+   * 这一轮已经送进对话的视频 —— 跟 liveImages 同一套理由（只活在内存、跑完就清），
+   * 只是图是 `<img>` 直接画的，视频还要一张首帧封面；混在 images 里会出一排裂框。
+   */
+  const liveVideos = new Map<string, ChatVideo[]>();
+  /**
    * 这一轮此刻在不在重连（断了、正在退避等待下一次）。
    *
    * 为什么搭 live 这趟车而不是新开一条通道：它是**同一件事的两面** ——
@@ -1580,6 +845,20 @@ function registerIpc() {
    * 同样只活在内存里：重连是一次性的现场，落盘只会留下一个永远转不完的"正在重连"。
    */
   const liveRetry = new Map<string, RetryView>();
+  /**
+   * 此刻**允许写 live** 的那一轮（panelId → 认的 runId）。
+   *
+   * 三种取值，语义必须分清楚，否则"从没认过主"和"已经作废"会被混成一个：
+   *   · **没有这个键** —— 这块面板还没开过带工具的一轮。老插件、面板自带的写法照旧放行；
+   *   · **null** —— 已经作废（liveClear 跑过，那一轮收场了）。带 runId 的写入一律拒；
+   *   · **字符串** —— 这一轮（assistantId）还活着，只认它。
+   *
+   * 为什么非要有这一条：写进度行的是插件自己的定时器（模块级、每 2 秒一次），清的是核心的
+   * liveClear —— 从前两边谁也不认谁，清完两秒又贴回来，秒数照它自己的起点涨到上千，
+   * 看着就是个死进程赖在那儿。认主之后，插件那一口迟到的写会被拒，泵收到 false 自己收线。
+   */
+  const liveOwner = new Map<string, string | null>();
+  const turnContext = new TurnContext({ newId: () => W.newId('m'), save: () => store.save() });
   /**
    * 闲着的时候到货的图（派单交付这类）—— 攒在同一批里，微任务里合成一条消息。
    * 一个交付动作里的多张图是**连着同一个 tick** 调进来的（见 dispatch 的 deliver_result），
@@ -1590,6 +869,7 @@ function registerIpc() {
     panelId,
     tasks: [...(liveTasks.get(panelId)?.values() ?? [])],
     images: liveImages.get(panelId) ?? [],
+    videos: liveVideos.get(panelId) ?? [],
     retry: liveRetry.get(panelId) ?? null,
   });
   /**
@@ -1603,6 +883,14 @@ function registerIpc() {
     if (!p) return false;
     p.chat = [];
     p.compact = undefined;
+    // 前缀基线同理：/clear 之后那份请求已经不存在了，留着只会让下一轮报"消息变少了"
+    forgetTurnPrefix(panelId);
+    // /clear 是「从真正的空白开始」—— 常驻的 PTC 环境也得跟着清，
+    // 否则上一路建好的变量还活着，等于清了个寂寞。
+    releaseRunCodeRuntime(panelId);
+    // 对话清空 = 模型手上什么表都没有了；旧的"给出去过第几版"留着只会误判失配
+    const ledgerHit = execLedgers.get(panelId);
+    if (ledgerHit) ledgerHit.forget();
     commitPromptBaseline(p);
     store.save();
     refresh();
@@ -1611,9 +899,8 @@ function registerIpc() {
   /**
    * 手动压一次上下文（`/compress`）—— 把这一路压成一份摘要，然后把原文从对话区挪走。
    *
-   * 和自动压缩用的是同一份 summarizeSession、同一套规矩，区别只在**什么时候做**、
-   * 以及**做完留什么**：自动那条看窗口占用、原文照旧留在界面上；这条是用户说"现在就压"，
-   * 压完**清空对话区**，等于带着前情另起一个分支。
+   * 手动与自动压缩共用 summarizeSession。自动压缩按上下文占用触发并保留界面原文，
+   * 手动压缩立即执行并将该段原文移出当前对话区。
    *
    * 和 /clear 的分水岭正在这里：
    *   · /clear    摘要和原文**一起清**，下一轮从真正的空白开始，前面的事一句不剩。
@@ -1642,6 +929,14 @@ function registerIpc() {
     // 用哪个模型写纪要：问一遍插件（没人答就用面板自己那个）
     const compactCfg = compactModelOf(ex.compactPicks, noteCtx, cfg);
     if (!compactCfg.apiKey) return t('这块面板还没选模型（点对话框右下角那个模型 chip 选一个），压不了。');
+    /* 跟自动压缩共用同一把在途锁：上一次没收尾就不要开第二把（见 types.ts 的 compact.pending） */
+    if (p.compact?.pending) {
+      return t('上一次压缩还没收尾（{t} 开始），这次没有执行。等它跑完，或者重开一个会话。', {
+        t: new Date(p.compact.pending.at).toLocaleString(),
+      });
+    }
+    p.compact = { ...(p.compact || { summary: '', upTo: 0, at: 0 }), pending: { at: Date.now(), source: 'manual' } };
+    store.save();
     try {
       const summary = await summarizeSession(
         conversationForSummary(older),
@@ -1658,6 +953,12 @@ function registerIpc() {
         summary,
         upTo: 0,
         at,
+        // 这一份是谁写的：出问题时得查得出「是谁压坏的」，也是「重放一次」需要的凭据
+        by: { provider: compactCfg.provider, model: compactCfg.model },
+        pending: undefined,
+        // 对话区清空了、upTo 归零，修剪水位也得跟着归零 ——
+        // 否则新会话的第 0..N 条都会被判成"水位之前"，新图/新结果一进来就被投影掉。
+        prunedUpTo: 0,
         archive: [...(p.compact?.archive ?? []), ...p.chat],
         // 这一压把对话区整个清空，没有"压缩点前面那条消息"可锚 —— 标记落在对话区最上面。
         marks: [...(p.compact?.marks ?? []), { id: W.newId('cm'), at, count: wiped }].slice(-20),
@@ -1690,6 +991,11 @@ function registerIpc() {
         summary,
       ].join('\n');
     } catch (e: any) {
+      /* 失败也要放锁，否则这块面板以后再也压不动了 */
+      if (p.compact) {
+        p.compact = { ...p.compact, pending: undefined };
+        store.save();
+      }
       return `命令没有执行：摘要请求失败 —— ${e?.message ?? e}`;
     }
   });
@@ -1702,10 +1008,41 @@ function registerIpc() {
   });
 
   const livePush = (panelId: string) => toAllWindows('chat:live', liveView(panelId));
+  /**
+   * 核心**自己**往「进行中」容器里放一行 —— 目前只有压缩用（「正在优化上下文…」）。
+   *
+   * 为什么不走 setLiveSink 的那套 show：那一头是**给插件**用的，带认主（runId 对不上就拒写）。
+   * 这行是核心自己产生的、起始结束都在同一段代码里，认主反而多一层会出错的条件。
+   * 但**清**还是走 liveClear（一轮收场整个撤掉），所以这里只是同一张表上的增删。
+   */
+  const CTX_LIVE_KEY = 'core:context';
+  const liveCtxTask = (panelId: string, task: { label: string; note?: string; percent?: number } | null) => {
+    const m = liveTasks.get(panelId) ?? new Map<string, LiveTask>();
+    if (task) m.set(CTX_LIVE_KEY, { key: CTX_LIVE_KEY, ...task });
+    else m.delete(CTX_LIVE_KEY);
+    if (m.size) liveTasks.set(panelId, m);
+    else liveTasks.delete(panelId);
+    livePush(panelId);
+  };
+  /**
+   * 把这一块面板的"进行中现场"整个撤掉（一轮开始 / 结束 / 出错都走它）。
+   *
+   * 清的是核心这边的表，但**写它的另有其人**：插件自己的定时器（见 plugins/comfyui 的
+   * liveBeats —— 模块级、每 2 秒一次，专为"排队等 GPU 那几分钟不冻住秒数"而存在）。
+   * 两边互不知道对方，于是从前的问题：这里清完两秒，那条行又被贴回来，秒数照它自己的
+   * 起点一路涨 —— 界面上就是个死进程赖着不走，其实那一轮早收场了。
+   *
+   * 现在靠 show 那一头**认主**（见下面 setLiveSink 的 show：runId 对不上就拒写），
+   * 清这一下只负责把现场撤掉，晚了的那口写入由 core 直接挡回去。
+   */
   const liveClear = (panelId: string) => {
     liveTasks.delete(panelId);
     liveImages.delete(panelId);
+    liveVideos.delete(panelId);
     liveRetry.delete(panelId);
+    // 记成"已作废"而不是删键：删键等于"这块面板还没认过主"，上一轮那条迟到的心跳会被
+    // 当成"老插件"放行回来 —— 那正是死行赖着不走的路径。null 才分得清这两种情形。
+    liveOwner.set(panelId, null);
     livePush(panelId); // 空快照 = 界面把容器撤掉
   };
 
@@ -1734,14 +1071,32 @@ function registerIpc() {
   };
 
   setLiveSink({
+    /**
+     * 摆出 / 更新一个容器。**返回 false = 这一行已经作废**，调用方别再写、把泵停掉。
+     *
+     * 认主规则（这就是"死进程为什么会被卡进来"的正解）：
+     *   · 老插件不带 runId → 照旧放行（不能因为加一道认主就把它们的进度块憋死）；
+     *   · 带 runId、且这块面板此刻认的就是它 → 放行；
+     *   · 带 runId、但这块面板已经收场（liveClear 把认主记录删了）→ **拒写**。
+     *     插件每 2 秒的那一口心跳收到 false 就会自己 close()，那条"秒数一路涨到上千"的行
+     *     从此不会再冒出来。
+     */
     show(panelId, task) {
-      if (!panelId || !task?.key) return;
+      if (!panelId || !task?.key) return false;
+      // 认主：只有"这一轮还活着"才准写。三种情形要分清 —— 见 liveOwner 的注释。
+      // 老插件不带 runId：直接放行（不能因为加了认主就把它们的进度块憋死）。
+      if (task.runId && liveOwner.has(panelId) && liveOwner.get(panelId) !== task.runId) return false;
       const m = liveTasks.get(panelId) ?? new Map<string, LiveTask>();
       // 合并而不是整份替换：进度是**一次报一点**的（这回带 7/28，下回带预览图），
       // 后面的更新不该把 label 抹掉
       m.set(task.key, { ...(m.get(task.key) ?? {}), ...task, key: task.key } as LiveTask);
       liveTasks.set(panelId, m);
       livePush(panelId);
+      return true;
+    },
+    /** 读：这一块面板眼下所有进行中的容器（插件侧靠它拿真实进度） */
+    list(panelId) {
+      return [...(liveTasks.get(panelId)?.values() ?? [])];
     },
     hide(panelId, key) {
       const m = liveTasks.get(panelId);
@@ -1749,6 +1104,50 @@ function registerIpc() {
       if (key) m.delete(key);
       else m.clear();
       livePush(panelId);
+    },
+    /**
+     * 把一段视频挂进这一轮的回答里。
+     *
+     * 跟 image 同一个分流：有正在跑的一轮就挂到**那条助手消息**上（这一轮结束落盘，
+     * 视频就留在对话里）；没有就现造一条消息 —— 派单交付送到一个已经跑完的面板，
+     * 走的正是这一条。
+     *
+     * poster 是首帧封面的磁盘路径，供 VideoCard 在开始播放前显示。
+     */
+    video(panelId, file, poster) {
+      const wsRoot = workspaceRoot() ?? process.cwd();
+      const abs = path.isAbsolute(file) ? file : path.join(wsRoot, file);
+      // 文件不在就当没这回事 —— 发一段播不了的视频比不发更糟
+      if (!fs.existsSync(abs)) return;
+      const cover = poster ? (path.isAbsolute(poster) ? poster : path.join(wsRoot, poster)) : '';
+      const item: ChatVideo = { path: abs, ...(cover && fs.existsSync(cover) ? { poster: cover } : null) };
+
+      const msg = running.get(panelId)?.msg;
+      if (msg) {
+        if (msg.videos?.some((v) => v.path === abs)) return;
+        msg.videos = [...(msg.videos ?? []), item];
+        // 同时在 live 容器里摆一份：这一轮还没定型，用户得先看得见（同 image）
+        const shown = liveVideos.get(panelId) ?? [];
+        if (!shown.some((v: ChatVideo) => v.path === abs)) {
+          shown.push(item);
+          liveVideos.set(panelId, shown);
+        }
+        livePush(panelId);
+        return;
+      }
+
+      const p = store.panel(panelId);
+      if (!p) return;
+      const note: ChatMessage = {
+        id: W.newId('m'),
+        role: 'assistant',
+        content: '',
+        createdAt: Date.now(),
+        videos: [item],
+      };
+      p.chat.push(note);
+      store.save();
+      toAllWindows('chat:message', { panelId, message: note });
     },
     image(panelId, file) {
       const abs = path.isAbsolute(file) ? file : path.join(workspaceRoot() ?? process.cwd(), file);
@@ -1793,7 +1192,35 @@ function registerIpc() {
     const changed = ctrl ? running.claim(panelId, { ctrl, msg: msg!, runId: msg!.id })
       : running.release(panelId, runId || '');
     if (!changed) return false;
-    HOST.broadcast('chat:running', { panelId, running: Boolean(ctrl) });
+    if (ctrl) restartBlockedOutboxes.delete(panelId);
+    /*
+     * ==落盘的 working 必须跟着这次 release 一起落地==。
+     *
+     * `panel.status = 'working'` 是开跑那一刻写下的，正常路径由收尾那句改成
+     * done / confirm / error。可 doSend 里有几条**提前 return** 的路（比如「找不到
+     * 那条消息」「面板已关闭」）不走那句，于是 status 会永久停在 working ——
+     * 而侧栏拿它当"它还在跑"的依据，那颗蓝点就一直呼吸，其实早就没人干活了。
+     *
+     * 判据放在这里而不是逐条去补 status：running 表是"这一轮真在跑"的唯一真源
+     * （见 7182 那一句），release 成功 = 这一轮确实结束了；这一刻还写着 working
+     * 就说明没人给它收过尾，那就是"上一轮没走完" —— 跟开机读盘归一成同一个值。
+     */
+    if (!ctrl) {
+      const panel = store.panel(panelId);
+      if (panel && panel.status === 'working') {
+        panel.status = 'error';
+        store.save();
+        refresh();
+      }
+    }
+    /*
+     * 广播里带上**这一轮的 runId**（就是助手那条消息的 id）。
+     *
+     * 为什么非带不可：界面要能说清「我点插话的时候，等的是哪一轮」。只报"在跑"
+     * 的话，一会话换轮（A 结束、B 起来）它分不出来 —— 那正是插话串到 B 里去的缝。
+     * 收尾时不带（就是空串），界面据此把"我知道的那一轮"清掉。
+     */
+    HOST.broadcast('chat:running', { panelId, running: Boolean(ctrl), runId: ctrl ? msg?.id ?? '' : '' });
     // 有请求在等"所有会话都结束"：这一下可能就是最后一条会话收工，去看一眼
     if (!ctrl) watchDefer();
     return true;
@@ -1850,19 +1277,8 @@ function registerIpc() {
     setTimeout(() => {
       for (const p of Object.values(store.state.panels)) {
         if (!p || running.has(p.id)) continue;
-        // 只接力**还摆在布局里**的面板：给一个已经关掉的面板发消息，等于把它
-        // 从收纳区里拽出来，用户没要过这件事。
-        if (!W.findPanel(store.state, p.id)) continue;
-        const box = p.outbox;
-        if (!box?.length) continue;
-        const next = box.find((item) => !item.taskId || item.taskWorkspace === path.resolve(workspaceRoot()));
-        if (!next) continue;
-        if (!next.taskId) box.splice(box.indexOf(next), 1);
-        store.save();
-        refresh();
-        void sendQueueItem(p.id, next).catch((e: any) => {
-          console.error('[重启接力] 自动发送失败：', e?.message ?? e);
-        });
+        // 重启后的人工待发消息只接力给仍在布局中的面板。
+        if (W.findPanel(store.state, p.id)) pumpOutbox(p.id);
       }
     }, 1200);
   };
@@ -1873,12 +1289,13 @@ function registerIpc() {
     if (deferTimer) return;
     idleTicks = 0;
     deferTimer = setInterval(() => {
-      if (![...pendingAsk.values()].some((a) => a.armed)) {
+      const armedEntries = [...pendingAsk.entries()].filter(([, ask]) => ask.armed);
+      if (!armedEntries.length) {
         clearInterval(deferTimer!);
         deferTimer = null;
         return;
       }
-      if (running.size) {
+      if (busyCount()) {
         idleTicks = 0;
         return;
       }
@@ -1887,25 +1304,24 @@ function registerIpc() {
       clearInterval(deferTimer!);
       deferTimer = null;
 
-      const armedEntries = [...pendingAsk.entries()].filter(([_, a]) => a.armed);
-      const restartEntries = armedEntries.filter(([_, a]) => a.then.tool === 'restart_project');
-      const otherEntries = armedEntries.filter(([_, a]) => a.then.tool !== 'restart_project');
-
-      for (const [pid, ask] of otherEntries) {
-        void runPending(pid, ask);
+      for (const [pid, ask] of armedEntries) {
+        if (ask.then.tool !== 'restart_project') void runPending(pid, ask);
       }
 
-      // 重启请求单例聚合：无论在几个面板点了等重启，统一清空 ask 框并只执行一次重启
+      // 只合并仍有效的重启请求。排队期间被取消或替换的条目不能触发重启。
+      const restartEntries = armedEntries.filter(([pid, ask]) =>
+        ask.then.tool === 'restart_project' && pendingAsk.take(pid, ask));
       if (restartEntries.length > 0) {
         for (const [pid] of restartEntries) {
-          pendingAsk.delete(pid);
           toAllWindows('chat:ask', { panelId: pid, ask: null, restartArmed: false });
         }
         const [primaryPid, primaryAsk] = restartEntries[0];
         // 动真格之前先落纸条：新进程开机靠它把压着的话发出去（旧进程等不到那一刻）
         armResumeOutbox();
         void (async () => {
-          const out = await runToolConfirmed(primaryAsk.then.tool, primaryAsk.then.args, {
+          // 用户选的是「等全部会话结束」—— 意图同样是真重启，同样带 force，
+          // 不能到点了只刷个窗口（理由见 runPending 里那段说明）。
+          const out = await runToolConfirmed(primaryAsk.then.tool, { ...(primaryAsk.then.args || {}), force: true }, {
             panelId: primaryPid,
             host: primaryAsk.host,
             kind: primaryAsk.kind,
@@ -1934,10 +1350,33 @@ function registerIpc() {
    * 真的做那件事 —— 用户当场点头做，和"等所有会话结束"到点了做，走的是同一条。
    */
   const runPending = async (panelId: string, ask: PendingAsk) => {
-    pendingAsk.delete(panelId);
+    if (!pendingAsk.take(panelId, ask)) return;
     toAllWindows('chat:ask', { panelId, ask: null, restartArmed: isRestartArmed() });
 
-    const out = await runToolConfirmed(ask.then.tool, ask.then.args, { panelId, host: ask.host, kind: ask.kind });
+    /*
+     * 用户在界面确认后，restart_project 跳过仅重载窗口的优化。
+     * 进程重启能清除原窗口重载无法触及的旧插件实例、定时器和模块缓存。
+     * 只有 restart_project 接收这个参数。
+     */
+    const thenArgs =
+      ask.then.tool === 'restart_project'
+        ? { ...(ask.then.args || {}), force: true }
+        : ask.then.args;
+    const out = await runToolConfirmed(ask.then.tool, thenArgs, { panelId, host: ask.host, kind: ask.kind }).catch(error => {
+      ask.finishMode?.(t('操作未完成。'));
+      throw error;
+    });
+    ask.finishMode?.(out);
+    /*
+     * 换档不往对话里再塞一条：它是**这一轮中间**发生的事，结果已经作为工具回执
+     * 交给模型了。再 push 一条 tool 消息会插在正流式输出的那条助手消息后面，
+     * 历史顺序就乱了（对话里也会多出一条“提权到创造”的噪声）。
+     * 重启、插件审批那些仍然要落一条 —— 它们发生在这一轮之后，用户得看得到。
+     */
+    if (ask.then.tool === 'set_panel_mode') {
+      refresh();
+      return;
+    }
     // 结果先写进对话、**立刻落盘**：那个工具真要收掉这个进程的话，下一秒就没了
     const note: ChatMessage = {
       id: W.newId('m'),
@@ -1954,199 +1393,122 @@ function registerIpc() {
     if (ask.then.tool === 'restart_project') armResumeOutbox();
   };
 
-  /**
-   * 用户趁它还在跑的时候插进来的话 —— **只在内存里**。
-   *
-   * 为什么不落盘：它针对的是**此刻正在跑的那一轮**（等模型做完手头这一步就读到它）。
-   * 那一轮一结束这个盒子就没意义了，存下来反而会让下次开软件冒出一句
-   * 谁也看不懂的"旧插话"。待发队列（panel.outbox）才落盘，那是另一件事。
-   *
-   * 键是面板 id，值是**有序**的一小串 —— 谁先插的谁先进去，顺序不能乱。
-   */
-  const steerBox = new Map<string, SteerItem[]>();
-
-  /** 插话盒子变了就告诉界面：那条排队条要跟着变（"等它这一步做完就插进去"） */
-  const steerPush = (panelId: string) => {
-    const list = steerBox.get(panelId) ?? [];
-    toAllWindows('chat:steer', { panelId, items: list.map((i) => ({ id: i.id, text: i.text, images: i.images })) });
-  };
-
-  /**
-   * 排队 / 插话的入口，仅此一处。
-   *
-   * 三个字段就够说清楚：`target` 决定去哪条边界，`panelId` 决定是谁说的，
-   * 而它俩合起来决定了这件事归哪块面板 —— 队列串味（A 的话被 B 接走）就是
-   * 从这里没带对 id 开始的。
-   */
-  const outboxOf = (panelId: string) => {
-    const p = store.panel(panelId);
-    if (!p) return null;
-    if (!Array.isArray(p.outbox)) p.outbox = [];
-    return p.outbox;
-  };
-  const outboxView = (panelId: string) =>
-    (store.panel(panelId)?.outbox ?? []).map((i) => ({ id: i.id, text: i.text, images: i.images, at: i.at, taskId: i.taskId }));
-
-  const sendQueueItem = (panelId: string, item: OutboxItem) =>
-    doSend(panelId, item.text, item.images, item.taskId ? { taskId: item.taskId } : undefined);
-  const pumpTaskQueue = (panelId: string) => {
-    if (running.has(panelId) || isRestartArmed()) return;
-    const box = outboxOf(panelId);
-    const item = box?.find((item) => !item.taskId || item.taskWorkspace === path.resolve(workspaceRoot()));
-    if (!item || (item.taskId && tasks.get(item.taskId)?.status !== 'queued')) return;
-    if (!item.taskId) { box!.splice(box!.indexOf(item), 1); store.save(); refresh(); }
-    void sendQueueItem(panelId, item).catch((error: any) => console.error('[任务队列]', error?.message || error));
-  };
-
-  /**
-   * 排队：**不管它在不在跑，都先进队列**。
-   *
-   * 它在跑 → 这一整轮结束那一刻接力发出去（见 doSend 收尾）。
-   * 它没在跑 → 队列摆上了也不会自己动，所以这里**顺手推它一把**：
-   * 用户的意思很清楚（这句话要发出去），没必要让他再按一次。
-   */
-  const enqueue = (panelId: string, text: string, images?: string[], opts?: { noKick?: boolean }) => {
-    const box = outboxOf(panelId);
-    if (!box) return { ok: false, error: t('面板不存在') };
-    const shots = (Array.isArray(images) ? images : []).map(keepShot).filter(Boolean);
-    const item: OutboxItem = {
-      id: W.newId('q'),
-      text: String(text ?? ''),
-      images: shots.length ? shots : undefined,
-      at: Date.now(),
-    };
-    box.push(item);
-    store.save();
-    refresh();
-    // 没在跑：队首那条就是这一句，直接发出去（出队再发，理由同接力那处）。
-    // **但挂着重启时不推这一下**：用户按下回车的那个时刻它的意思就是"这句等重启之后再说"，
-    // 当场发出去等于把这句话塞进一个马上要被收掉的进程里。留着，等新进程开机接力。
-    if (!opts?.noKick && !running.has(panelId) && !isRestartArmed()) {
-      const next = box.find((item) => !item.taskId || item.taskWorkspace === path.resolve(workspaceRoot()));
-      if (next) {
-        if (!next.taskId) box.splice(box.indexOf(next), 1);
-        store.save();
-        refresh();
-        void sendQueueItem(panelId, next).catch((e: any) => {
-          console.error('[排队] 空闲时直接发送失败：', e?.message ?? e);
-        });
-      }
+  const pumpOutbox = (panelId: string) => {
+    if (running.has(panelId)) return;
+    if (isRestartArmed()) {
+      if (store.panel(panelId)?.outbox?.length) restartBlockedOutboxes.add(panelId);
+      return;
     }
+    restartBlockedOutboxes.delete(panelId);
+    const item = outbox.next(panelId, workspaceRoot());
+    if (!item) return;
+    void doSend(panelId, item.text, item.images, { taskId: item.taskId, mentionOffset: item.mentionOffset }, outbox.isUserEntry(item))
+      .catch((error: any) => console.error('[待发队列]', error?.message || error));
+  };
+
+  // 撤销重启只接续被重启闸门挡住的发送。正在执行的面板由本轮收尾接力。
+  const resumeQueues = () => {
+    if (isRestartArmed()) return;
+    const blocked = [...restartBlockedOutboxes];
+    restartBlockedOutboxes.clear();
+    for (const panelId of blocked) pumpOutbox(panelId);
+  };
+
+  const persistQueueImages = (images?: string[]) =>
+    (Array.isArray(images) ? images : []).map(keepShot).filter(Boolean);
+
+  const enqueue = (panelId: string, text: string, images?: string[], opts?: { noKick?: boolean; userInitiated?: boolean; mentionOffset?: number; onAccepted?: () => void }) => {
+    const panel = store.panel(panelId);
+    if (!panel) return { ok: false, error: t('面板不存在') };
+    const item = outbox.append(panel, text, persistQueueImages(images), {
+      userInitiated: opts?.userInitiated,
+      mentionOffset: mentionStart(String(text ?? ''), opts?.mentionOffset),
+      onAccepted: opts?.onAccepted,
+    });
+    if (!opts?.noKick) pumpOutbox(panelId);
     return { ok: true, item };
   };
 
-  /**
-   * 插话的唯一落点：`images` 这里收的已经是**磁盘路径**（调用方负责先存好）。
-   */
-  const pushSteer = (panelId: string, text: string, images?: string[], system?: boolean) => {
-    if (!running.has(panelId)) {
-      return { ok: false, error: t('它现在没在跑 —— 插话是插进正在跑的那一轮的。直接发送就行。') };
-    }
-    const item: SteerItem = { id: W.newId('s'), text: String(text ?? ''), images: images?.length ? images : undefined, system: system || undefined };
-    steerBox.set(panelId, [...(steerBox.get(panelId) ?? []), item]);
-    steerPush(panelId);
-    return { ok: true, item };
-  };
-
-  /**
-   * 插话（界面那条「插话」/ Ctrl+回车）：扔进它此刻正在跑的那一轮。
-   *
-   * 关键的一点是**它不需要等待发送** —— 模型跑到下一个步骤边界（手头这一步做完、
-   * 下一次请求之前）就会读到它，而那一刻这一轮还没结束。
-   * 没在跑的时候插话是无处可插的：直说，别悄悄变成一条排队（那样用户以为插上了，
-   * 其实要等整轮结束才生效）。**先判这个再落图** —— 插不进去就不该留下临时无用文件。
-   */
-  const steerIn = (panelId: string, text: string, images?: string[]) => {
-    if (!running.has(panelId)) {
-      return { ok: false, error: t('它现在没在跑 —— 插话是插进正在跑的那一轮的。直接发送就行。') };
-    }
-    const shots = (Array.isArray(images) ? images : []).map(keepShot).filter(Boolean);
-    return pushSteer(panelId, text, shots);
-  };
-
-  /** 步骤边界到了：把插话交出去（**交出去就清空**，同一句不会被喂两遍） */
-  const takeSteering = (panelId: string): SteerItem[] => {
-    const list = steerBox.get(panelId) ?? [];
-    if (!list.length) return [];
-    steerBox.delete(panelId);
-    steerPush(panelId);
-    return list;
-  };
-
-  /**
-   * **收摊**：这一轮的插话盒子里还有没领走的，统一处置 —— 一句话都不许丢。
-   *
-   * 以前这里分两套做法，结果用户的话被扔掉、只留一句「插话没能送进去」：
-   * 他明明已经说出口了，凭什么要他再打一遍？现在只有一个动作 —— **重投**。
-   * 系统报的状态变更（system）和用户插的话走同一条路，区别只在回执怎么写。
-   *
-   * 两个调用点都靠它兜底：
-   *   · 一轮结束（含被中止）：还留在盒子里的，说明它来不及读了 —— 重投。
-   *   · 下一轮开跑前：接住任何漏网的，而不是静默清空。
-   *
-   * 重投**不催它**（noKick）：用户刚按的「停止」得算数 —— 这句该乖乖排在队列里
-   * 等他按（或等下一轮接力时接上），不能当场又自己动起来。
-   */
-  const settleSteering = (panelId: string): SteerItem[] => {
-    const list = takeSteering(panelId);
-    for (const item of list) enqueue(panelId, item.text, item.images, { noKick: true });
-    return list;
-  };
-
-  /**
-   * **插队**：让排队里的某一条**优先**走。
-   *
-   * 「优先到哪去」由面板此刻的状态定，用户只表达一件事"这条我不等了"：
-   *   · 它正在跑 → 送进**正在跑的那一轮**（插话盒子）。它做完手头这一步就读到，
-   *     不用等整轮跑完。这是"排队"和"插话"之间唯一那道门。
-   *   · 它已经停了 → 抢在队里其他人前面**立刻发出去**。
-   *
-   * 为什么原来那道"必须在跑，否则不给插"的闸是坏的（这次专门修掉）：
-   * 它假设"空闲时队首本来就会自动发，所以插队没意义"。可队列真停着不动的场合
-   * 恰好有两个 —— **挂着等重启**（这一轮跑完了，队列故意不推，等重启后由新进程接力）
-   * 和**上一轮出错**（出错不接力，不能把用户按下的"停止"当没按）。
-   * 于是它只在"你并不需要它"的时候活着，真需要它的两处它都是死的。
-   *
-   * 图已经在排队那一步落过盘了，直接沿用那批路径，不再经一次 data URL。
-   * 任何一步没走成，都**放回原位** —— 不能悄悄弄丢用户的一句话。
-   */
-  const promoteQueue = (panelId: string, id: string) => {
-    const box = outboxOf(panelId);
-    if (!box) return { ok: false, error: t('面板不存在') };
-    const i = box.findIndex((x) => x.id === id);
-    if (i < 0) return { ok: false, error: t('这条已经不在队列里了（可能已经开始发送）') };
-    if (box[i].taskId) return { ok: false, error: '派单任务不能插入另一轮；请查询或取消任务' };
-
-    const [item] = box.splice(i, 1);
+  const queueNote = (panelId: string, content: string) => {
+    const note: ChatMessage = { id: W.newId('m'), role: 'tool', content, createdAt: Date.now() };
+    store.panel(panelId)?.chat.push(note);
     store.save();
     refresh();
+    toAllWindows('chat:message', { panelId, message: note });
+  };
 
-    // ① 它在跑：送进正在跑的那一轮
-    if (running.has(panelId)) {
-      const r = pushSteer(panelId, item.text, item.images);
-      if (!r.ok) {
-        box.splice(i, 0, item);
-        store.save();
-        refresh();
-      }
-      return r;
+  const steerIn = (
+    panelId: string, text: string, images?: string[], want?: string, clientId?: string,
+    userInitiated = false, offset?: number, onAccepted?: () => void,
+  ) => {
+    if (steering.hasSeen(panelId, clientId)) {
+      onAccepted?.();
+      return { ok: true, duplicate: true };
     }
+    const mentionOffset = mentionStart(String(text ?? ''), offset);
+    const assigned = agentMentionTitles(text, mentionOffset);
+    const hasAssignee = assigned.depts.length > 0 || assigned.presets.length > 0;
+    // 原生插话只在选定轮次有效；远程点名请求保留直接入队的入口。
+    if (userInitiated || !hasAssignee) {
+      const target = steering.target(panelId, want);
+      if (!target.ok) return target;
+    }
+    if (hasAssignee) {
+      const queued = enqueue(panelId, text, images, {
+        noKick: true, userInitiated, mentionOffset,
+        onAccepted: () => {
+          steering.remember(panelId, clientId);
+          onAccepted?.();
+        },
+      });
+      if (!queued.ok) return queued;
+      queueNote(panelId, t('**这句话点了名，所以没有插进这一轮**：它已经排进待发队列，这一轮跑完就交给 @ 到的那一路（替当前会话办那件事是没有意义的）。'));
+      return { ok: true, queued: true };
+    }
+    return steering.push(panelId, text, persistQueueImages(images), { want, clientId, mentionOffset, onAccepted });
+  };
 
-    // ② 它已经停了：立刻发这一条，队里其余的原样留着
-    void doSend(panelId, item.text, item.images).catch((e: any) => {
-      console.error('[插队] 立刻发送失败：', e?.message ?? e);
-      // 发不出去就放回原位，别把这句话弄丢（面板这会儿要是没了，就只能算了）
-      const back = outboxOf(panelId);
-      if (!back) return;
-      back.splice(Math.min(i, back.length), 0, item);
-      store.save();
-      refresh();
+  const settleSteering = (panelId: string) => {
+    const items = steering.take(panelId);
+    for (const item of items) {
+      enqueue(panelId, item.text, item.images, {
+        noKick: true, userInitiated: steering.isUserEntry(item), mentionOffset: item.mentionOffset,
+      });
+    }
+    return items;
+  };
+
+  const finishTurnTail = (panelId: string, opts?: { failed?: boolean }) => {
+    const remaining = settleSteering(panelId).filter((item) => !item.system);
+    if (remaining.length) {
+      queueNote(panelId, `**你插的话已经接回队列了**（那一轮没来得及读它）：${remaining.map((item) => `「${item.text.slice(0, 80)}」`).join('、')}`
+        + '\n\n它现在是「待发」那一条 —— 正常收场的话紧接着就发出去；要是这一轮是被按停或出错收的，就排在那儿等下一轮，不用重新打。');
+    }
+    // 正常结算的接力在本轮释放执行权之后读取队首。
+    if (!opts?.failed) queueMicrotask(() => pumpOutbox(panelId));
+  };
+
+  const promoteQueue = (panelId: string, id: string, want?: string, native = false) => {
+    const run = running.get(panelId);
+    const promoted = outbox.takeForPromotion(panelId, id, run?.runId, want);
+    if (!promoted.ok) return promoted;
+    const { item, index } = promoted;
+    const userInitiated = native && outbox.isUserEntry(item);
+    if (run) {
+      const result = steering.push(panelId, item.text, item.images, { want, userInitiated, mentionOffset: item.mentionOffset });
+      if (!result.ok) outbox.restore(panelId, item, index);
+      return result;
+    }
+    void doSend(panelId, item.text, item.images, { mentionOffset: item.mentionOffset }, userInitiated).catch((error: any) => {
+      console.error('[插队] 立刻发送失败：', error?.message ?? error);
+      outbox.restore(panelId, item, index);
     });
     return { ok: true };
   };
 
   // ---------------------------------------------------------- 技能与插件
 
+  ipcMain.handle('ext:panels', (_e, force?: boolean) => pluginPanelList(force === true));
   ipcMain.handle('ext:list', () => {
     return {
       skills: scanSkills(store.disabledSkills()),
@@ -2268,725 +1630,14 @@ function registerIpc() {
   });
 
 
-  // ------------------------------------------------------------ 运行环境、多版本 Python 与网络镜像加速
-  const envConfigFile = () => environmentConfigFile();
-
-  const MIRROR_MAP: Record<string, { pypi: string; npm: string }> = {
-    official: { pypi: 'https://pypi.org/simple', npm: 'https://registry.npmjs.org/' },
-    tsinghua: { pypi: 'https://pypi.tuna.tsinghua.edu.cn/simple', npm: 'https://registry.npmmirror.com/' },
-    aliyun: { pypi: 'https://mirrors.aliyun.com/pypi/simple/', npm: 'https://registry.npmmirror.com/' },
-    tencent: { pypi: 'https://mirrors.cloud.tencent.com/pypi/simple/', npm: 'https://registry.npmmirror.com/' },
-    huawei: { pypi: 'https://repo.huaweicloud.com/repository/pypi/simple/', npm: 'https://registry.npmmirror.com/' },
-    ustc: { pypi: 'https://pypi.mirrors.ustc.edu.cn/simple/', npm: 'https://registry.npmmirror.com/' },
-  };
-
-  const readEnvConfig = () => {
-    return readEnvironmentConfig(workspaceRoot());
-  };
-
-/**
- * 上一次"真查到的"包清单。为什么要有它：`pip list` 偶尔会慢到超时，
- * 那一瞬间如果把结果直接画成"未安装"，用户会照着去做一次白装的 pip install。
- * 留着上次的结论兜底，界面上再标一句"这次没查出来"，就不会误导。
- */
-  const readEnvDataCache = (file: string): { packages?: string[] } => {
-    try {
-      if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {}
-    return {};
-  };
-
-  const writeEnvDataCache = (file: string, packages: string[]) => {
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ at: Date.now(), packages }, null, 2));
-    } catch {}
-  };
-
-  ipcMain.handle('env:get', () => {
-    const cfg = readEnvConfig();
-    return {
-      mirror: cfg.mirror || 'tsinghua',
-      customPypi: cfg.customPypi || '',
-      customNpm: cfg.customNpm || '',
-      activePythonId: cfg.activePythonId || 'py-default',
-      pythons: Array.isArray(cfg.pythons) ? cfg.pythons : [],
-    };
-  });
-
-  ipcMain.handle('env:save', (_e, config: any) => {
-    try {
-      const file = envConfigFile();
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ ...readEnvConfig(), ...config }, null, 2), 'utf8');
-      return { ok: true };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || String(err) };
-    }
-  });
-
-  ipcMain.handle('env:pickFile', async () => {
-    const opts = {
-      title: t('选择 Python 解释器可执行文件'),
-      properties: ['openFile' as const],
-      filters: process.platform === 'win32'
-        ? [{ name: 'Python Executable', extensions: ['exe'] }, { name: 'All Files', extensions: ['*'] }]
-        : [{ name: 'All Files', extensions: ['*'] }]
-    };
-    const r = await HOST.pickOpenFile(opts);
-    if (r.canceled || !r.filePaths.length) return null;
-    return r.filePaths[0];
-  });
-
-  ipcMain.handle('env:testPython', async (_e, pyPath: string) => {
-    const { exec } = await import('child_process');
-    const cmd = pyPath?.trim() || 'python';
-    return new Promise((resolve) => {
-      exec(`"${cmd}" --version`, { encoding: 'utf8', timeout: 5000 }, (err, stdout, stderr) => {
-        const out = [(stdout || '').trim(), (stderr || '').trim()].filter(Boolean).join(' ');
-        if (!err && out.toLowerCase().includes('python')) {
-          resolve({ ok: true, version: out });
-        } else {
-          resolve({ ok: false, error: out || err?.message || t('测试执行失败') });
-        }
-      });
-    });
-  });
-
-  // ------------------------------------------------------------ 解释器实体的勘察与移除
-  // 为什么要有这一对：以前「删除」只把记录从 env-config.json 里摘掉，磁盘上那份解释器一个字节不动。
-  // 下载来的解释器（.ensoul/env/python-<ver>，实测能到 1.2 GB / 4.5 万文件）一旦摘了记录就再没人认领 ——
-  // 名单上干干净净，盘上一直占着。更要命的是别的功能会拿它起常驻进程（语音插件的 daemon 就是），
-  // 那个进程抱着目录，之后谁删都是 EPERM。所以这里把「勘察」和「动手」分开：先让界面把多大、
-  // 几个文件、被谁占着摆出来，人点头了才真动。
-  
-  /** 下载来的解释器都落在这个根下面。**只有落在这儿的记录才允许物理删除** —— 用户自己挑的解释器永远只摘名单。 */
-  const envRootDir = () => environmentRoot();
-  
-  /** 把任意拼法的路径拍平成小写、统一分隔符、去掉末尾斜杠，用来做安全比对 */
-  const normPathKey = (p: string) => {
-    try {
-      return path.resolve(p).replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
-    } catch {
-      return String(p || '').replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
-    }
-  };
-  
-  /** 这个路径是不是落在我管的 .ensoul/env 里（是 → 点删会真清盘；不是 → 只把它从名单里拿掉） */
-  const insideEnvRoot = (dir: string) => {
-    const root = normPathKey(envRootDir());
-    const key = normPathKey(dir);
-    return !!key && (key === root || key.startsWith(root + '/'));
-  };
-  
-  /** 根自己不算（删根就是删所有解释器，不许） */
-  const isEnvRootItself = (dir: string) => normPathKey(dir) === normPathKey(envRootDir());
-
-  /**
-   * 名单上的解释器到底"认领"了环境根下的哪些目录 —— 沿途**每一层祖先目录都算被认领**。
-   *
-   * 为什么不能只拿登记路径的 dirname 去比：插件用的是 api.environments.directory(name)，
-   * 真实布局是 env/<名字>/<平台-架构>/Scripts/python.exe —— 登记目录在第 3 层，
-   * 而扫描只遍历 env 下的第 1 层子目录，两边永远不相等，插件环境就被误判成"没人认领的残留"。
-   * 用户一旦点了清理，正在用的环境（几 GB、几万个文件）会被真删，插件的常驻进程还把文件抱着，
-   * 结果就是删一半留一半、环境报废。所以改成"归属判定"：登记路径往上爬到 env 根，沿途每层都算已认领。
-   */
-  const claimedEnvDirs = (list: any[]): Set<string> => {
-    const root = normPathKey(envRootDir());
-    const claimed = new Set<string>();
-    for (const item of Array.isArray(list) ? list : []) {
-      const exe = String(item?.path || '').trim();
-      if (!looksLikeInterpreterExe(exe)) continue;
-      let dir = path.dirname(path.resolve(exe));
-      for (let depth = 0; depth < 16; depth += 1) {
-        const key = normPathKey(dir);
-        if (!key || key === root || !key.startsWith(root + '/')) break;
-        claimed.add(key);
-        const parent = path.dirname(dir);
-        if (parent === dir) break;
-        dir = parent;
-      }
-    }
-    return claimed;
-  };
-  
-  /** 只认解释器可执行文件本身；别拿一个 system32 下的怪东西去查「谁在用它」 */
-  const looksLikeInterpreterExe = (p: string) => /^python(w)?(\.exe)?$/i.test(path.basename(p || ''));
-  
-  /** 递归量一个目录：几个文件、多少字节。量不动就如实标 partial，不编数。 */
-  const measureDir = (dir: string): { files: number; bytes: number; partial: boolean } => {
-    let files = 0;
-    let bytes = 0;
-    let partial = false;
-    const walk = (d: string, depth: number) => {
-      if (depth > 12) { partial = true; return; }
-      let entries: any[] = [];
-      try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { partial = true; return; }
-      for (const e of entries) {
-        const full = path.join(d, e.name);
-        try {
-          if (e.isDirectory()) walk(full, depth + 1);
-          else if (e.isFile()) { files += 1; bytes += fs.statSync(full).size; }
-        } catch { partial = true; }
-      }
-    };
-    if (fs.existsSync(dir)) walk(dir, 0); else partial = true;
-    return { files, bytes, partial };
-  };
-  
-  /**
-   * 查有哪些活着的进程正在用这个可执行文件。
-   * 命令是**固定字符串**（不含任何插值），所以引号怎么拼都写死在这儿；跑不动就返回空数组 ——
-   * 宁可不报，也不能把用户引去杀错进程。
-   */
-  const findUsingProcesses = async (exePath: string): Promise<Array<{ pid: number; path: string; memMB: number }>> => {
-    try {
-      const { exec } = await import('child_process');
-      const cmd = String.raw`powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | Select-Object ProcessId,ExecutablePath,WorkingSetSize | ConvertTo-Json -Compress"`;
-      const stdout = await new Promise<string>((res) => {
-        exec(cmd, { encoding: 'utf8', timeout: 8000 }, (_err: any, so: string) => res(so || ''));
-      });
-      const raw = JSON.parse((stdout || '').trim() || '[]');
-      const arr = Array.isArray(raw) ? raw : [raw];
-      const target = normPathKey(exePath);
-      return arr
-        .filter((it: any) => it && it.ExecutablePath && normPathKey(it.ExecutablePath) === target)
-        .map((it: any) => ({
-          pid: Number(it.ProcessId) || 0,
-          path: String(it.ExecutablePath),
-          memMB: Math.round((Number(it.WorkingSetSize) || 0) / 1048576),
-        }));
-    } catch {
-      return [];
-    }
-  };
-  
-  /**
-   * 查有哪些活着的进程正跑在这个目录**里面**（做成插件环境那种常驻 python 会落在这）。
-   * 跟 findUsingProcesses 的区别：那个按可执行文件精确比对，这个按目录前缀归属。
-   * 用途只有一个 —— 删环境之前先把抱着它的进程收掉，否则 Windows 上必定删不干净。
-   * 查不动就返回空数组：宁可不报，也不把用户引去杀错进程。
-   */
-  const findUsingProcessesUnder = async (dir: string): Promise<Array<{ pid: number; path: string; memMB: number }>> => {
-    try {
-      const { exec } = await import('child_process');
-      const cmd = String.raw`powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | Select-Object ProcessId,ExecutablePath,WorkingSetSize | ConvertTo-Json -Compress"`;
-      const stdout = await new Promise<string>((res) => {
-        exec(cmd, { encoding: 'utf8', timeout: 8000 }, (_err: any, so: string) => res(so || ''));
-      });
-      const raw = JSON.parse((stdout || '').trim() || '[]');
-      const arr = Array.isArray(raw) ? raw : [raw];
-      const prefix = normPathKey(dir);
-      return arr
-        .filter((it: any) => it && it.ExecutablePath && normPathKey(it.ExecutablePath).startsWith(prefix + '/'))
-        .map((it: any) => ({
-          pid: Number(it.ProcessId) || 0,
-          path: String(it.ExecutablePath),
-          memMB: Math.round((Number(it.WorkingSetSize) || 0) / 1048576),
-        }));
-    } catch {
-      return [];
-    }
-  };
-
-  /** 递归清一个目录；返回**还删不掉**的残留路径（Windows 上被进程占着的 .pyd 会卡在这） */
-  const purgeDir = (dir: string, limit = 6): string[] => {
-    const left: string[] = [];
-    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 120 }); } catch { /* 下面逐条再扫一遍 */ }
-    const collect = (d: string, depth: number) => {
-      if (left.length >= limit || depth > 12) return;
-      let entries: any[] = [];
-      try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-      for (const e of entries) {
-        if (left.length >= limit) return;
-        const full = path.join(d, e.name);
-        if (e.isDirectory()) collect(full, depth + 1);
-        else { try { fs.unlinkSync(full); } catch { left.push(full); } }
-      }
-      try { fs.rmdirSync(d); } catch { if (left.length < limit) left.push(d); }
-    };
-    if (fs.existsSync(dir)) collect(dir, 0);
-    return left;
-  };
-  
-  /**
-   * 勘察一条解释器记录：磁盘上对应什么、多大、能不能真删、现在谁抱着它。**只读**，不动任何东西。
-   * 界面上那个确认框就是拿它的结论写的。
-   */
-  ipcMain.handle('env:inspectPython', async (_e, record: { id?: string; path?: string; name?: string }) => {
-    const cfg = readEnvConfig();
-    const list: any[] = Array.isArray(cfg.pythons) ? cfg.pythons : [];
-    const rec: any = (record && record.id ? list.find((x: any) => x.id === record.id) : null) || record || {};
-    const recPath = String(rec.path || '').trim();
-    if (!recPath) return { ok: false, error: t('这条记录里没有解释器路径') };
-  
-    const isExe = looksLikeInterpreterExe(recPath);
-    const dir = isExe ? path.dirname(path.resolve(recPath)) : '';
-    const canDelete = !!dir && insideEnvRoot(dir) && !isEnvRootItself(dir) && fs.existsSync(dir);
-    const size = canDelete ? measureDir(dir) : { files: 0, bytes: 0, partial: false };
-    const inUse = isExe ? await findUsingProcesses(path.resolve(recPath)) : [];
-  
-    const references: string[] = [];
-    if (inUse.length > 0) references.push(t('有进程正拿它跑着'));
-    if (cfg.activePythonId && rec.id && cfg.activePythonId === rec.id) references.push(t('它当前是激活解释器'));
-  
-    return {
-      ok: true,
-      id: rec.id || '',
-      name: rec.name || '',
-      path: recPath,
-      dir,
-      dirExists: !!dir && fs.existsSync(dir),
-      fileCount: size.files,
-      bytes: size.bytes,
-      partial: size.partial,
-      canDelete,
-      inUse,
-      references,
-    };
-  });
-  
-  /**
-   * 真删一条解释器记录：先收掉抱着它的进程，再递归清目录，最后摘登记。
-   * 安全闸写死在 insideEnvRoot 那一条上 —— 用户自己挑的解释器不会被这个 handler 碰到盘。
-   */
-  ipcMain.handle('env:removePython', async (_e, record: { id?: string; path?: string }) => {
-    const file = envConfigFile();
-    const cfg = readEnvConfig();
-    const list: any[] = Array.isArray(cfg.pythons) ? cfg.pythons : [];
-    const id = record?.id || '';
-    const rec: any = list.find((x: any) => x.id === id) || null;
-    const recPath = String(rec?.path || record?.path || '').trim();
-    const isExe = looksLikeInterpreterExe(recPath);
-    const dir = isExe ? path.dirname(path.resolve(recPath)) : '';
-    const killed: number[] = [];
-    let inUse: Array<{ pid: number; path: string; memMB: number }> = [];
-    let disk: { mode: 'deleted' | 'refused' | 'external' | 'missing'; bytes: number; files: number; leftovers?: string[] } =
-      { mode: 'missing', bytes: 0, files: 0 };
-  
-    if (!recPath) {
-      disk = { mode: 'missing', bytes: 0, files: 0 };
-    } else if (!isExe || !insideEnvRoot(dir) || isEnvRootItself(dir)) {
-      disk = { mode: 'external', bytes: 0, files: 0 }; // 自己挑的解释器：只摘名单，一个字节都不动
-    } else if (!fs.existsSync(dir)) {
-      disk = { mode: 'missing', bytes: 0, files: 0 };
-    } else {
-      inUse = await findUsingProcesses(path.resolve(recPath));
-      const size = measureDir(dir);
-      // 抱着它的进程必须收掉：不收掉目录永远删不干净，而且它还在这儿等着跑
-      for (const proc of inUse) {
-        if (!proc.pid) continue;
-        try {
-          const { exec } = await import('child_process');
-          await new Promise<void>((res) => {
-            exec(`taskkill /PID ${proc.pid} /T /F`, { windowsHide: true }, () => res());
-          });
-          killed.push(proc.pid);
-        } catch { /* 杀不掉也照删，删不动会如实报残留 */ }
-      }
-      if (killed.length) await new Promise((r) => setTimeout(r, 500)); // 给 Windows 一点时间松开文件句柄
-      const leftovers = purgeDir(dir);
-      if (fs.existsSync(dir)) disk = { mode: 'refused', bytes: 0, files: 0, leftovers };
-      else disk = { mode: 'deleted', bytes: size.bytes, files: size.files };
-    }
-  
-    // 摘登记：列表里那条拿掉，激活项落到剩下第一条
-    const nextList = list.filter((x: any) => x.id !== id);
-    const nextActive = (cfg.activePythonId === id || !nextList.some((x: any) => x.id === cfg.activePythonId))
-      ? (nextList[0]?.id || 'py-default')
-      : cfg.activePythonId;
-    let wrote = true;
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ ...cfg, pythons: nextList, activePythonId: nextActive }, null, 2), 'utf8');
-    } catch { wrote = false; }
-  
-    return { ok: true, id, killed, disk, wrote, remaining: nextList.length, activePythonId: nextActive };
-  });
-  
-  /** 孤儿解释器：.ensoul/env 里躺着、名单上已经没有的目录。**只列不删**。 */
-  ipcMain.handle('env:listOrphans', () => {
-    const cfg = readEnvConfig();
-    const list: any[] = Array.isArray(cfg.pythons) ? cfg.pythons : [];
-    // 认领判定走「归属」而不是「相等」：插件环境的登记目录埋在 env/<名字>/<平台-架构>/Scripts 下，
-    // 拿它跟 env 的第 1 层子目录比相等永远不成立，会被误报成残留。详见 claimedEnvDirs 的注释。
-    const claimed = claimedEnvDirs(list);
-    const root = envRootDir();
-    let names: string[] = [];
-    try { names = fs.readdirSync(root); } catch { return []; }
-    return names
-      .map((name) => ({ name, dir: path.join(root, name) }))
-      .filter((it) => {
-        try { return fs.statSync(it.dir).isDirectory(); } catch { return false; }
-      })
-      .filter((it) => !claimed.has(normPathKey(it.dir)))
-      .map((it) => {
-        const size = measureDir(it.dir);
-        return { name: it.name, dir: it.dir, bytes: size.bytes, files: size.files };
-      });
-  });
-  
-  /**
-   * 清一个孤儿目录（同样只认 .ensoul/env 底下的东西）。
-   *
-   * 动手前的两道闸，都是被真事故逼出来的：
-   * ① **名单上还有人认领的目录一律拒绝** —— 判定走 claimedEnvDirs 的归属逻辑。
-   *    以前只比「目录相等」，插件环境 env/<名字>/<平台-架构>/ 必被误判成残留；
-   *    界面一点「清理」就真删几 GB 的活环境，而且删除走的还是 force 直删。
-   *    这里再判一次，是界面之外的最后一道闸：即便列错了、或者有人直接调这条 IPC，也删不掉活环境。
-   * ② **还抱着目录的进程先收掉**，删完复检，删不干净的如实回执给界面。
-   *    插件环境常有常驻 python（语音 daemon 那类）抱着 torch 的 .dll/.pyd，
-   *    不一并杀掉就是「删一半留一半」，包管理器的记录全乱。
-   */
-  ipcMain.handle('env:removeOrphan', async (_e, dirIn: string) => {
-    const dir = String(dirIn || '').trim();
-    if (!dir || !insideEnvRoot(dir) || isEnvRootItself(dir)) return { ok: false, error: t('这个目录不在受管的解释器根目录里，拒绝删除') };
-    const live = readEnvConfig();
-    const liveList: any[] = Array.isArray(live.pythons) ? live.pythons : [];
-    if (claimedEnvDirs(liveList).has(normPathKey(dir))) {
-      return { ok: false, error: t('这个目录还被名单上的解释器用着，拒绝删除。要清它请先在上面把那条解释器删掉。'), bytes: 0, files: 0, leftovers: [] as string[] };
-    }
-    if (!fs.existsSync(dir)) return { ok: true, bytes: 0, files: 0, leftovers: [] as string[] };
-    const size = measureDir(dir);
-    // 抱着这个目录的 python 进程（插件自己起的常驻解释器）不收掉，目录永远删不干净
-    const inUse = await findUsingProcessesUnder(dir);
-    for (const proc of inUse) {
-      if (!proc.pid) continue;
-      try {
-        const { exec } = await import('child_process');
-        await new Promise<void>((res) => {
-          exec(`taskkill /PID ${proc.pid} /T /F`, { windowsHide: true }, () => res());
-        });
-      } catch { /* 杀不掉也照删，删不动会如实报残留 */ }
-    }
-    if (inUse.length) await new Promise((r) => setTimeout(r, 500)); // 给 Windows 一点时间松开文件句柄
-    const leftovers = purgeDir(dir);
-    return { ok: true, bytes: size.bytes, files: size.files, leftovers, killed: inUse.map((p) => p.pid) };
-  });
-
-  ipcMain.handle('env:detect', async () => {
-    const { exec } = await import('child_process');
-    const cfg = readEnvConfig();
-    const pythons: Array<{ id: string; name: string; path: string; version?: string; available?: boolean }> =
-      Array.isArray(cfg.pythons) && cfg.pythons.length > 0
-        ? [...cfg.pythons]
-        : [];
-
-    const execP = (cmd: string, timeout = 5000): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
-      return new Promise((resolve) => {
-        exec(cmd, { encoding: 'utf8', timeout }, (err, stdout, stderr) => {
-          if (err) resolve({ ok: false, stdout: (stdout || '').trim(), stderr: (stderr || err.message).trim() });
-          else resolve({ ok: true, stdout: (stdout || '').trim(), stderr: (stderr || '').trim() });
-        });
-      });
-    };
-
-    // 扫描本机的候选 Python 路径
-    let systemCandidates: string[] = [];
-    if (process.platform === 'win32') {
-      const whereRes = await execP('where python', 3000);
-      if (whereRes.ok && whereRes.stdout) {
-        systemCandidates = whereRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      }
-    } else {
-      const whichRes = await execP('which -a python3 python', 3000);
-      if (whichRes.ok && whichRes.stdout) {
-        systemCandidates = whichRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      }
-    }
-    systemCandidates = Array.from(new Set(systemCandidates));
-
-    // 如果还没有配置任何 python，默认注入系统默认 'python'
-    if (pythons.length === 0) {
-      pythons.push({
-        id: 'py-default',
-        name: t('系统默认 Python (PATH)'),
-        path: 'python',
-        available: true,
-      });
-    }
-
-    // 探测列表里每个 python 的状态
-    for (const py of pythons) {
-      const testRes = await execP(`"${py.path}" --version`);
-      if (testRes.ok && testRes.stdout.toLowerCase().includes('python')) {
-        py.version = testRes.stdout;
-        py.available = true;
-      } else {
-        py.version = t('不可用或未找到');
-        py.available = false;
-      }
-    }
-
-    const activeId = cfg.activePythonId || pythons[0]?.id || 'py-default';
-    const activeEntry = pythons.find(p => p.id === activeId) || pythons[0];
-    const activeCmd = activeEntry?.path || 'python';
-
-    /**
-     * 解析当前激活 Python 下装了哪些包。
-     *
-     * 这里最容易骗人：`pip list` 慢一点（conda 那种上千包的），或者当场出错，
-     * 传出去的就是四个 false —— 界面上跟"真的没装"一模一样。
-     * 于是宁慢勿错：给足时间；真查不出来就**明说没查出来**，并拿上一次的结果兜着，
-     * 绝不再把"不知道"画成"没安装"。
-     */
-    const probe = async (): Promise<{ names: Set<string> | null; error: string }> => {
-      if (!activeEntry?.available) return { names: null, error: t('解释器本身没探到（--version 都没应）') };
-      try {
-        const pipListRes = await execP(`"${activeCmd}" -m pip list --format=json`, 20000);
-        if (!pipListRes.ok || !pipListRes.stdout) {
-          return { names: null, error: (pipListRes.stderr || t('pip list 没有输出')).slice(0, 300) };
-        }
-        const list = JSON.parse(pipListRes.stdout);
-        return { names: new Set(list.map((item: any) => String(item.name || '').toLowerCase())), error: '' };
-      } catch (e: any) {
-        return { names: null, error: String(e?.message ?? e).slice(0, 300) };
-      }
-    };
-
-    const cacheFile = runtimePath('.ensoul/state/env-data.json', workspaceRoot());
-    const prev = readEnvDataCache(cacheFile);
-    const probeRes = await probe();
-    // 真查到了才更新缓存；查不到就沿用上次那份 —— 总比给出一个假的"未安装"强
-    const names = probeRes.names ?? new Set<string>(prev.packages || []);
-    const known = !!probeRes.names || (prev.packages || []).length > 0;
-    const hasFunasr = names.has('funasr');
-    const hasTorch = names.has('torch');
-    const hasTorchaudio = names.has('torchaudio');
-    const hasModelscope = names.has('modelscope');
-    if (probeRes.names) writeEnvDataCache(cacheFile, [...names]);
-
-    return {
-      nodeVersion: process.version,
-      mirror: cfg.mirror || 'tsinghua',
-      customPypi: cfg.customPypi || '',
-      customNpm: cfg.customNpm || '',
-      activePythonId: activeEntry?.id || 'py-default',
-      activePythonPath: activeCmd,
-      activePythonVersion: activeEntry?.version || '',
-      pythons,
-      systemCandidates,
-      python: {
-        configured: activeCmd,
-        activePath: activeCmd,
-        version: activeEntry?.version || '',
-        available: !!activeEntry?.available,
-        packages: {
-          funasr: hasFunasr,
-          torch: hasTorch,
-          torchaudio: hasTorchaudio,
-          modelscope: hasModelscope,
-        },
-        /** 这份结论是"真查到了"还是"没查出来、沿用上次"——界面必须分得清 */
-        packagesKnown: known,
-        probeError: probeRes.error,
-        sensevoiceReady: known ? hasFunasr && hasTorch && hasTorchaudio : undefined,
-      },
-    };
-  });
-
-  ipcMain.handle('env:downloadPython', async (_e, versionKey: string) => {
-    const { exec } = await import('child_process');
-    const https = await import('https');
-    const http = await import('http');
-    const os = await import('os');
-
-    const ver = versionKey || '3.10.11';
-    const downloadUrl = `https://cdn.npmmirror.com/binaries/python/${ver}/python-${ver}-embed-amd64.zip`;
-    const targetDir = path.join(environmentRoot(), `python-${ver}`);
-    fs.mkdirSync(targetDir, { recursive: true });
-    const zipPath = path.join(targetDir, 'python.zip');
-    const pyExe = path.join(targetDir, 'python.exe');
-
-    // 如果已经存在 python.exe 且 pip 可用，直接成功
-    if (fs.existsSync(pyExe)) {
-      const hasPip = await new Promise<boolean>((res) => {
-        exec(`"${pyExe}" -m pip --version`, { timeout: 4000 }, (err) => res(!err));
-      });
-      if (hasPip) {
-        return { ok: true, path: pyExe, version: `Python ${ver}` };
-      }
-    }
-
-    const downloadFile = (url: string, dest: string): Promise<void> => {
-      return new Promise((resolve, reject) => {
-        const fileStream = fs.createWriteStream(dest);
-        const getter = url.startsWith('https') ? https : http;
-        const request = (reqUrl: string) => {
-          getter.get(reqUrl, (res) => {
-            if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-              return request(res.headers.location);
-            }
-            if (res.statusCode !== 200) {
-              return reject(new Error(`下载失败，HTTP 状态码: ${res.statusCode}`));
-            }
-            res.pipe(fileStream);
-            fileStream.on('finish', () => {
-              fileStream.close(() => resolve());
-            });
-          }).on('error', (err) => {
-            fs.unlink(dest, () => {});
-            reject(err);
-          });
-        };
-        request(url);
-      });
-    };
-
-    try {
-      if (!fs.existsSync(pyExe)) {
-        // 1. 下载并解压 embed zip
-        await downloadFile(downloadUrl, zipPath);
-        await new Promise<void>((resolve, reject) => {
-          exec(`tar -xf "${zipPath}" -C "${targetDir}"`, { encoding: 'utf8', timeout: 60000 }, (err) => {
-            if (err) reject(new Error(t('解压失败: ') + err.message));
-            else resolve();
-          });
-        });
-        fs.unlink(zipPath, () => {});
-      }
-
-      // 2. 修复 embed 的 _pth：开启 import site，加入 site-packages
-      const pthFiles = fs.readdirSync(targetDir).filter((f) => f.endsWith('._pth'));
-      for (const pthName of pthFiles) {
-        const pthFile = path.join(targetDir, pthName);
-        let pthContent = fs.readFileSync(pthFile, 'utf8');
-        pthContent = pthContent.replace(/#import site/g, 'import site');
-        if (!pthContent.includes('site-packages')) {
-          pthContent += '\nLib\\site-packages\nLib\n';
-        }
-        fs.writeFileSync(pthFile, pthContent, 'utf8');
-      }
-
-      // 3. 安装 pip
-      const tempPip = path.join(os.tmpdir(), `get-pip-${Date.now()}.py`);
-      try {
-        await downloadFile('https://bootstrap.pypa.io/get-pip.py', tempPip);
-      } catch {
-        await downloadFile('https://registry.npmmirror.com/-/binary/python/get-pip.py', tempPip);
-      }
-
-      if (fs.existsSync(tempPip)) {
-        await new Promise<void>((resolve, reject) => {
-          exec(`"${pyExe}" "${tempPip}" --no-warn-script-location`, { encoding: 'utf8', timeout: 180000 }, (err) => {
-            fs.unlink(tempPip, () => {});
-            if (err) reject(new Error(t('安装 pip 失败: ') + err.message));
-            else resolve();
-          });
-        });
-      }
-
-      return { ok: true, path: pyExe, version: `Python ${ver}` };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || String(err) };
-    }
-  });
-
-  // ------------------------------------------------------------ 后台 Pip 任务状态管理 (持久化流式日志，防关掉丢失)
-  let activePipProcess: any = null;
-  let activePipLog = '';
-  let activePipStatus: 'idle' | 'running' | 'success' | 'failed' = 'idle';
-
-  ipcMain.handle('env:pipStatus', () => {
-    return {
-      status: activePipStatus,
-      log: activePipLog,
-      running: activePipStatus === 'running',
-    };
-  });
-
-  ipcMain.handle('env:runPip', async (_e, pkgList: string, options?: { pythonPath?: string; mirror?: string; customPypi?: string }) => {
-    const { spawn } = await import('child_process');
-    const cfg = readEnvConfig();
-
-    if (activePipStatus === 'running') {
-      return { ok: false, output: activePipLog, running: true, message: t('已有正在执行中的下载安装任务') };
-    }
-
-    let pyCmd = options?.pythonPath?.trim();
-    if (!pyCmd) {
-      if (cfg.activePythonId && Array.isArray(cfg.pythons)) {
-        const found = cfg.pythons.find((p: any) => p.id === cfg.activePythonId);
-        if (found && found.path) pyCmd = found.path;
-      }
-      if (!pyCmd) pyCmd = 'python';
-    }
-
-    const pkgs = String(pkgList || '').trim();
-    if (!pkgs) return { ok: false, output: t('未指定要安装的包') };
-
-    const mirrorKey = options?.mirror || cfg.mirror || 'tsinghua';
-    let pypiUrl = '';
-    if (mirrorKey === 'custom') {
-      pypiUrl = options?.customPypi || cfg.customPypi || '';
-    } else if (MIRROR_MAP[mirrorKey]) {
-      pypiUrl = MIRROR_MAP[mirrorKey].pypi;
-    }
-
-    const args = ['-m', 'pip', 'install', ...pkgs.split(/\s+/).filter(Boolean), '--progress-bar', 'on', '--no-warn-script-location'];
-    if (pypiUrl) {
-      args.push('-i', pypiUrl);
-      try {
-        const parsed = new URL(pypiUrl);
-        args.push('--trusted-host', parsed.hostname);
-      } catch {}
-    }
-
-    activePipStatus = 'running';
-    activePipLog = `[开始安装]: ${pyCmd} -m pip install ${pkgs}\n[镜像加速]: ${pypiUrl || '官方默认'}\n----------------------------------------\n`;
-
-    const broadcastPip = (chunk: string) => {
-      activePipLog += chunk;
-      // 保留末尾 10 万字，防止无限增长
-      if (activePipLog.length > 100000) {
-        activePipLog = activePipLog.slice(-80000);
-      }
-      for (const win of BrowserWindow.getAllWindows()) {
-        if (!win.isDestroyed()) win.webContents.send('env:pipLog', { log: activePipLog, chunk });
-      }
-    };
-
-    try {
-      const child = spawn(pyCmd, args, { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
-      activePipProcess = child;
-
-      child.stdout?.on('data', (d: Buffer) => {
-        broadcastPip(d.toString());
-      });
-
-      child.stderr?.on('data', (d: Buffer) => {
-        broadcastPip(d.toString());
-      });
-
-      return new Promise((resolve) => {
-        child.on('close', (code: number) => {
-          activePipProcess = null;
-          if (code === 0) {
-            activePipStatus = 'success';
-            broadcastPip('\n----------------------------------------\n[安装成功] 所有指定依赖已就绪。\n');
-            resolve({ ok: true, output: activePipLog });
-          } else {
-            activePipStatus = 'failed';
-            broadcastPip(`\n----------------------------------------\n[安装中断/失败] 进程退出码: ${code}\n`);
-            resolve({ ok: false, output: activePipLog });
-          }
-        });
-
-        child.on('error', (err: any) => {
-          activePipProcess = null;
-          activePipStatus = 'failed';
-          broadcastPip(`\n----------------------------------------\n[启动进程异常]: ${err?.message || err}\n`);
-          resolve({ ok: false, output: activePipLog });
-        });
-      });
-    } catch (err: any) {
-      activePipStatus = 'failed';
-      activePipLog += `\n[调用失败]: ${err?.message || err}\n`;
-      return { ok: false, output: activePipLog };
-    }
+  registerEnvironmentIpc(ipcMain, {
+    host: HOST,
+    workspaceRoot,
+    dataDirectory: () => userDataPath(''),
   });
 
   ipcMain.handle('ext:section', (_e, plugin: string, id: string) => settingsSectionView(plugin, id));
+  ipcMain.handle('ext:mountedSection', (_e, plugin: string, id: string, query?: string) => mountedSettingsSectionView(plugin, id, query));
 
   /** 分区里点了个按钮：插件干活，回来的是新内容 + 一句回执（一起给，省一趟） */
   ipcMain.handle('ext:sectionAction', async (_e, plugin: string, id: string, actionId: string, rowId: string) => {
@@ -2998,7 +1649,8 @@ function registerIpc() {
   });
 
   /** 看一眼技能正文（设置面板里点开就能读，不用去文件夹里找） */
-  ipcMain.handle('ext:readSkill', (_e, name: string) => readSkill(name, store.disabledSkills()));
+  // Settings can preview a disabled skill before enabling it. Agent lookup uses the panel's enabled list.
+  ipcMain.handle('ext:readSkill', (_e, name: string) => readSkill(name));
 
   /**
    * 看图的两个动作：**交给系统**去开。
@@ -3008,6 +1660,34 @@ function registerIpc() {
    * 界面那边只报"用户点了哪张图、点了哪个动作"，路径原样带过来 ——
    * 能不能开是系统的事，不在这里猜（开不了它会回一段错误文本）。
    */
+  /*
+   * 产物右键菜单通过宿主调用系统打开方式、剪贴板和另存为对话框。
+   * 真正动手的都在宿主层（见 host.ts / host-electron.ts），这里只是转发。
+   *
+   * 全部返回**错误说明**（空串 = 成功），跟 HOST.openPath 一个口径 ——
+   * 界面那边照原样把非空的那句话显示/复制出来，不在这里翻译成人话。
+   */
+  ipcMain.handle('shell:openWith', (_e, p: string) => HOST.openWith(String(p || '')));
+  ipcMain.handle('shell:copyImage', (_e, p: string) => HOST.copyImageToClipboard(String(p || '')));
+  /** 另存为：让用户挑个落点，把这份产物**拷**一份过去（原文件一个字不动） */
+  ipcMain.handle('shell:saveCopy', async (_e, p: string) => {
+    const abs = String(p || '');
+    if (!abs) return { ok: false, error: t('没有给文件路径') };
+    if (!fs.existsSync(abs)) return { ok: false, error: t('这个文件已经不在了：{p}', { p: abs }) };
+    const ext = (abs.match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+    const r = await HOST.pickSaveFile({
+      title: t('把这份产物另存为'),
+      defaultPath: path.basename(abs),
+      ...(ext ? { filters: [{ name: `${ext.toUpperCase()} 文件`, extensions: [ext] }] } : {}),
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    try {
+      fs.copyFileSync(abs, r.filePath);
+      return { ok: true, path: r.filePath };
+    } catch (e: any) {
+      return { ok: false, error: t('写不进去：{e}', { e: e?.message ?? String(e) }) };
+    }
+  });
   ipcMain.handle('shell:openFile', (_e, p: string) => HOST.openPath(String(p || '')));
   ipcMain.handle('shell:revealFile', (_e, p: string) => {
     HOST.revealInFolder(String(p || ''));
@@ -3035,13 +1715,15 @@ function registerIpc() {
    *
    * 插件不用认识界面，核心也不用认识插件 —— 中间只有这一份 AskSpec（见 plugins.ts）。
    */
-  const raiseAsk = (spec: AskSpec) => {
+  const raiseAsk = (spec: AskSpec, finishMode?: (out: string) => void) => {
     const panel = store.panel(spec.panelId);
     if (!panel) return;
     const isRestart = spec.then?.tool === 'restart_project';
     // 若当前已处于全局挂起重启中，后续重启请求直接同步为 armed，避免多面板或多轮重复弹出待确认框
     const alreadyRestartArmed = isRestart && isRestartArmed();
-    pendingAsk.set(spec.panelId, {
+    const autoMs = Number(spec.autoAcceptMs) > 0 ? Number(spec.autoAcceptMs) : 0;
+    const autoDeadline = autoMs ? Date.now() + autoMs : undefined;
+    const ask: PendingAsk = {
       host: store.hostKeyOf(spec.panelId),
       kind: panel.kind,
       text: spec.text,
@@ -3049,33 +1731,163 @@ function registerIpc() {
       cancel: spec.cancel || t('先不'),
       defer: spec.defer ? String(spec.defer.label || t('等所有会话结束')) : undefined,
       questions: Array.isArray(spec.questions) && spec.questions.length ? spec.questions : undefined,
+      live: Boolean(spec.live),
+      ...(autoDeadline ? { autoAcceptMs: autoMs, autoDeadline } : {}),
       then: { tool: spec.then.tool, args: spec.then.args },
       armed: alreadyRestartArmed ? true : undefined,
+      finishMode,
+    };
+    const previous = pendingAsk.put(spec.panelId, ask, () => {
+      void runPending(spec.panelId, ask).catch((e: any) => {
+        console.error('[换档自动接受] 没落成：', e?.message ?? e);
+      });
     });
+    previous?.finishMode?.(t('换档申请已作废。'));
     toAllWindows('chat:ask', {
       panelId: spec.panelId,
-      ask: askView(pendingAsk.get(spec.panelId)),
+      ask: askView(ask),
       restartArmed: isRestartArmed(),
     });
     refresh();
+    return ask;
   };
   setAskHandler(raiseAsk);
 
   /**
-   * 发一句话进某个面板、跑完整整一轮 —— 界面上的输入框和 plugins/remote 从
-   * HTTP 收到的远程消息**走同一条路**：不另开第二套，权限、压缩、便签就只有一份。
+   * 换档申请（`request_mode` 的实现）—— 模型想上一步时走这里。
+   *
+   * 规则只在这一处：
+   *   · 一次只能上**一格**（问答 0 → 执行 1 → 自主 2 → 创造 3）；跳级一律拒，
+   *     并列清楚“先到哪一档”——否则模型会习惯性直接要创造，用户就失去了分段的判断点；
+   *   · 已经是那一档、或者是往下走（降权）—— 都不用申请，直接告诉它自己改就行；
+   *   · 真正落档只能由**用户点**：这里只摆一张卡片，模型原地等。
+   *
+   * 为什么不开第三个按钮（“等所有会话结束”）：换档没有“未来某个时机”这回事 ——
+   * 它要么现在生效、要么不生效。多一个按钮只会让人多猜一次。
    */
-  const doSend = async (panelId: string, text: string, images?: string[], opts?: { silent?: boolean; signal?: AbortSignal; taskId?: string }) => {
+  const requestMode = (panelId: string, target: PanelMode, reason: string, cost: string, signal?: AbortSignal): Promise<string> => {
+    const panel = store.panel(panelId);
+    if (!panel) return Promise.resolve(t('找不到那块面板（它是关掉的？）。'));
+    const cur = store.panelMode(panelId);
+    const curTier = MODE_TIER[cur] ?? 2;
+    const wantTier = MODE_TIER[target];
+    if (wantTier === undefined)
+      return Promise.resolve(t('没有这一档：{m}。可选的是 chat（问答）/ exec（执行）/ auto（自主）/ create（创造）。', { m: target || '（空）' }));
+    if (target === cur) return Promise.resolve(t('已经就在「{m}」这一档了，不用申请。', { m: MODE_NAME[cur] }));
+    if (wantTier < curTier) {
+      /*
+       * 权限降低直接生效，避免中断当前任务。通过回复向用户告知变更。
+       */
+      store.setPanelMode(panelId, target);
+      refresh();
+      return Promise.resolve(t('不用申请，已经降到「{m}」（第 {tier} 档）—— 接下来按这一档的边界干，并在正文里说一句“已降回”。', {
+        m: MODE_NAME[target], tier: String(wantTier),
+      }));
+    }
+    if (wantTier !== curTier + 1) {
+      const step = (Object.keys(MODE_TIER) as PanelMode[]).find((m) => MODE_TIER[m] === curTier + 1) ?? 'auto';
+      return Promise.resolve(t('**不能跳级**：现在是「{now}」（第 {tier} 档），一次只能上到「{step}」（第 {next} 档）。先申请它，办完了再往上申下一格。', {
+        now: MODE_NAME[cur], tier: String(curTier), step: MODE_NAME[step], next: String(curTier + 1),
+      }));
+    }
+    // reason / cost 不再强制、也不上卡片：它们只进动作记录（回看历史时知道当时为何申的）。
+    /*
+     * 同一件事被拒两次就别再问了。
+     *
+     * 为什么要计数：模型撞到硬边界后最常见的反应是“再申请一次试试”，
+     * 而同一个目标被拒两回基本就是用户已经表明了态度 —— 第三次还摆卡片，
+     * 那是拿打扰当策略。计数只活在内存里（进程重启就清零），不影响权限本身。
+     */
+    const denied = modeDenials.get(panelId)?.get(target) ?? 0;
+    if (denied >= 2)
+      return Promise.resolve(t('「{m}」已经被拒过两次了 —— 这轮别再申请。按现在这一档把能做的做到位，或者停下来把卡点告诉用户。', { m: MODE_NAME[target] }));
+
+    return new Promise<string>((settle) => {
+      let ask: PendingAsk | undefined;
+      let settled = false;
+      const done = (out: string) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        settle(out);
+      };
+      const aborted = () => done(t('这一轮停了 —— 换档申请已作废。'));
+      const onAbort = () => {
+        if (ask && pendingAsk.take(panelId, ask)) {
+          toAllWindows('chat:ask', { panelId, ask: null, restartArmed: isRestartArmed() });
+          refresh();
+        }
+        aborted();
+      };
+      if (signal?.aborted) return aborted();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      ask = raiseAsk({
+        panelId,
+        // 卡片一句话、两个按钮：谁想干什么 + 接受/拒绝。
+        // 卡片显示目标权限的名称，省略内部等级编号。
+        // reason / cost 仍然只进动作记录，不上卡片。
+        text: t('它想将权限调整到「{m}」以继续后续的工作。', { m: MODE_NAME[target] }),
+        confirm: t('接受'),
+        cancel: t('拒绝'),
+        live: true,
+        // 权限申请卡片在 120 秒后自动接受。
+        // 上面那段 MODE_ASK_AUTO_MS 的注释写了为什么只有它敢这么办。
+        autoAcceptMs: MODE_ASK_AUTO_MS,
+        then: { tool: 'set_panel_mode', args: { panelId, mode: target } },
+      }, done);
+      if (!ask) done(t('找不到那块面板（它是关掉的？）。'));
+    });
+  };
+
+  // 模型那次调用被按停时，也得把挂着的那次申请解开 —— requestMode 自己的 onAbort 负责那一条，
+  // 这里不再重复装 setAskHandler（上面已经装过一次）。
+
+  /**
+   * 界面输入与插件发送共用对话流程、权限和历史压缩。
+   */
+  const doSend = async (
+    panelId: string,
+    text: string,
+    images?: string[],
+    opts?: {
+      silent?: boolean;
+      signal?: AbortSignal;
+      taskId?: string;
+      mentionOffset?: number;
+      onAccepted?: () => void;
+      /**
+       * 这是「从这个消息处重跑」：先把历史截到**这一条之前**，再照常发。
+       *
+       * 为什么不做成「先截好、再调一个普通 send」：那样「能不能发」和「截历史」
+       * 就分在两处了 —— 前者在主进程里判（还在跑、面板没了都发不出去），
+       * 而截断是一旦做了就磨不掉的。放在同一条路上，顺序就是天然的：
+       * 守卫先过（发不出去就根本没截），过了才截。
+       */
+      editOf?: { msgId: string };
+    },
+    userInitiated = false,
+  ) => {
     if (opts?.signal?.aborted) return { ok: false, error: t('这一轮已停止') };
     if (running.has(panelId)) return { ok: false, error: t('面板仍在执行或收尾，请使用排队或插话') };
     let panel = store.panel(panelId);
     if (!panel) {
-      if (store.reopenPanel(panelId)) {
+      if (outbox.reopen(panelId, workspaceRoot())) {
         refresh();
         panel = store.panel(panelId);
       }
     }
     if (!panel) return { ok: false, error: t('面板不存在') };
+    /*
+     * 保底：对话必须是数组。
+     *
+     * 缺了这一格，下面 `panel.chat.push(userMsg)` 会抛
+     * `Cannot read properties of undefined (reading 'push')`，而它被外层 catch 接住、
+     * 当成一句 {ok:false,error} 还给界面 —— 用户看到的是“发不出去 + 一行红字”，
+     * 完全看不出是存档缺了一格（真发生过，见 store.ts 的 completePanel）。
+     */
+    if (!Array.isArray(panel.chat)) panel.chat = [];
+    // 上一轮要是在半路被进程收掉，先把它的步级流水折回来再开新的一轮
+    if (reconcileTurnTools(panelId)) refresh();
 
     const assistantId = W.newId('m');
     const assistant: ChatMessage = { id: assistantId, role: 'assistant', content: '', createdAt: Date.now(), streaming: true };
@@ -3097,6 +1909,7 @@ function registerIpc() {
     const ctx: ToolContext = { panelId, host, kind: panel.kind, runId: assistantId, taskId: opts?.taskId, signal: ctrl.signal };
     setExtensions({
       tools: extensions.tools,
+      kitDefinitions: registeredKitDefinitions,
       beforeWrite: extensions.beforeWrite,
       beforeTool: extensions.beforeTool,
       afterTool: extensions.afterTool,
@@ -3150,11 +1963,24 @@ function registerIpc() {
             + (stillOpen ? t('（面板还开着，只是不再是组件了）') : t('（那份记录一起删了）'));
         },
       },
+      // 档位：真源始终是 store 的 Panel.mode，agent 只是问一句
+      // **按传进来的那块面板查** —— 不能捕获本轮的 panelId：setExtensions 是全局的，
+      // 两块面板同时跑时会被后一轮覆盖，张冠李戴的后果是权限串味。
+      modeOf: (id: string) => store.panelMode(String(id || panelId)),
+      // 提权申请：摆一张卡片、等用户点，拿到结果才把话交回给正卡着的模型
+      requestMode: (pid, target, reason, cost, signal) => requestMode(pid, target, reason, cost, signal),
+      // 本轮参考件在下方组装后，才接好重算入口。
+      refreshTurn: (pid) => refreshTurnNow(pid),
+      // 内部收尾件：只有“用户点了”那条路会走到它（agent 的门禁会把模型直接调它挡回去）
+      setPanelMode: (pid, target) => {
+        store.setPanelMode(pid, target);
+        refresh();
+        return t('已换到「{m}」（第 {tier} 档）。这一轮按新档位接着干。', {
+          m: MODE_NAME[target] ?? target,
+          tier: String(MODE_TIER[target] ?? ''),
+        });
+      },
     });
-
-    // 插件的状态部件：每轮都重新接一次（插件可能刚被改过）
-    wireStatus(extensions.status);
-    wireCommands(extensions.commands);
 
     const emit = (channel: string, payload: any) => HOST.broadcast(channel, payload);
 
@@ -3182,11 +2008,27 @@ function registerIpc() {
       // 不 push 进 chat 是不行的 —— 模型下一轮回头就看不明白自己刚才为什么动起来。
       silent: opts && opts.silent ? true : undefined,
     };
+    const mentions = resolveMentions(text, opts?.mentionOffset);
+    if (mentions.start) userMsg.mentionOffset = mentions.start;
+    if (mentions.panelIds.length) userMsg.mentions = mentions.panelIds;
+    if (mentions.assignees.length) userMsg.assignees = mentions.assignees;
+
     // 点点转蓝：这一轮开始了。必须在这里就广播 —— 等跑完再改，
     // 用户盯着的那个点整轮都是灰的，等于没做。
     panel.status = 'working';
     // 上一轮要是留下个没收拾干净的容器，新的一轮从干净的开始
     liveClear(panelId);
+    /*
+     * 认主：这一轮（assistantId）从现在起**独占**这块面板的 live 通道。
+     *
+     * 必须写在 liveClear **之后** —— 那一句会把上一轮的认主记成"已作废"（null）。
+     * 从这一刻起，插件那条每 2 秒的心跳只要带的不是这个 id（上一轮遗留的泵），
+     * 核心一律拒写，它收到 false 自己收线。少这一句，那个死泵就能一直往界面上贴。
+     *
+     * 老插件不写 runId（task 上没有这个字段）：show 里 `task.runId &&` 那个条件会把它们
+     * 直接放行，进度块照旧能用。
+     */
+    liveOwner.set(panelId, assistantId);
     /**
      * 上一轮要是还有没领走的插话，到这儿**收进队列**，而不是抹掉。
      *
@@ -3197,9 +2039,53 @@ function registerIpc() {
      * 脸上就是答非所问。当一句新的请求排在队里，语义才是对的。
      */
     settleSteering(panelId);
+    /**
+     * **从某一句重跑**：先把历史截到被改的那一条**之前**。
+     *
+     * 不截这一步，所谓「编辑」就只是往对话末尾又追加了一条 —— 旧问题配着旧答案
+     * 都还在上下文里，模型自然接着旧答案走。那就是重发，不是编辑。
+     *
+     * 截断点之前一个字不动（包括那些 silent 的上下文注入）；截掉的那整段真的
+     * 不存在了 —— 包括那条用户消息本身（新的一句马上就在这个位置接上），
+     * 以及它之后所有助手回答与工具记录。
+     *
+     * 截在 push 之前是有讲究的：截完如果这一轮开不了（模型没配、斜杠命令报错），
+     * 用户会看到对话少了一截却没得到新回答 —— 比旧行为「什么都没变」更让人摸不着头脑。
+     * 所以截完立刻落盘、立刻广播 chat:reset，界面在下一帧就看到真实状态。
+     */
+    if (opts?.editOf) {
+      const cut = panel.chat.findIndex((m) => m.id === opts.editOf!.msgId);
+      if (cut < 0) {
+        // 这条也要收尾：上面 settleSteering 已经把盒子里的话重投进队列了，
+        // 这里直接 return 的话它们会一直躺在队列里等下一轮（用户按过一次就没回音了）。
+        finishTurnTail(panelId, { failed: true });
+        return outcome({ ok: false, error: t('找不到那条消息（它可能已经被清掉了）') });
+      }
+      panel.chat.splice(cut);
+      /*
+       * 压缩水位跟着回退 —— 否则它们指向已经不存在的位置：
+       *   · upTo 比截断点靠后 → 新历史会从中间开始被当成「已经压过」，模型凭空少一截；
+       *   · prunedUpTo 同理，会让新消息一进来就被投影掉。
+       */
+      if (panel.compact) {
+        if (panel.compact.upTo > cut) panel.compact.upTo = cut;
+        if ((panel.compact.prunedUpTo ?? 0) > cut) panel.compact.prunedUpTo = cut;
+      }
+      /*
+       * 告诉界面：正文整个换了。
+       *
+       * 不广播这一下，渲染层手上那份 hydrate 过的正文（useWorkspace 把 chat 保在
+       * cache 里，广播回来时用旧的盖回去）会百无一失地盖掉这次截断 ——
+       * 用户看到的还是旧的一整段，以为「改了也没用」。
+       */
+      emit('chat:reset', { panelId });
+    }
     panel.chat.push(userMsg);
+    opts?.onAccepted?.();
     store.save();
     emit('chat:message', { panelId, message: userMsg });
+    // 截过就必须让界面丢掉本地那份正文重拉 —— 广播里的摘要版盖不掉已经补好的正文
+    if (opts?.editOf) emit('chat:reset', { panelId });
     refresh();
 
     /**
@@ -3242,44 +2128,89 @@ function registerIpc() {
       }
       panel.chat.push(note);
       // 点点要落地：命令报错了标红，正常跑完标绿
-      panel.status = BAD_STEP.test(firstLine) ? 'error' : 'done';
+      const failed = ctrl.signal.aborted || BAD_STEP.test(firstLine);
+      panel.status = failed ? 'error' : 'done';
       store.save();
       emit('chat:message', { panelId, message: note });
       refresh();
-      return outcome({ ok: !ctrl.signal.aborted && !BAD_STEP.test(firstLine), content: out, error: ctrl.signal.aborted ? t('这一轮已停止') : undefined });
+      /*
+       * 命令这条出口也要收尾 —— 这里以前直接 return，把收摊 + 接力整段绕过去了。
+       *
+       * 后果是用户最容易碰上的那一个：/compress 要跑几秒到几十秒，面板一直占着
+       * running，用户在这期间插的话（Ctrl+回车）顺利进了 steerBox、界面也挂着
+       * 「插话中」，可压缩一结束这条路径就 return 了 —— 盒子里那句没人领、也不重投，
+       * 队列里排着的下一条也不接力。表现就是「/compress 期间插的话，压缩结束后不会被发送」。
+       * 走 finishTurnTail：和「整轮跑完」同一个收尾，插话重投、正常收场就接力。
+       * 命令被按停（ctrl.signal.aborted）算失败：重投但不接力，用户按的停止得算数。
+       */
+      finishTurnTail(panelId, { failed });
+      return outcome({ ok: !failed, content: out, error: ctrl.signal.aborted ? t('这一轮已停止') : undefined });
+    }
+
+    /*
+     * `@` 点到了人 —— **这句话由那一头接，这块面板不再跑一轮**。
+     *
+     * 判据放在这里（push 完用户消息、模型还没开始跑）而不是"给当前模型加一段指令"：
+     * 用户点明了收件人，"要不要派、派给谁"根本没有判断可做，让当前模型再答一遍
+     * 只会出现"嘴上答应、单没派出"，还白花一整轮上下文。真正的动作在这里直接做。
+     *
+     * 放在斜杠命令之后：`/xxx` 是本地指令，两边同时出现时以命令为准。
+     */
+    if (mentions.recipients.length) {
+      const receipt = await routeToAssignees(text, mentions, panelId, ctx, userInitiated && !opts?.taskId && !opts?.silent);
+      const stopped = ctrl.signal.aborted;
+      const stopMessage = stopped ? t('这一轮已停止') : '';
+      const content = stopped ? `${stopMessage}\n\n${receipt.content}` : receipt.content;
+      const failed = stopped || !receipt.ok;
+      const note: ChatMessage = {
+        id: W.newId('m'),
+        role: 'tool',
+        content: `**${t('按你 @ 的那一路转交')}**\n\n${content}`,
+        createdAt: Date.now(),
+      };
+      panel.chat.push(note);
+      panel.status = failed ? 'error' : 'done';
+      /* 这一轮没有走模型那条路：认主得当场作废，不然插件那条心跳会一直当成"还在跑" */
+      liveClear(panelId);
+      store.save();
+      emit('chat:message', { panelId, message: note });
+      refresh();
+      finishTurnTail(panelId, { failed });
+      if (stopped) return outcome({ ok: false, content, error: stopMessage, endReason: 'stopped' as const });
+      return outcome(receipt.ok ? receipt : { ...receipt, error: receipt.content });
     }
 
     /**
      * 这一轮的"壳"先立起来：图要挂在**这条**回复上（say.image 找的是 running 里那条消息），
      * 停止键也要立刻可用 —— 两件事都等 runAgent 之后就来不及了。
      */
-    turnStart(panelId, Date.now(), text);
+    turnStart(panelId, Date.now(), text, assistantId);
     // 从这一刻起这一轮的正文就"看得见"了（给插件看的快照会带上它）——
     // 插件要的流式就是这一条：有多少转多少，不是整轮跑完才吐。
     store.setLiveTurn(panelId, assistant);
 
-    // 文本里 @ 到的文件，把内容一并带给模型（界面显示的还是原文）
-    const refs = [...new Set([...text.matchAll(/@([^\s@]+)/g)].map((m) => m[1]))];
+    const refs = referencedFiles(text);
     const attached: string[] = [];
     for (const rel of refs) {
-      try {
-        const body = readText(rel);
-        if (body) attached.push(`【工作区文件 ${rel}】\n\`\`\`\n${body.slice(0, 20000)}\n\`\`\``);
-      } catch {
-        /* 引用了不存在的文件就忽略 */
-      }
+      const file = readTextVersioned(rel);
+      if (file.error || file.version.preview === 'directory') continue;
+      attached.push(`【工作区文件 ${rel}】\n\`\`\`\n${file.text.slice(0, 20000)}\n\`\`\``);
     }
-    /**
-     * 斜杠命令（/xxx）：**主进程直接执行，不经模型** —— 这就是那条确定性入口。
-     * 模型这轮拿到的输入里带着真实返回，它只能接着事实往下写；
-     * "没跑却说成了"在这里没有落脚点。认不出的 /xxx 不拦，照常当普通消息发。
+    /*
+     * 顺序：先"你点名的是谁"（面板事实），再"这活归谁干"（派活指令），再文件内容，
+     * 最后才是原话 —— 模型先认出对象和分工，才看得懂下面在说什么。
      */
-    const forModel = attached.length ? `${attached.join('\n\n')}\n\n${text}` : text;
+    const mentionBlock = panelMentionBlock(mentions.titles, panelId);
+    const blocks = [
+      mentionBlock,
+      attached.length ? attached.join('\n\n') : '',
+    ].filter(Boolean);
+    const forModel = blocks.length ? `${blocks.join('\n\n')}\n\n${text}` : text;
 
     /**
      * 上下文前缀与环境注入：
      * 面板此刻的实时事实（标题/种类/规格/外观）与插件每轮动态（如 todo 清单、git 状态、定时提醒等）
-     * 由 syncContext 追加进历史（只在内容变了的时候发一条）；**时钟那一行留在本轮消息里** ——
+     * 由 turnContext.sync 追加进历史（只在内容变了的时候发一条）；**时钟那一行留在本轮消息里** ——
      * 它是唯一真的每轮都变的东西，40 来个字，认了。
      * 工作模式（【工作模式：xx】）也留在本轮：切模式只重算这一小段。
      */
@@ -3287,13 +2218,13 @@ function registerIpc() {
     const extras = pluginExtras(ctx, extensions.prompts);
     const facts = buildPanelSnapshot(panel, describePlace(panelId));
     // 快照分三段走：**系统时间**（每轮都变）和**会话编号 ID**（每个新会话都变）留本轮消息里，
-    // 其余（标题/种类/位置/外观/规格 + 插件动态）是跨会话共享的，走 syncContext 追加进历史。
-    // 实测：ID 那行要是留在共享段里，新会话首轮要白漏 2,826 字节（命中率 ~77%，DSH 是 98%）。
+    // 其余（标题/种类/位置/外观/规格 + 插件动态）是跨会话共享的，走 turnContext.sync 追加进历史。
+    // 将会话 ID 放进共享段会截断跨会话的缓存前缀。
     const nl = facts.indexOf('\n');
     const timeLine = nl >= 0 ? facts.slice(0, nl) : facts;
     const { shared: factBody, unique: idLine } = splitPanelSnapshot(nl >= 0 ? facts.slice(nl + 1) : '');
     /**
-     * 插件动态（便签、界面自动刷新、目标目录这类）**跟面板事实一起走 syncContext**。
+     * 插件动态（便签、界面自动刷新、目标目录这类）**跟面板事实一起走 turnContext.sync**。
      *
      * 为什么不放本轮尾巴：尾巴是"每轮都必然未命中"的位置，放那儿就是**每轮**替它付一次全价
      * （这个工作区实测 2,600 字）。放 ctx 只在**它变的时候**付一次 —— 实测它大约隔一两轮才变，
@@ -3309,22 +2240,11 @@ function registerIpc() {
       userTurn = `${promptDeltaNotice}\n\n${userTurn}`;
     }
 
-    // 发给模型的对话：系统提示 + 历史 + 这一句（@引用的文件内容已经拼进去了）。
-    // 带图的消息走多模态格式：文本 + 若干 image_url。没图的还是纯字符串，
-    // 所以老消息一个字都不用改。
-    const asApiMessage = (role: string, body: string, pics?: string[]) => {
-      const parts = (pics ?? []).map(shotPart).filter(Boolean) as any[];
-      if (!parts.length) return { role, content: body };
-      return { role, content: [...(body ? [{ type: 'text', text: body }] : []), ...parts] };
-    };
-
-    // apiMessages 挪到下面去了 —— 压缩要用 cfg，而 cfg 在后面才拿到
-
     // 这个面板用的模型：会话自己选的优先，没选过退到它所在窗口
     const cfg = store.modelForPanel(panelId);
     // 这一轮是哪个模型（`provider::model`）—— 连同单价快照一起写进这条账。
     // 记它是给"按模型算钱"用的（见 plugins/billing）：光有三个 token 数分不出
-    // 这一笔是免费模型还是贵的那个。
+    // 这一笔是哪一个定价档或未定价模型。
     const pick = store.pickForPanel(panelId);
     // 这一轮用的单价快照 —— 之后换模型，旧账不该跟着变
     const price = priceOf(pick);
@@ -3337,84 +2257,237 @@ function registerIpc() {
       emit('chat:message', { panelId, message: assistant });
       liveClear(panelId); // 容器收工：图已经在消息上了，转的那个圈该停了
       refresh();
-      turnEnd(panelId, 'failed');
+      turnEnd(panelId, 'failed', assistantId);
+      // 这一轮没跑起来也是"收场"：期间插的话同样要重投，不能留成界面上的悬案
+      finishTurnTail(panelId, { failed: true });
       return outcome({ ok: false, content: assistant.content, error: assistant.content });
     }
 
+    /**
+     * 本轮用户消息在 `panel.chat` 里的下标 —— 历史到它为止（不含）。
+     *
+     * 不能用 `slice(..., -1)` 那套"最后一条就是本轮消息"的假设：一轮跑动中工具记录、
+     * 插话、超长提示都会追加在它后面；超长重试重建请求时用 `-1` 会把本轮用户消息
+     * 也当成历史再发一遍。这里按**消息本身**定位，跑动中怎么追加都不会错位。
+     */
+    const historyEnd = (): number => {
+      const at = panel.chat.indexOf(userMsg);
+      return at >= 0 ? at : Math.max(0, panel.chat.length - 1);
+    };
+
     // ── 上下文管理：**只压不裁** ──
-    // 到上下文窗口的 80% 就把最旧的一段交给模型摘要，逐字保留最近的 16%。
-    // 原文一条都不删 —— 它还躺在 panel.chat 里，界面上照样能翻，
-    // 只是被摘要覆盖到的那一段不再原样送出去。
-    const upTo = panel.compact?.upTo ?? 0;
-    const restAll = panel.chat.slice(upTo, -1);
-    // 距上一条消息多久。缓存前缀存在服务商那边、TTL 也在那边，客户端只能这样侧面估冷热。
-    const lastAt = panel.chat.slice(0, -1).reduce((n, m) => Math.max(n, m.createdAt || 0), 0);
-    const idleMs = Date.now() - (lastAt || Date.now());
-    // **门槛按这一轮模型自己的窗口算**：32K 的模型几个来回就该压了，1M 的长会话模型等到 80% 也还早。
-    // 从前这里共用一个写死的 128K 分母 —— 小窗口的模型还没压就先撞上 API 的"超长"，
-    // 大窗口的则永远摸不到门槛，白按全价重发。现在换个模型门槛就跟着换。
-    const windowTokens = contextTokensOf(cfg);
-    // 缓存还热时**不动**门槛：这时候压缩会把一个本该命中的请求打成全价重算，
-    // 省下的那点比代价还少。空闲到缓存大概已经没了，才放宽 —— 反正都要全价，压短的更便宜。
-    const compactAt = Math.floor(windowTokens * (idleMs > CACHE_IDLE_MS ? COLD_COMPACT_RATIO : HOT_COMPACT_RATIO));
-    const retainTokens = Math.floor(windowTokens * RETAIN_RATIO);
-    if (estimateTokens(restAll.filter((m) => m.role !== 'tool')) > compactAt) {
+    const compactLimitsForTurn = () => compactLimits(cfg, panel.chat);
+    /**
+     * **压一次历史：先无模型投影修剪，再决定要不要写摘要。**
+     *
+     * 自动路径（force=false）：到阈值才动；修剪够用就只推进水位，不够才花一次摘要调用。
+     * 强制路径（force=true）：**接口已经报超长了**，阈值不再有意义 —— 跳过判定、
+     * 保留比例减半（窗口的 8%），先投影修剪再写摘要。
+     *
+     * 返回「真的压了没有」（推进了 `upTo` 或 `prunedUpTo`）。超长重试靠它决定要不要重发；
+     * 自动路径不看返回值。**失败不抛**：自动压缩失败不许挡住对话；强制压缩失败也只会
+     * 退回原来那条错误，由收尾逻辑照旧标红。
+     *
+     * 原文一条都不删 —— 它还躺在 `panel.chat` 里，界面上照样能翻，只是不再原样送出去。
+     *
+     * TODO: 将摘要请求追加在现有历史之后，复用共享的缓存前缀。
+     */
+    const compactHistory = async (force: boolean, measured?: number): Promise<boolean> => {
+      // **门槛按这一轮模型自己的窗口算**：32K 的模型几个来回就该压了，1M 的长会话模型等到 80% 也还早。
+      // 从前这里共用一个写死的 128K 分母 —— 小窗口的模型还没压就先撞上 API 的"超长"，
+      // 大窗口的则永远摸不到门槛，白按全价重发。现在换个模型门槛就跟着换。
+      // （轮首判定与轮内复判共用 compactLimits。）
+      const { windowTokens, compactAt } = compactLimitsForTurn();
+      const upTo = panel.compact?.upTo ?? 0;
+      const restAll = panel.chat.slice(upTo, historyEnd());
+      // force：保留比例减半 —— 这一趟是最后一搏，留得越少，重试越可能塞得下。
+      const retainTokens = retainContextTokens(windowTokens, force);
+      /**
+       * 判的是**真发出去的那一份**：已经按水位修剪过的旧工具结果、已经摘掉的旧图都不算。
+       * 用未投影的估算去判，会出「其实已经修到阈值以下、下一轮又判超了、再往下修一遍」——
+       * 水位会一路吃进保留尾部，越修越短；而该花的摘要反而永远等不到。
+       */
+      const prunedUpTo = panel.compact?.prunedUpTo ?? 0;
+      // 自动路径先看阈值；force 不看 —— 已经顶爆了，超没超都得压。
+      /*
+       * **这里量的是「下一次请求会塞多少」，不是「历史有多长」** —— 所以走
+       * contextBudget.usedOf：系统提示 + 工具表 + 摘要 + 历史，和界面上那个百分比同一个数。
+       * 从前这里只量历史那一段（还没算工具表两万多 token），于是阈值按比例缩水：
+       * 界面显示 80% 时，真实请求其实早就超过窗口了，压缩永远晚一步 ——
+       * 实际取消超长靠的是接口报错之后那条 force 重试。
+       */
+      if (!force && (measured ?? contextBudget.usedOf(panelId, historyEnd())) <= compactAt) return false;
+      /*
+       * **压完也回不到阈值以下 → 自动压缩没有意义，别白花一次摘要调用。**
+       *
+       * 判据是「固定开销 + 保留尾部」：这两块压不掉（工具表是每轮必发的），它们本身
+       * 就顶到阈值以上的时候，压一次下一轮还是"超"，于是变成**每轮一次摘要调用**——
+       * 65K 这种小窗口配上 135 个工具（工具表约 3 万 token）正好是这个局面。
+       * 那种窗口真顶爆了有另一条路：接口报超长 → force 压缩重试（见超长重试那段）。
+       * 大窗口不会走到这儿（固定开销 + 16% 保留远小于阈值）。
+       */
+      if (!force && fixedContextTokens(panel) + retainTokens >= compactAt) return false;
       let keepFrom = restAll.length;
       let kept = 0;
       while (keepFrom > 0 && kept < retainTokens) {
         keepFrom -= 1;
         if (restAll[keepFrom].role !== 'tool') kept += estimateTokens([restAll[keepFrom]]);
       }
-      const older = restAll.slice(0, keepFrom).filter((m) => m.role !== 'tool');
-      if (older.length) {
-        // 压缩时问一遍插件：有没有哪句话是"进了摘要才不丢"的（便签要点走这个进来）。
-        // 只在真压缩这一刻调，所以它现算不花钱，也动不了缓存前缀。
-        const summaryNotes = extensions.summaryNotes
-          .map((fn) => {
-            try {
-              return String(fn(ctx) ?? '').trim();
-            } catch (e: any) {
-              // 一个插件出错只丢它自己那一句，压缩照常
-              console.error('[插件] addSummaryNote 出错：', e?.message ?? e);
-              return '';
-            }
-          })
-          .filter(Boolean)
-          .join('\n\n');
-        // 同理问一遍插件：这次用哪个模型写纪要（没人答就用面板自己那个）
-        const compactCfg = compactModelOf(extensions.compactPicks, ctx, cfg);
-        try {
-          const summary = await summarizeSession(
-            conversationForSummary(older),
-            panel.compact?.summary ?? '',
-            compactCfg,
-            ctrl.signal,
-            summaryNotes,
-          );
-
-          // 便签不在这里锚了 —— 它已经搬去 plugins/notes，核心读不到插件状态（见文件头那段）。
-          commitPromptBaseline(panel);
-          panel.compact = {
-            summary,
-            upTo: upTo + keepFrom,
-            at: Date.now(),
-            // 手动压缩留下的隐性存档不许被自动压缩顺手抹掉 —— 那个字段不参与这里的计算，
-            // 但它属于"面板的历史"，重建这个对象时得原样带上。
-            archive: panel.compact?.archive,
-            // 压缩点留一枚标记：往前那一段已经被摘要顶替了，界面上得有个交代（见 Panel.compact.marks）。
-            // 锚在**最后一条被压掉的消息**后面 —— 那条一定还在 chat 里（原文一条没删）。
-            marks: [
-              ...(panel.compact?.marks ?? []),
-              { id: W.newId('cm'), afterId: older[older.length - 1]?.id, at: Date.now(), count: older.length },
-            ].slice(-20),
-          };
-          store.save();
-        } catch (e: any) {
-          // 压缩失败不许挡住对话：原文都还在，这一轮就多带一点，下次再说
-          console.error('[压缩] 摘要失败：', e?.message ?? e);
-        }
+      const olderAll = restAll.slice(0, keepFrom);
+      const older = olderAll.filter((m) => m.role !== 'tool');
+      if (!older.length) {
+        // 没有可压的旧段落：要么历史还没涨起来，要么全在保留尾部里。
+        // force 到这一步说明顶爆的不是"旧历史"（是本轮输入/图/工具结果），压历史救不了 —— 交回调用方。
+        return false;
       }
-    }
+      /*
+       * **在途锁**：上一次压缩还没收尾就不再开第二把。
+       *
+       * 为什么需要：压缩要等模型写完摘要，那段空窗里 panel.compact 还是旧的 ——
+       * 万一进程崩在中间，下次启动看不出「压到一半」，会拿同一段再压一遍。
+       * 标记一起落盘，收尾时清掉；留着没清就是「上次没收尾」这个可检测的事实。
+       *
+       * force 例外：接口已经报超长，这一轮不压就废了 —— 锁没收尾也照样往前走，
+       * 顶多是一次重复摘要（钱已经花出去了，比整轮失败便宜）。
+       */
+      const stuck = panel.compact && panel.compact.pending;
+      if (!force && stuck) {
+        console.error('[压缩] 上一次压缩没有收尾（' + new Date(stuck.at).toLocaleString() + ' 开始），这一轮跳过');
+        return false;
+      }
+      if (force && stuck) {
+        console.error('[压缩] 强制压缩时上一次压缩还没收尾（' + new Date(stuck.at).toLocaleString() + ' 开始），照样往前压');
+      }
+      /*
+       * **先做无模型修剪（pruner-first），再决定要不要花一次模型调用。**
+       *
+       * 投影只改「发给模型的那一份」，`panel.chat` 原文一个字不动（界面、/compress 的隐性存档照旧）：
+       *   · 水位之前的工具结果：超过 8,192 字符 → 头 4,096 + 标记 + 尾 1,024；
+       *   · 水位之前的图片：从请求里摘掉，换一行占位（界面照旧看得见图）。
+       *
+       * 水位 == 这次保留尾部的起点（upTo + keepFrom）。为什么等水位、而不是每次请求都摘图：
+       * 摘图同样会改掉前缀字节，每轮都按"最新"摘一次，服务商的 KV 缓存就永远命中不了。
+       * 水位只在压缩判定这一刻往前挪，而且**只进不退**（上次走得比这次远就保持原样）。
+       */
+      const watermark = Math.max(prunedUpTo, upTo + keepFrom);
+      if (watermark > prunedUpTo) {
+        // 先落盘：万一下面摘要失败 / 进程崩了，这一趟确定性修剪不算白做
+        panel.compact = { ...(panel.compact || { summary: '', upTo: 0, at: 0 }), prunedUpTo: watermark };
+        store.save();
+      }
+      // 修剪之后按**新水位**再量一次（还是同一套口径：固定那半 + 投影后的历史）
+      const afterPrune = contextTokensOfPanel(panel, historyEnd(), watermark);
+      if (!force && afterPrune <= compactAt) {
+        /*
+         * 修剪就够：**只推进水位，不调摘要模型，不推进 upTo**。
+         *
+         * 为什么 upTo 必须原地不动：它代表"摘要覆盖到哪"，而这一趟没写新摘要。
+         * 把它往前推就等于悄悄丢掉一段没进摘要的原文（模型再也没见过它）。
+         */
+        console.log(`[压缩] 无模型修剪后已回到阈值内（${afterPrune} ≤ ${compactAt} tokens），跳过摘要`);
+        return true;
+      }
+      /*
+       * force 时即使修剪已经够也**继续写摘要**：接口报的超长可能是"这一份历史 + 本轮输入"
+       * 整包超了，只靠投影省下来的那点不够稳；摘要会把 upTo 往前推，下一份请求才是真的小。
+       */
+      /*
+       * **真要去写摘要之前，先在界面上摆一句。**
+       *
+       * 这一步要等模型写完纪要（几秒到几十秒），那期间接口一个字都不会来 ——
+       * 不摆的话，用户看到的就是"它突然卡住不动了"，跟死进程长得一模一样。
+       * 摘要完成后显示节省的上下文体积。
+       */
+      const beforeTokens = Math.round(measured ?? contextBudget.usedOf(panelId, historyEnd()));
+      liveCtxTask(panelId, {
+        label: t('正在优化上下文…'),
+        note: t('已用 {a}：把较早的对话收成摘要，然后接着干', { a: fmtTok(beforeTokens) }),
+      });
+      panel.compact = { ...(panel.compact || { summary: '', upTo: 0, at: 0 }), pending: { at: Date.now(), source: 'auto' } };
+      store.save();
+      // 压缩时问一遍插件：有没有哪句话是"进了摘要才不丢"的（便签要点走这个进来）。
+      // 只在真压缩这一刻调，所以它现算不花钱，也动不了缓存前缀。
+      const summaryNotes = extensions.summaryNotes
+        .map((fn) => {
+          try {
+            return String(fn(ctx) ?? '').trim();
+          } catch (e: any) {
+            // 一个插件出错只丢它自己那一句，压缩照常
+            console.error('[插件] addSummaryNote 出错：', e?.message ?? e);
+            return '';
+          }
+        })
+        .filter(Boolean)
+        .join('\n\n');
+      // 同理问一遍插件：这次用哪个模型写纪要（没人答就用面板自己那个）
+      const compactCfg = compactModelOf(extensions.compactPicks, ctx, cfg);
+      try {
+        /*
+         * **摘要输入先瘦身**：同一套投影先跑一遍（旧工具结果截短、旧图不进摘要文本），
+         * 再按字符上限截尾（capSummaryInput，丢的是最旧的那一段）。
+         * 不瘦的话，这一次压缩就要把几百 K 的旧历史按全价发一遍 —— 那正是要省的钱。
+         */
+        const summaryOlder = projectHistory(olderAll, upTo, watermark).filter((m) => m.role !== 'tool');
+        const summary = await summarizeSession(
+          capSummaryInput(conversationForSummary(summaryOlder)),
+          panel.compact?.summary ?? '',
+          compactCfg,
+          ctrl.signal,
+          summaryNotes,
+        );
+
+        // 便签不在这里锚了 —— 它已经搬去 plugins/notes，核心读不到插件状态（见文件头那段）。
+        commitPromptBaseline(panel);
+        panel.compact = {
+          summary,
+          upTo: upTo + keepFrom,
+          at: Date.now(),
+          // 这一份是谁写的：出问题时得查得出「是谁压坏的」
+          by: { provider: compactCfg.provider, model: compactCfg.model },
+          // 手动压缩留下的隐性存档不许被自动压缩顺手抹掉 —— 那个字段不参与这里的计算，
+          // 但它属于"面板的历史"，重建这个对象时得原样带上。
+          archive: panel.compact?.archive,
+          // 压缩点留一枚标记：往前那一段已经被摘要顶替了，界面上得有个交代（见 Panel.compact.marks）。
+          // 锚在**最后一条被压掉的消息**后面 —— 那条一定还在 chat 里（原文一条没删）。
+          marks: [
+            ...(panel.compact?.marks ?? []),
+            { id: W.newId('cm'), afterId: summaryOlder[summaryOlder.length - 1]?.id, at: Date.now(), count: summaryOlder.length },
+          ].slice(-20),
+          // 这一趟收了尾：锁跟着清。它上面那个 pending 是「有没有没收尾的」的证据。
+          pending: undefined,
+          // 修剪水位带着走（单调）：下一份请求照它投影。它比新 upTo 还大也没关系 —
+          // 水位之前那几条已经不再进请求了，留着这个数字只是别让它倒退。
+          prunedUpTo: watermark,
+        };
+        store.save();
+        /*
+         * 压完那一行换成**结果**：省了多少，用户当场就有个数。
+         * 不立刻收掉这一行 —— 它是「刚才那次停顿干了什么」的交代，留到这一轮收场
+         * 由 liveClear 一起撤（下一轮的请求本来就会把容器清干净）。
+         */
+        const afterTokens = Math.round(contextBudget.usedOf(panelId, historyEnd()));
+        liveCtxTask(panelId, {
+          label: t('上下文已优化'),
+          note: t('{a} → {b}，接着往下跑', { a: fmtTok(beforeTokens), b: fmtTok(afterTokens) }),
+          percent: 100,
+        });
+        return true;
+      } catch (e: any) {
+        // 压缩失败不许挡住对话：原文都还在，这一轮就多带一点，下次再说
+        console.error('[压缩] 摘要失败：', e?.message ?? e);
+        // 那一行也得撤 —— 留着就是一句"正在优化"永远转下去
+        liveCtxTask(panelId, null);
+        /* 失败也要放锁 —— 不放的话这一块面板以后再也压不动了（每次都撞见「上次没收尾」） */
+        if (panel.compact) {
+          panel.compact = { ...panel.compact, pending: undefined };
+          store.save();
+        }
+        // 强制压缩失败后，调用方会重新抛出原来的上下文超长错误。
+        return false;
+      }
+    };
+    // 自动路径：到阈值才压，压不动也无所谓（这一轮多带一点就是了）
+    await compactHistory(false);
 
     // 送给模型的这一份。**顺序是按缓存排的，不是按好看排的**：
     // 缓存按前缀命中，所以越容易变的东西越要往后放 —— 它一变，
@@ -3422,10 +2495,49 @@ function registerIpc() {
     // 动作骨架由消息自己存着的 actions 现拼 —— 谁的就是谁的，拼出来一辈子不变。
     // 以前是挑"最后一条带动作的 assistant"来贴：下一轮 lastActMsg 换了人，
     // 上一条上的标注就没了，等于每开一轮都改写一条历史消息，前缀从那句起全废。
-    // 确定是否启用 PTC 模式 (可通过 panel.spec.ptcMode 或全局开关控制，默认为 true)
-    const isPtc = panel.spec?.ptcMode !== false;
-    const baseTools = toolsForPanel(panel);
+    // 默认使用原生工具调用，仅在显式开启时启用 PTC。
+    //
+    // PTC 每一步都需要模型生成调用代码。原生工具调用直接使用结构化输出，
+    // 可以减少输出和历史体积。
+    //
+    // 怎么开回去（两个都是显式动作，没有"默认开"这一档）：
+    //   · 面板 spec.ptcMode = true
+    //   · 或启动前设环境变量 ENSOUL_PTC=1
+    const isPtc = ptcEnabled(panel);
+    // 执行侧的工具表（会不会执行、能不能调）：每步现取，插件刚装/刚授权立刻可见。
+    // **声明面**不在这里 —— 它在下面定一次，整轮冻结（见 toolsNow 那段注释）。
+    const baseTools: ToolSpec[] = toolsForPanel(panel);
+    /**
+     * 超长重试的安全判据：这一轮有没有跑过**会留下副作用**的工具。
+     *
+     * 重试是"从头重建请求重发"，它不会回放已经跑过的工具，只会把它们再跑一遍。
+     * 只读工具重跑没有后果；写文件/跑命令/插件工具重跑就是重复副作用。所以从
+     * `parallelSafe` 反推一份只读名单 —— 名单里的跑过可以重试，名单外的跑过绝不重试。
+     *
+     * 从前这里一律要求"一次工具都没跑过"（toolRuns === 0），长活第一步读过文件之后
+     * 就永久失去重试资格：413 一撞整轮报废，几十步白干。只读的放开，写死的仍然锁死。
+     */
+    const readOnlyToolNames = new Set(
+      baseTools.filter((tool) => tool.parallelSafe).map((tool) => tool.function.name),
+    );
+    let wroteSomething = false;
     const ptcSdkDoc = isPtc ? renderToolsSdk(baseTools) : undefined;
+    /**
+     * 原生模式的「按需取表」（两段式，见 wirePlanOf）：
+     *   · `resident` 这十来个常驻工具的参数表随请求走，随时可调；
+     *   · 其余一百多个只在系统提示的索引里留一行，模型要用的那一步先 tool_find 取参数表。
+     *
+     * PTC 模式不用这一层：它本来就只发 run_code 一个工具，参数表在 SDK 声明里。
+     */
+    const wire = isPtc ? null : wirePlanOf(panel, baseTools);
+
+    /**
+     * 本轮内重算的落点（refresh_turn 的实现）。
+     *
+     * 为什么是“先声明后赋值”：setExtensions 在上面就要用到它，而它里面要用的
+     * turnContext.sync / ctxBody / turnRefs 都在下面才算得出来。
+     */
+    let refreshTurnNow: (pid: string) => string = () => t('（重算这条路没完全接上）');
 
     /**
      * 会变的东西**进历史、按需追加**（工具/技能清单、面板与插件上下文）。
@@ -3444,96 +2556,98 @@ function registerIpc() {
         .filter((p) => p.enabled && p.panel)
         .map((p) => p.panel as { kind: string; label?: string; hint?: string }),
       ptcSdkDoc,
+      buildToolRouter(baseTools, { dispatcher: wire?.viaDispatcher === true }),
+      baseTools.some(tool => tool.function.name === 'use_skill'),
     );
-    const syncContext = (flag: 'refs' | 'ctx', text: string, label: string): void => {
-      if (!text) return;
-      const last = [...panel.chat].reverse().find((m) => m[flag]);
-      if (last?.sent === text) return;
-      const msg: ChatMessage = {
-        id: W.newId('m'),
-        role: 'user',
-        // 进历史的那段正文（模型看的）是 sent；content 只留一句给人看/给摘要看的说明
-        content: label,
-        sent: text,
-        createdAt: Date.now(),
-        silent: true,
-      };
-      msg[flag] = true;
-      // 插在本轮用户消息**之前**：模型先看到"有哪些工具/技能、面板什么样"，再看到用户要他干什么
-      const at = panel.chat.indexOf(userMsg);
-      if (at < 0) panel.chat.push(msg);
-      else panel.chat.splice(at, 0, msg);
-      store.save();
+    const refsLabel = t('（本轮可用工具与技能清单）');
+    const contextLabel = t('（面板与插件上下文）');
+    turnContext.sync(panel, userMsg, 'refs', turnRefs, refsLabel);
+    turnContext.sync(panel, userMsg, 'ctx', ctxBody, contextLabel);
+
+    /**
+     * 本轮内重算：把“本来要等下一轮才生效”的东西拉到**现在**。
+     *
+     * 三个来源，每个都现取、每一项都只写“真变了的”：
+     *   · 插件 —— 重扫一次（刚写好的插件文件，下一条消息就能用）；
+     *   · 技能清单 —— 同上；
+     *   · 模式规矩 —— 档位刚变过的话，旧那一段还在本轮开头呢。
+     *
+     * 工具表不在这里动：**声明面**本轮冻结（缓存纪律，见 toolsNow 那段），
+     * 执行侧（放行名单）由 toolsNow 每步现取。所以这里返回的那句话只管"参考件变了没变"。
+     */
+    refreshTurnNow = (pid: string): string => {
+      if (pid !== panelId) return t('只能重算自己这轮。');
+      const changed: string[] = [];
+      try {
+        const ext2 = loadPlugins(store.disabledPlugins());
+        const toolCount = ext2.tools.length;
+        const freshTools = toolsForPanel(panel);
+        const nextRefs = buildTurnReferences(
+          panel,
+          store.disabledSkills(),
+          ext2.info.filter((p) => p.enabled && p.panel).map((p) => p.panel as { kind: string; label?: string; hint?: string }),
+          isPtc ? renderToolsSdk(freshTools) : undefined,
+          buildToolRouter(freshTools, { dispatcher: wirePlanOf(panel, freshTools).viaDispatcher }),
+          freshTools.some(tool => tool.function.name === 'use_skill'),
+        );
+        if (turnContext.sync(panel, userMsg, 'refs', nextRefs, refsLabel, 'append')) {
+          changed.push(t('工具与技能清单（插件 {n} 个工具）', { n: toolCount }));
+        }
+      } catch (e: any) {
+        changed.push(t('插件重扫出错：{e}', { e: String(e?.message ?? e) }));
+      }
+      // 档位：真变了才把新规矩追一条（旧那段还在本轮开头，让它自己覆盖）
+      const modeNow = store.panelMode(panelId);
+      if (modeNow !== panel.mode) {
+        panel.mode = modeNow;
+        turnContext.sync(panel, userMsg, 'ctx', [ctxBody, modeSection(modeNow)].filter(Boolean).join('\n\n'), contextLabel, 'append');
+        changed.push(t('工作模式→{m}', { m: MODE_NAME[modeNow] }));
+      }
+      if (!changed.length) return t('没有变化 —— 工具表、技能、模式都还是最新那份，别反复调它。');
+      /*
+       * 「新工具怎么调」按**通道**说，别一律说 tool_call：
+       *   · PTC 面板只有 run_code，调用方式是 `await tools.x(…)`；
+       *   · 工具少的面板（viaDispatcher=false）整表全发，没有 tool_call 这个声明；
+       *   · 只有两段式的面板才有 tool_call。
+       * 说错通道的代价是模型拿一个它没有的工具名去试，白掉一步。
+       */
+      const how = isPtc
+        ? t('在 run_code 里用 `await tools.<工具名>({…})` 调')
+        : wire && wire.viaDispatcher
+          ? t('用 `tool_call({"name":"<工具名>","arguments":{…}})` 调')
+          : t('它会在**下一轮**请求的 tools 声明里出现（本轮声明面已冻结，这一轮调不到它）');
+      return [
+        t('已重算本轮参考件：{list}。', { list: changed.join('、') }),
+        /*
+         * 以前这里写"你下一次请求就看得到" —— 不成立：runAgent 那一份消息是**开跑时的拷贝**，
+         * 轮中追加进 panel.chat 的参考件到不了当前这一轮。说实话比给一句让人误判的承诺强。
+         */
+        t('这些内容已经追进历史，**下一轮**请求才带得上（本轮已经发出去的那份改不了）。'),
+        t('工具（执行侧）也按最新那份重算过了：新出现的工具{how}；声明面本轮冻结（改动它会让整段历史重算），下一轮才是新的声明面。', { how }),
+      ].join('\n');
     };
-    syncContext('refs', turnRefs, t('（本轮可用工具与技能清单）'));
-    syncContext('ctx', ctxBody, t('（面板与插件上下文）'));
-    // `sent` 记的是本轮**实发的开场正文**（模式 + 系统时间 + 用户原话），
+    // `sent` 记录本轮实际发送的开场正文，包括模式、系统时间和用户输入，
     // 参考件与面板上下文不在这里 —— 它们在上面那两条历史消息里。
     userMsg.sent = userTurn;
     store.save();
 
-    const apiMessages: any[] = [
-      {
-        role: 'system',
-        // 稳定头：一个字节都不随插件/技能/工具的变化而变（见 chat-core 的缓存纪律）
-        content: buildSystemPrompt(panel),
-      },
-      // 摘要：每涨满一个窗口才会变一次，放在前面当稳定前缀的一部分
+    /**
+     * 这一轮实发的消息列表：系统提示 + 前情摘要 + 投影后的历史 + 本轮开场。
+     *
+     * 为什么是函数而不是常量：超长重试前会**强制压一次历史**，压完必须按新状态重建
+     * （摘要、`upTo`、`prunedUpTo` 全变了）；而且这两个水位本来就可能在这一轮里被自动压缩推进过。
+     */
+    const buildApiMessages = async () => [
+      { role: 'system', content: buildSystemPrompt(panel, wire?.index ?? '') },
       ...(panel.compact?.summary ? [{ role: 'system', content: `【前情摘要】\n${panel.compact.summary}` }] : []),
-      // 历史：只往后追加，前缀一动不动 —— 缓存命中的主力就是这一段。
-      // 有结构化存档（toolCalls）的走**真格式**回放：assistant 带 tool_calls → 每条调用后
-      // 跟一条真的 tool 结果 → 最后才是给人看的那句正文，顺序和当时真实发生的一致。
-      // 历史里摆真结构，模型才会接着走工具通道；摆文字骨架它分不出真假，看着看着就学会
-      // 用文字画一个"调用记录"交差 —— 生图轮报了动作却没提交任务，就是这么学来的。
-      // 结构化之前的旧消息保留 actions 骨架兜底（每条只留 6 条、每条 60 字），别让它对干过的活全盲。
-      ...expandChatResponses(panel.chat.slice(panel.compact?.upTo ?? 0, -1))
-        .filter((m) => m.role !== 'tool')
-        .flatMap((m): any[] => {
-          // 正文里若混着手写的 [那一轮的动作]（早先模型用文字画的假记录），先刮掉 ——
-          // 留着就是给它继续模仿的样板。**实发那条走的是同一个函数**（runAgent 里
-          // normalizeAnswerText），所以两边同一个字节；从前只有这里刮，
-          // 实发用的是模型原样吐的字，回放出来的前缀就从这条起对不上。
-          const text = normalizeAnswerText(m.content ?? '');
-          if (m.role === 'assistant' && m.toolCalls?.length) {
-            return [
-              {
-                role: 'assistant',
-                content: m.responseOf ? (text || null) : null,
-                tool_calls: m.toolCalls.map((c) => ({
-                  id: c.id,
-                  type: 'function',
-                  function: { name: c.name, arguments: c.args },
-                })),
-              },
-              // **原样回灌**：存档存的就是当时实发出去的那一份（见 types.ts 的 toolCalls 注释）
-              ...m.toolCalls.map((c) => ({ role: 'tool', tool_call_id: c.id, content: c.result })),
-              ...(!m.responseOf && text ? [{ role: 'assistant', content: text }] : []),
-            ];
-          }
-          return [
-            asApiMessage(
-              m.role,
-              // **用户那条用 sent**：当时真正发出去的是"运行时快照 + 插件动态 + 模式 + 原话"，
-              // content 只有原话。回放 content 就等于每回合替上一回合再全价读一遍
-              // （快照里还带秒级时间，回放它也永远对不上）。
-              m.role === 'user' && typeof m.sent === 'string'
-                ? m.sent
-                : m.role === 'assistant' && m.actions?.length
-                  ? `${text}\n\n[那一轮的动作] ${m.actions
-                      .slice(-6)
-                      .map((a) => (a.trim().length > 60 ? `- ${a.trim().slice(0, 60)}` : `- ${a}`))
-                      .join('\n')}`
-                  : text,
-              // **只把用户发的图回灌给模型**。助手那条消息上的图是给它自己生的、或者
-              // send_image 往外发的 —— 那是"给用户看的"，不是给模型看的输入：
-              // 一张 1MB 的 PNG 转成 base64 就是几十万字符，每轮重发一遍能把上下文顶爆，
-              // 而它对模型这一轮要干的事毫无用处（要看它再 read_file 就够了）。
-              m.role === 'user' ? m.images : undefined,
-            ),
-          ];
-        }),
-      asApiMessage('user', userTurn, userMsg.images),
+      ...await buildHistoryMessages(panel.chat, {
+        from: panel.compact?.upTo ?? 0,
+        end: historyEnd(),
+        watermark: panel.compact?.prunedUpTo ?? 0,
+      }, shotPart),
+      await buildApiMessage('user', userTurn, userMsg.images, shotPart),
     ];
+    let apiMessages = await buildApiMessages();
 
     /**
      * 这一轮的动作记录，一行一条：做了什么事（出错的再带上结果的第一句）。
@@ -3562,7 +2676,7 @@ function registerIpc() {
      * 现在这里不再自己截，抄的是实发出去的那一份 —— 从前实发一套、存档另一套，
      * 两边差着字节，下一回合回放时前缀就从那里断开、整段全价重算。
      */
-    const clipArgs = (a: unknown) => canonicalToolArgs(a);
+    const clipArgs = (a: unknown) => canonicalToolArgs(a, panelSpaceDir(panelId));
 
     /**
      * result 同理：**存的就是实发出去的那一份**。
@@ -3592,10 +2706,14 @@ function registerIpc() {
       result: string,
       sent?: { id?: string; args?: string; text?: string; structured?: boolean },
     ) => {
+      // 有副作用的工具一旦跑过，这一轮就不能再"从头重发"（见 readOnlyToolNames 那段）。
+      // dispatcher 例外：它只是外层壳，内层的只读/副作用已经在 runOne 里按真名字判过了 ——
+      // 这里一刀切会让"只经 dispatcher 读过文件"的一轮白白失去超长重试资格。
+      if (name !== DISPATCH_TOOL && !readOnlyToolNames.has(name)) wroteSomething = true;
       const head = describeTool(name, args);
       // 崩了之后接手的人要知道「上一步在干什么」
       lastStep = head;
-      turnStep(panelId, head, String(result).slice(0, 120));
+      turnStep(panelId, head, String(result).slice(0, 120), assistantId);
       const first = String(result).split('\n').find((l) => l.trim()) ?? '';
       // 成功的步骤只留"做了什么"，出错的才带上结果的第一句 —— 这份记录每轮都要重发一遍
       actions.push(BAD_STEP.test(first.trim()) ? `${head} ⚠ ${first.trim().slice(0, 100)}` : head);
@@ -3607,6 +2725,8 @@ function registerIpc() {
           result: sent?.text ?? clipResult(name, String(result)),
         };
         toolCalls.push(call);
+        // 崩溃时唯一还认得出"这一轮干过什么"的凭据：每步追加一行（正常收尾后删）
+        turnToolAppend(panelId, assistantId, call);
         if (responseBuffer.current) (responseBuffer.current.toolCalls ??= []).push(call);
       }
       const note: ChatMessage = {
@@ -3618,15 +2738,46 @@ function registerIpc() {
       store.panel(panelId)?.chat.push(note);
       store.save();
       emit('chat:message', { panelId, message: note });
+      // 轮中复判用：这一步的 tool_calls 参数 + 回执已经进了**实发请求**（见 stepPending）
+      stepPending += estTextTokens(sent?.args ?? '') + estTextTokens(sent?.text ?? String(result)) + 12;
     };
 
     let full = '';
+
     /**
-     * 这一轮到目前的累计用量。**每完成一次模型调用就会被 onUsage 刷新**，
-     * 不是等整轮结束才算 —— 中断（用户按停 / 接口断流 / 超时）不该把前面
-     * 已经花掉的 token 一起抹成 0。
+     * 这一轮有没有往界面上吐过**正文**（onText 触发过没有）。
+     *
+     * 它是「超长后压缩重试」唯一的安全前提：正文一旦流出去就收不回来，
+     * 重跑只会让用户看见两段半截的回复。一个字没发出去，重试对用户是透明的。
      */
-    let usage = { prompt: 0, completion: 0, total: 0, cacheHit: 0 };
+    let gotText = false;
+    /**
+     * 这一轮**轮中复判**已经真压了几次（上限见 STEP_COMPACT_MAX）。
+     *
+     * 为什么要封顶：一段自己就顶到阈值以上的历史（超长单条工具结果那种），压它一遍
+     * 下一发还是超 —— 不封顶就变成每步一次摘要调用。封顶之后那两个兜底还在：
+     * compactHistory 里「固定开销 + 保留尾部 >= 阈值就放弃」，以及接口报超长之后的
+     * force 重试（见超长重试那段）。
+     */
+    let guardCompacts = 0;
+    /**
+     * 这一轮**自上一次真实请求以来**多出来的量（模型刚吐的 tool_calls 参数 + 工具回执 + 插话）。
+     *
+     * 为什么要单独累这一笔：轮中增长的大头**不在 panel.chat 里** —— 工具回执进的是
+     * runAgent 手里那份 msgs（`toolCalls[].result`），panel.chat 里只落了给人看的那条
+     * `role:'tool'`（它不进请求、按 0 算）。光看 panel.chat 会得出"一步都没涨"。
+     *
+     * 每次真实请求回来（onUsage 拿到 prompt_tokens）就清零：那以后基础量换成了实测值，
+     * 继续累着会算两遍。
+     */
+    let stepPending = 0;
+    /**
+     * 这一轮 onSteering 落过的插话（用户真实说过的话，已经进 panel.chat）。
+     * 超长重试会把这一轮的请求从头重建 —— 插话不在历史切片里（它排在 userMsg 之后），
+     * 所以重建时要手动补回请求，不能让用户的话被丢一次。
+     */
+    const failedSteering: ChatMessage[] = [];
+    const turnUsage = new TurnUsage(panelId, assistantId);
     let files: string[] = [];
     const started = Date.now();
 
@@ -3637,6 +2788,7 @@ function registerIpc() {
      * 钱按三档分开记：命中输入、未命中输入、输出各算各的，加起来才是实价。
      */
     const accountOf = (ms: number, changed: string[], at: number): ChatStats => {
+      const usage = turnUsage.tokens;
       const hit = Math.max(0, Math.min(usage.cacheHit, usage.prompt));
       return {
         tokensIn: usage.prompt,
@@ -3651,6 +2803,8 @@ function registerIpc() {
         at,
         files: changed,
         rating: null,
+        prefixBreaks: turnUsage.prefixBreaks,
+        brokenTokens: turnUsage.brokenTokens,
       };
     };
 
@@ -3714,16 +2868,146 @@ function registerIpc() {
     };
     try {
       ctrl.signal.throwIfAborted();
-      const effectiveTools = isPtc ? [getRunCodeToolSpec()] : baseTools;
-      const allowedTools = new Set(baseTools.map((tool) => tool.function.name));
+      /*
+       * 工具通道：**声明面一轮之内冻结**。
+       *
+       * 为什么冻结：服务端缓存是"最长公共 token 前缀"，而 tools 排在所有消息之前。
+       * 从前模型每 tool_find 一张参数表，核心就往 activeTools 里补一张 —— 下一次请求
+       * 的声明面就变了，从 tools 那里往后的整段历史全部按全价重算。实测一个 4 分钟的
+       * 新会话取了 7 张表 = 6 次全量重读，白读 7.9 万 token（未命中的 68%）。
+       *
+       * 现在：声明面 = 常驻工具 + 一个 tool_call 通用调度（见 tool-surface.ts）。
+       * 其余工具一律经 tool_call 调，参数表只作为 tool_find 的**历史回执**出现 ——
+       * 历史只追加不改写，缓存一直有效。声明面对所有会话逐字节相同，新会话也能接到
+       * 上一个会话留下的缓存。
+       *
+       * 执行侧（allowedTools / baseTools）仍然每步现取：插件刚装、刚授权、刚改声明的
+       * 工具，经 tool_call 立刻就能调，**不用等下一轮**；它不再影响声明面，所以不会
+       * 有缓存代价。
+       */
+      let activeSig = '';
+      /**
+       * 执行侧的**声明账本**（修订号 + 「哪一版交给过模型」）。
+       *
+       * 注册表按面板复用：同一块面板下一轮接着用（修订号连续），关掉/新会话时清掉。
+       */
+      const ledger = execLedgers.get(panelId)
+        ?? (() => {
+          const fresh = createToolLedger();
+          execLedgers.set(panelId, fresh);
+          return fresh;
+        })();      /** 放行名单：每步现取 —— 只影响"能不能执行"，不影响"发出去什么" */
+      const allowedTools = new Set<string>();
+      /** 执行侧工具表：每步现取；tool_find 从这里取参数表 */
+      const reassemble = (force = false): boolean => {
+        const fresh = toolsForPanel(panel);
+        /*
+         * 变更判定**按内容**（规范化后的完整声明取 sha256），不是说明长度 / 属性个数。
+         *
+         * 旧指纹撞上的全是等长改写：属性改名、required 增删、类型变化、等长描述修改 ——
+         * 全都被判成"没变"，于是跳过刷新，tool_find 继续回旧参数表，模型照着旧形状填，
+         * 参数被悄悄按另一套语义执行。见 tool-surface.ts 的 toolsDigest。
+         */
+        const sig = toolsDigest(fresh, `exec\u0001${panel.kind ?? ''}\u0001${panel.mode ?? ''}`);
+        if (!force && sig === activeSig && baseTools.length) return false;
+        const changed = sig !== activeSig;
+        activeSig = sig;
+        if (changed) ledger.bump();
+        baseTools.length = 0;
+        baseTools.push(...fresh);
+        allowedTools.clear();
+        for (const tool of fresh) allowedTools.add(tool.function.name);
+        return changed;
+      };
+      reassemble(true);
+      /**
+       * 声明面：**在这里定一次，整轮不再动**。
+       *
+       * PTC 模式只有 run_code 一个（本来就没有扩容这回事）；原生模式就是
+       * wire.wire（常驻 + tool_call，或者工具很少时的整表）。
+       */
+      const surfaceTools: ToolSpec[] = isPtc ? [getRunCodeToolSpec()] : [...(wire ? wire.wire : baseTools)];
+      const toolsNow = () => {
+        // 只刷新执行侧（插件新装的工具经 tool_call 能立刻调），**不碰声明面**
+        reassemble();
+        return surfaceTools;
+      };
       // tool_find 由这里直接接住，不走 agent 的那张单例表 ——
-      // 它只读本轮的 baseTools，而 PTC 子调用和直连**两条路都汇到这儿**，
+      // 它只读本轮的 baseTools，而 PTC 子调用和原生直连**两条路都汇到这儿**，
       // 于是取回来的参数表天然是这块面板这一轮的，不会串到别处。
+      // 原生模式下 agent 不做第二遍处理：它只按名字调 effectiveRunner，抓到 tool_find 的只有这一处。
       const runOne = async (name: string, args: any, subCtx: ToolContext) => {
+        /*
+         * 执行侧**每次都按当前登记表现取**（本条的纠偏点之一）。
+         *
+         * 从前只在"每一轮请求之前"刷一次（toolsNow），轮中插件热改了声明也照旧跑整轮；
+         * 加上变更判据本身是弱指纹，出了"参数表改了却一直用旧的"这种静默故障。
+         * toolsForPanel 是一串 filter/map，一次几百微秒；工具调用一次也就几十次，
+         * 换来的是"动手那一刻的表一定是最新那份"。
+         */
+        reassemble();
+        /*
+         * 通用调度：`tool_call({name, arguments})`。
+         *
+         * 递归回 runOne，所以授权、tool_find、PTC 子调用全都走同一套判断 ——
+         * dispatcher 只是"换了个名字进门"，不是第二条执行通道。
+         */
+        if (name === DISPATCH_TOOL) {
+          const norm = normalizeDispatchArgs(args);
+          if (norm.error) return norm.error;
+          if (norm.name === DISPATCH_TOOL) return t('tool_call 不能再套 tool_call：直接写要调的那个工具名。');
+          if (!allowedTools.has(norm.name)) {
+            return t('工具 {n} 不在当前面板/员工授权的工具套件中。可用的有：{list}', {
+              n: norm.name,
+              list: [...allowedTools].slice(0, 40).join('、'),
+            });
+          }
+          // 内层工具的副作用要记在外层账上：外层 onTool 只看到 tool_call 一个名字，
+          // 漏了这一步，超长重试会把"已经写过的文件"当成没写过再跑一遍。
+          if (!readOnlyToolNames.has(norm.name)) wroteSomething = true;
+          return runOne(norm.name, norm.args, subCtx);
+        }
         if (!allowedTools.has(name)) return `工具 ${name} 不在当前面板/员工授权的工具套件中`;
-        if (name === 'tool_find') return renderToolFind(baseTools, String(args?.name ?? ''));
+        if (name === 'tool_catalog') return panelToolCatalog(baseTools, args);
+        if (name === 'tool_find') {
+          /*
+           * 只回参数表，**不再把它补进声明面**（那是旧的两段式扩容，正是缓存断点）。
+           * 模型拿到表之后经 tool_call 调 —— 见 tool-surface.ts 的注释。
+           * 调用方式按通道说：PTC 是 `await tools.x(…)`，原生是 `tool_call(…)`。
+           *
+           * 回执带**修订号**，并把这枚工具的当前声明记进账本：模型之后拿旧形状来调时，
+           * 执行侧才判得出"它手上那份过期了"。
+           */
+          const asked = String(args?.name ?? '').trim();
+          ledger.markServed(baseTools, asked);
+          return renderToolFind(baseTools, asked, isPtc ? 'ptc' : 'native', ledger.rev());
+        }
+        /*
+         * 执行前的**形状核对**（见 tool-table.ts）。
+         *
+         * 只在"这枚工具的表被给出去过、而声明在那之后换过"时才可能不 fresh ——
+         * 那种时候两种结局只许二选一：参数仍满足当前声明就照旧执行（记一笔兼容），
+         * 对不上就**明确报失配、让模型重新取表**。绝不猜着补参数把不相等的语义跑掉。
+         * 权限不在这道判里：下面 runTool 仍然按当前档位/授权现场检查。
+         */
+        const decl = ledger.check(baseTools, name, args);
+        if (decl.status === 'mismatch') {
+          return t('**这次没有执行**：工具 {n} 的参数定义在修订 {a} 之后变过（现在是 {b}），'
+            + '你手上的形状对不上（{why}）。请先 tool_find({name:"{n}"}) 取当前参数表，'
+            + '再按它重填一次 —— 我不会拿旧形状猜着执行。', {
+            n: name, a: decl.fromRev, b: decl.toRev, why: decl.reason,
+          });
+        }
+        if (decl.status === 'compat') {
+          console.warn(`[工具表] ${name} 的参数形状是修订 ${decl.fromRev} 的，当前 ${decl.toRev} —— 参数仍满足当前声明，按现表执行`);
+        }
         return runTool(name, args, subCtx);
       };
+      /**
+       * 超长重试的"有没有副作用"判断不在这里数次数，而是由 `noteTool` 按工具名
+       * 记一个 `wroteSomething`（见上面 readOnlyToolNames 那段）—— 只读工具跑过可以
+       * 重试，有副作用的跑过一次就绝不重发。
+       */
       const effectiveRunner = async (name: string, args: any) => {
         if (name === 'run_code' && isPtc) {
           const runRes = await executeRunCode(
@@ -3733,6 +3017,10 @@ function registerIpc() {
             50,
             allowedTools,
             ctrl.signal,
+            undefined,
+            // 常驻环境的持有者就是这块面板：同一块面板下一轮还看得见上一轮建的东西，
+            // 别的面板拿不到（串味的那种事不该发生在变量上）。
+            panelId,
           );
           for (const f of runRes.filesWritten) files.push(f);
           return runRes.output;
@@ -3740,13 +3028,45 @@ function registerIpc() {
         return runOne(name, args, ctx);
       };
 
-      const res = await runAgent(
+      /**
+       * 发出这一轮（可以被重发）：闭包里读的是**最新**的 `apiMessages` —— 超长重试前会重建它。
+       */
+      const runAgentOnce = () => runAgent(
         apiMessages,
         cfg,
-        effectiveTools,
+        // 每轮现取：模型这一轮 tool_find 取过的工具，下一轮请求就要带上（见 runOne）
+        toolsNow,
         effectiveRunner,
         {
           onResponseStart: startResponse,
+          /**
+           * 每次发出模型请求前重新检查上下文占用。
+           *
+           * 轮首那一次（下面 compactHistory 的调用）只判"开讲那一刻"有多大。可一个几百步的
+           * 长活自己就把上下文涨起来了：实测这块面板一轮之内真实 prompt 从 742K 爬到 928K、
+           * 越过门槛 160 多次请求，而轮首判的时候还在门槛之下 —— 结果整轮一次都没压，
+           * 界面上那个 89% 就成了摆设。
+           *
+           * 这里量的是「这一步真要发出去的那一份」= 界面同一套口径的 contextBudget.usedOf（实测优先）
+           * 加上本轮自己跑出来的那截（工具回执、插话 —— 它们已经进了 panel.chat）。
+           * 判定门槛走 compactLimitsForTurn，和轮首那一次使用同一个计算。
+           *
+           * 压完**重建整份请求前缀**交回去：upTo / prunedUpTo / 摘要都变了，拿旧的继续发
+           * 等于没压。本轮自己那截由 runAgent 原样接在新前缀后面（那是模型的工作记忆）。
+           */
+          onStepGuard: async ({ round }) => {
+            // 首轮不判：开跑之前的自动压缩刚刚判过同一个数
+            if (round === 0 || guardCompacts >= STEP_COMPACT_MAX) return null;
+            const base = Math.round(contextBudget.usedOf(panelId, historyEnd()));
+            const used = base + Math.round(stepPending);
+            if (used <= compactLimitsForTurn().compactAt) return null;
+            console.log(`[压缩] 轮中复判：这一步要发约 ${used} tokens（其中本轮新增 ${Math.round(stepPending)}），越过门槛 —— 先压一道（第 ${guardCompacts + 1} 次）`);
+            const done = await compactHistory(false, used);
+            if (!done) return null;
+            guardCompacts += 1;
+            apiMessages = await buildApiMessages();
+            return apiMessages;
+          },
           onResponseEnd: ({ content, hasTools }) => {
             flushDelta();
             // 存档存的和实发的是**同一份**（normalizeAnswerText：runAgent 那边 push 进
@@ -3766,6 +3086,8 @@ function registerIpc() {
             responseBuffer.append(delta);
             pending += delta;
             if (!flushTimer) flushTimer = setTimeout(flushDelta, 50);
+            // 正文出来了 —— 这一轮以后不管出什么事都**不许**再压缩重试（收不回来）
+            gotText = true;
           },
           // 思维链单独走一条通道：它不进正文，也不进历史 —— 它只是"过程"，
           // 让用户看得见它正在想什么。合并的活交给渲染层按帧做。
@@ -3816,7 +3138,7 @@ function registerIpc() {
            * 而那一步做完（模型不再要工具）时它还会被再问一次（chat-core 里的边界二号）——
            * 那就是"结束单次任务、还没结束会话"那个缝。
            */
-          takeSteering: () => takeSteering(panelId),
+          takeSteering: () => steering.take(panelId, assistantId),
           /**
            * 一条插话真被领走了：落进对话，让用户看见它被接住了。
            *
@@ -3841,23 +3163,89 @@ function registerIpc() {
             // 插话进了这一轮的历史，回复骨架里也得记一笔 —— 下一轮模型才知道
             // 中间被插过一句（这句话本身在历史里，骨架只留一行摘要）
             actions.push(`用户在跑动中插话：「${it.text.slice(0, 60)}」`);
+            // 超长重试重建请求时要把它们补回去（见 failedSteering 的注释）
+            failedSteering.push(note);
+            // 它占的是实发请求里的位置（内容按 sent 那份算）—— 轮中复判要算进这一笔
+            stepPending += estTextTokens(body);
           },
-          /**
-           * 每完成一次模型调用就把这一轮到目前的账摆到界面上。
-           *
-           * 助手那条消息要到整轮结束才进 store（中途面板上一个字都不多），所以
-           * 只看消息的话，用户按停之后拿到的那条消息就是 0 用量 —— 这一局明明
-           * 已经花了几十万 token，界面上却显示成没花过钱。
-           */
-          onUsage: (u) => {
-            usage = u;
+          onRequest: (body) => turnUsage.observe(body),
+          onUsage: (_attempt, call) => {
+            turnUsage.record(call);
+            if (call && call.prompt > 0) {
+              contextBudget.record(panelId, call.prompt, pick);
+              stepPending = 0;
+            }
             pushLive();
           },
         },
         ctrl.signal,
+        // 长参数原文落进面板私有空间（read_file 取得到），回灌的是 ⟦ref:…⟧ 字符串标记
+        panelSpaceDir(panelId),
       );
+      /*
+       * **超长重试**：接口报「上下文/请求体超长」时，先最大化压一次历史、再重发这一轮（一次）。
+       *
+       * 只在**一个字都没吐**（gotText=false）时才敢：正文流出去就收不回来，重跑会让用户
+       * 看见两段半截的回复。其它错误、压缩失败、重试后仍失败，都**原样抛给外层**收尾 ——
+       * 失败时的行为跟没有这段完全一样，不会吞掉错误原因。
+       *
+       * 已知取舍（写进报告）：这次重试是"从头重建请求"，这一轮已经跑过的工具调用不会回放；
+       * 如果超长发生在工具执行之后，重试可能把工具重跑一遍。第一版先按 Lead 给的方案做。
+       */
+      let overflowRetried = false;
+      let res: Awaited<ReturnType<typeof runAgent>>;
+      for (;;) {
+        try {
+          turnUsage.beginAttempt();
+          res = await runAgentOnce();
+          break;
+        } catch (err: any) {
+          // 跑过**有副作用的**工具就绝不重试 —— 重发会把写文件/跑命令再来一遍。
+          // 只读工具跑过可以重试：重跑一遍读没有后果，总比整轮报废强（见 readOnlyToolNames）。
+          const retryable = !overflowRetried && !gotText && !wroteSomething && !ctrl.signal.aborted && isContextOverflow(err);
+          if (!retryable) throw err;
+          overflowRetried = true;
+          console.error('[压缩] 接口报上下文超长，压一次再重试这一轮：', err?.message ?? err);
+          /*
+           * 把失败那一次的**结构化半成品**清掉：请求根本没发成，模型没看见过它们，
+           * 留着会让"存档"和"模型实际见过的历史"错位（下一轮回放前缀从那儿断开）。
+           * 界面上的工具记录/插话**保留** —— 那是真实发生过的事，只是不进回放。
+           */
+          actions.length = 0;
+          toolCalls.length = 0;
+          responseBuffer.responses.length = 0;
+          // 失败那次一个字都没流出去（gotText=false），把可能残留的半截草稿也清掉
+          assistant.content = '';
+          /*
+           * 用户可见的交代。用 role:'tool' 的记录（界面上看得见、但不进请求/历史）——
+           * 不新增协议，也不污染 assistant 的正文（那会被下一轮回放成模型说过的话）。
+           */
+          const notice: ChatMessage = {
+            id: W.newId('m'),
+            role: 'tool',
+            content: '**上下文超长** — 这一轮把模型窗口顶爆了（接口报超长）。先把历史压一道，再重试这一次。',
+            createdAt: Date.now(),
+          };
+          panel.chat.push(notice);
+          store.save();
+          emit('chat:message', { panelId, message: notice });
+          refresh();
+          const ok = await compactHistory(true);
+          if (!ok) throw err;
+          // 压完必须按**新状态**重建请求（摘要 / upTo / prunedUpTo 都变了）
+          apiMessages = await buildApiMessages();
+          /*
+           * 失败那次已经领走的插话不能丢：那是用户真的说过的话（界面也显示过）。
+           * 它们排在 userMsg 之后、不在历史切片里 —— 重建时按「跑动中插话」的位置
+           * 补在本轮开场之后，模型才会回应它们。图片照旧先压再发。
+           */
+          for (const it of failedSteering) {
+            apiMessages.push(await buildApiMessage('user', it.sent ?? it.content, it.images, shotPart));
+          }
+          failedSteering.length = 0;
+        }
+      }
       full = res.text;
-      usage = res.usage;
       files = [...new Set([...files, ...res.files])];
     } catch (err: any) {
       failed = true;
@@ -3882,7 +3270,8 @@ function registerIpc() {
     const endedAt = Date.now();
 
     // 收尾：这一轮怎么落的，记清楚再散场（crashed 那条走不到这儿，留给开机扫）
-    turnEnd(panelId, endReason);
+    turnEnd(panelId, endReason, assistantId);
+    turnUsage.finish();
     // 这一轮结束了（跑完，或者被中断）：实时账让位给正式那条 stats，
     // 两个都留着会把同一笔账算两遍。
     store.setLiveStats(panelId, null);
@@ -3891,10 +3280,7 @@ function registerIpc() {
     assistant.streaming = false;
     delete assistant.streamSequence;
     assistant.content = full || assistant.content;
-    // 这条回复的账：用量、用时、动了哪些文件。
-    // 用量是 runAgent 一路累计下来的，**中断时也带着已经花掉的那部分** ——
-    // 以前这里拿的是 runAgent 的返回值，而中断是从里面抛异常出来的，
-    // 于是整条消息的账全成 0：前面十几轮真金白银花掉的 token 一条都不剩。
+    // 正式账包含所有尝试中模型已经报告的用量。
     assistant.stats = accountOf(endedAt - started, files, endedAt);
     // 这一轮怎么收场的：插件按它决定要不要出手（stopped 一律不许自动恢复）
     assistant.endReason = endReason;
@@ -3928,9 +3314,23 @@ function registerIpc() {
     assistant.toolCalls = toolCalls.length ? toolCalls : undefined;
 
     const live = store.panel(panelId);
-    if (!live) return outcome({ ok: false, content: assistant.content, edited: false, error: t('面板已关闭') });
+    if (!live) {
+      // 面板没了也得把盒子腾干净（重投会失败、接力不会发生，但至少不留悬案）
+      finishTurnTail(panelId, { failed: true });
+      return outcome({ ok: false, content: assistant.content, edited: false, error: t('面板已关闭') });
+    }
 
     live.chat.push(assistant);
+
+    /*
+     * 实测锚点补上**最后这一段回复**：上面那次 onUsage 触发在"模型刚返回"的一刻，
+     * 那一次请求不可能包含它自己正在生成的这一句；而下一轮请求会包含。
+     * 只补最后一段 —— 更早的那几段在跑动中是逐次实发过的，锚点里已经有了。
+     *
+     * 不补的后果是界面上的占用**少算最后一段**（长回答能差一两千 token），
+     * 补整条 assistant.content 则会**多算**前面几段：两边都不对，所以只补 current。
+     */
+    contextBudget.finishResponse(live, pick, responseBuffer.current?.content ?? '');
 
     /**
      * 点点落地：失败/中断 → 红；跑完了但回复最后是个问句 → 黄（它在等你回话）；
@@ -3994,7 +3394,15 @@ function registerIpc() {
 
     // 面板命名兜底：若标题仍为默认的「新面板」且未在提案中改名，后台静默自动总结标题
     if (!failed && live.title === t('新面板') && !proposal?.title) {
-      const firstUserMsg = live.chat.find((m) => m.role === 'user')?.content?.slice(0, 300) || '';
+      /*
+       * **只认人说的话**（isHumanMessage）：chat 里 role:'user' 的不止是用户 ——
+       * 每轮开头先塞进去的 refs（本轮可用工具与技能清单）和 ctx（面板与插件上下文）
+       * 也挂在这个角色上。从前这里只判 role，于是「用户开口的第一句」永远是
+       * 「（本轮可用工具与技能清单）」：标题被起成「工具与技能清单」、
+       * 头像按关键词挑成不相干的那一族，全是从这一行开始的。
+       * 一条人话都没有（纯机器触发的那一轮）就不起名 —— 硬起只会起出一个空标签。
+       */
+      const firstUserMsg = live.chat.find((m) => isHumanMessage(m))?.content?.slice(0, 300) || '';
       const assistantSnippet = assistant.content.slice(0, 300);
       if (firstUserMsg) {
         (async () => {
@@ -4016,7 +3424,27 @@ function registerIpc() {
                 + 'Output a single line, format: Title|keyword1,keyword2\n'
                 + 'The keywords must be 2~3 Chinese topic words (2~4 characters each, saying what this panel does) — they pick the panel icon and are never shown to the user. If you cannot think of any, output only the title and no separator.';
             const userPrompt = zh ? `用户：${firstUserMsg}\n助手：${assistantSnippet}` : `User: ${firstUserMsg}\nAssistant: ${assistantSnippet}`;
-            const generated = await askOnce(modelCfg, titleSys, userPrompt, { maxTokens: 32 });
+            /*
+             * 预算是 32 会**起不出名字** —— 这条不是猜的，是实测：
+             * 现在这批模型（DeepSeek V4.1 / GLM-5.x 这类带思考的）会把 token 先花在
+             * reasoning 上，32 个刚好烧完，`content` 回来是空串、finish_reason=length，
+             * askOnce 于是抛「模型没回内容」，被下面那个 catch 静默吞掉，标题就一直
+             * 停在「新面板」。实测同一条请求：max_tokens=32 → content=""；
+             * max_tokens=200 → 正常出「面板会话命名局限」。
+             * 200 是"够它想完再说一句"的下限，不是拍脑袋 —— 一句话标题要不了多少。
+             */
+            let generated = '';
+            try {
+              generated = await askOnce(modelCfg, titleSys, userPrompt, { maxTokens: 200 });
+            } catch (e: any) {
+              /*
+               * 不许再静默。这条路以前整条断掉，盘上一点痕迹都不留：面板一片「新面板」、
+               * 日志里一个字都没有，只能靠人肉眼发现标题没变。现在至少留一行。
+               * 起不出名字就把默认标题留着 —— 这不算错误，主流程照旧往下走。
+               */
+              console.warn('[面板命名] 起名请求失败，标题保持默认：', e?.message ?? e);
+              return;
+            }
             // 一行两段：`标题｜关键词1,关键词2`。关键词是**可选**的 —— 它没给就整块退到 kind/标题，
             // 所以绝不能因为解析不出来就丢掉标题（标题才是这一段真正要办的事）。
             const [rawTitle, rawKw] = String(generated || '').split(/[｜|]/);
@@ -4026,7 +3454,16 @@ function registerIpc() {
               .map((s) => s.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').trim())
               .filter((s) => s.length >= 2)
               .slice(0, 3);
-            if (cleanTitle) {
+            /*
+             * 最后一道门：**机器标签不许成为面板名**。
+             *
+             * 输入已经只取人话了（见 isHumanMessage），但模型仍然可能照着历史里
+             * 那些 refs / ctx 消息起一个「工具与技能清单」—— 那是它读到的第一段，
+             * 字数又正好符合那个 4~10 字的约定。这种标题落盘之后会一直挂着，
+             * 比"新面板"糟得多（用户看着它永远不知道自己在聊什么）。
+             * 命中就不改名，标题留在「新面板」，用户下一次开口会再起一次。
+             */
+            if (cleanTitle && !isMachineLabel(cleanTitle)) {
               const current = store.panel(panelId);
               if (current && current.title === t('新面板')) {
                 current.title = cleanTitle;
@@ -4046,8 +3483,14 @@ function registerIpc() {
                 refresh();
               }
             }
-          } catch {
-            // 静默容错，不干扰正常交互
+          } catch (e: any) {
+            /*
+             * 不许再静默。这个 catch 以前是个空壳，结果"起名这条路整条断掉"
+             * 在盘上一点痕迹都不留 —— 面板一片「新面板」，日志里一个字都没有，
+             * 只能靠人肉眼发现标题没变。现在至少留一行，能顺着它查到原因。
+             * 主流程照旧不受影响：起不出名字就把默认标题留着，这不算错误。
+             */
+            console.warn('[面板命名] 自动起名没成功，标题保持默认：', e?.message ?? e);
           }
         })();
       }
@@ -4055,58 +3498,10 @@ function registerIpc() {
 
     /**
      * 这一轮还有没领走的插话吗 —— 有就说明它是**被中断**收场的（正常路径上
-     * 边界二号已经把插话都领走了）。
-     *
-     * **一句话都不丢**：统统重投回队列。用户的话和系统报的状态变更走同一条路，
-     * 区别只在回执怎么写 —— 用户看得见的是「已接回队列」，而不是干巴巴一句
-     * 「没能送进去」（那句话的潜台词是要他再打一遍，凭什么）。
-     *
-     * 重投是不催的（见 settleSteering）：用户刚按的「停止」得算数，这一句老老实实
-     * 排在队里等他按、或者等下一轮接力时自动接上；真出错了也会在下一轮告诉他。
+     * 边界二号已经把插话都领走了）。收摊 + 接力都交给 finishTurnTail，
+     * 理由见它上面那段 —— 几条提前返回的路也得走同一份。
      */
-    const leftover = settleSteering(panelId);
-    const userLeft = leftover.filter((i) => !i.system);
-    if (userLeft.length) {
-      const note: ChatMessage = {
-        id: W.newId('m'),
-        role: 'tool',
-        content: `**你插的话已经接回队列了**（这一轮跑完了才轮到它）：${userLeft.map((i) => `「${i.text.slice(0, 80)}」`).join('、')}`
-          + '\n\n它现在是「待发」那一条 —— 接着发出去就行，不用重新打。',
-        createdAt: Date.now(),
-      };
-      store.panel(panelId)?.chat.push(note);
-      store.save();
-      refresh();
-      emit('chat:message', { panelId, message: note });
-    }
-
-    /**
-     * **接力**：这一轮走完了，队列里还排着话 —— 把队首那条发出去。
-     *
-     * 这是"提前发送、排队等它跑完"的落点：用户一次把接下来几件事都摆上，
-     * 每跑完一轮自动接上一条，不用盯着它什么时候停。
-     *
-     * 三条约束，每条都有理由：
-     *   · **只在正常跑完时接力**（按停/出错不接）—— 出了状况还自动往下灌，
-     *     用户按的那个"停止"就等于没按。
-     *   · **先出队再发**：发送是异步的，留在队里会被下一轮收尾时又发一遍。
-     *   · **不 await**：这一轮的结果早就该交给界面了，让界面等下一轮跑完是错的。
-     */
-    // 挂着重启时不接力：队列整个停住等重启之后由新进程发（见 bootResumeOutbox）。
-    // 不拦这一下的话，"插队"发出去的那一条跑完，会顺手把其余几句也一起发出去 ——
-    // 而用户排队时的意思明明是"这些等重启之后再说"。
-    if (!failed && !isRestartArmed()) {
-      const rested = outboxOf(panelId);
-      const next = rested?.find((item) => !item.taskId || item.taskWorkspace === path.resolve(workspaceRoot()));
-      if (next) {
-        if (!next.taskId) rested!.splice(rested!.indexOf(next), 1);
-        store.save();
-        refresh();
-        queueMicrotask(() => void sendQueueItem(panelId, next).catch((e: any) => {
-          console.error('[排队] 接力发送失败：', e?.message ?? e);
-        }));
-      }
-    }
+    finishTurnTail(panelId, { failed });
 
     return outcome({ ok: !failed, content: assistant.content, edited: Boolean(proposal) && !failed,
       ...(failed ? { error: assistant.content, endReason } : {}) });
@@ -4114,7 +3509,7 @@ function registerIpc() {
       // 兜底：**非正常路径也别丢话**。走到这儿说明不是"跑完/被中止"那种收场，
       // 那两处各自都会收摊；这里是意外抛错 —— 盒子里的插话同样得重投回队列。
       settleSteering(panelId);
-      turnEnd(panelId, ctrl.signal.aborted ? 'stopped' : 'failed');
+      turnEnd(panelId, ctrl.signal.aborted ? 'stopped' : 'failed', assistantId);
       store.setLiveStats(panelId, null);
       store.setLiveTurn(panelId, null);
       liveClear(panelId);
@@ -4128,16 +3523,104 @@ function registerIpc() {
       try {
         try { if (ctrl.signal.aborted) tasks.cancelRun(assistantId); }
         finally { if (opts?.taskId) tasks.finish(opts.taskId, assistantId, { ...(taskOutcome || { ok: false, error: '执行未正常结算' }), tokens: assistant.stats?.total }); }
-      } finally { setRunning(panelId, null, undefined, assistantId); }
+      } finally {
+        try { finishTurnJournal(panelId, assistantId); }
+        finally { setRunning(panelId, null, undefined, assistantId); }
+      }
     }
   };
 
-  ipcMain.handle('chat:send', (_e, panelId: string, text: string, images?: string[]) => doSend(panelId, text, images));
-  // 远程那头（plugins/remote 的 HTTP 服务）发来的话也进这条 doSend —— 同一条路
-  setChatSender(doSend);
+  // A distinct native channel keeps older hosts from treating a text-only request as a normal send.
+  rawIpcMain.handle('chat:sendTextOnly', (event, panelId: unknown, text: unknown, identity: unknown) => {
+    const fail = (error: string) => ({ ok: false, accepted: false, error });
+    if (typeof text !== 'string' || !text.trim()) return fail(t('没内容可发'));
+    const scope = identity as { workspace?: unknown; createdAt?: unknown } | null;
+    if (typeof panelId !== 'string' || !panelId || typeof scope?.workspace !== 'string'
+      || typeof scope.createdAt !== 'number' || !Number.isFinite(scope.createdAt)
+      || scope.workspace !== store.state.workspace || store.panel(panelId)?.createdAt !== scope.createdAt
+      || !draftMedia.isOwnedBy(panelId, draftOwnerFromEvent(event))) {
+      return fail(t('当前窗口无法发送这段文字，请切回原会话重试。'));
+    }
+    if (draftMedia.hasDraftReads(panelId)) return { ...pendingReadFailure(), accepted: false };
+    // doSend reaches onAccepted synchronously after appending the user's message, before it awaits a reply.
+    return new Promise<{ ok: boolean; accepted: boolean; error?: string }>(finish => {
+      void doSend(panelId, text.trim(), undefined, {
+        onAccepted: () => finish({ ok: true, accepted: true }),
+      }, true).then(
+        result => finish(fail(('error' in result && result.error) || t('未能确认文字已发送，请核对对话后重试。'))),
+        error => finish(fail(submissionFailure(error).error)),
+      );
+    });
+  });
+
+  ipcMain.handleWithSource('chat:send', async (source, event, panelId: string, text: string, images?: string[], mentionOffset?: number, draft?: unknown) => {
+    if (source === 'rpc') return doSend(panelId, text, images, { mentionOffset });
+    const submission = nativeDraftSubmission(panelId, draft, event);
+    if (draft && draftMedia.hasDraftReads(panelId)) return submission.finish(pendingReadFailure());
+    try {
+      const result = await doSend(panelId, text, images, { mentionOffset, onAccepted: submission.onAccepted }, true);
+      return submission.finish(result);
+    } catch (error) {
+      return submission.finish(submissionFailure(error));
+    }
+  });
+  /**
+   * 改一句说过的话 —— **只改文字**，不动它后面的对话。
+   *
+   * 两件事必须一起做，少一件就等于没改：
+   *   · `content` 是界面上和存档里的那句；
+   *   · `sent` 是**当时真正发给模型的那一份**（含运行时快照前缀），回放历史用它。
+   * 以前只改了 content，于是界面看着改了、模型那边读到的还是旧话。
+   *
+   * sent 不清掉而是**重算不了**（快照里有秒级时间、当轮的工具与技能清单），
+   * 所以直接删字段，让回放退回 content —— 历史那一份就当它是句普通旧话。
+   */
+  ipcMain.handle('chat:edit', (_e, panelId: string, msgId: string, text: string) => {
+    const p = store.panel(panelId);
+    if (!p) return { ok: false, error: t('面板不存在') };
+    const msg = p.chat.find((m) => m.id === msgId);
+    if (!msg) return { ok: false, error: t('找不到那条消息（它可能已经被清掉了）') };
+    if (msg.role !== 'user') return { ok: false, error: t('只有自己说的话能改') };
+    const next = String(text ?? '').trim();
+    if (!next) return { ok: false, error: t('改完是空的，没保存') };
+    if (next === msg.content) return { ok: true };
+    const mentionOffset = keptMentionOffset(msg.content, next, msg.mentionOffset);
+    msg.content = next;
+    if (mentionOffset) msg.mentionOffset = mentionOffset;
+    else delete msg.mentionOffset;
+    // 删掉旧的「实发正文」：它带着那一刻的时间与本轮清单，重算不了，留着就是旧话
+    delete msg.sent;
+    p.chatEditRevision = (p.chatEditRevision ?? 0) + 1;
+    store.save();
+    refresh();
+    return { ok: true };
+  });
+  /**
+   * 从某一句重跑：历史截到它之前，再用这条（可带新文字）跑一轮。
+   *
+   * 旧的那条**不留下** —— 它已经被截掉了，新的一句会占回同一个位置（时间戳重新算）。
+   * 图片跟着带过去：改的通常是文字，图还是原来那几张。
+   */
+  ipcMain.handleWithSource('chat:resend', async (source, _e, panelId: string, msgId: string, text?: string, offset?: number) => {
+    const p = store.panel(panelId);
+    if (!p) return { ok: false, error: t('面板不存在') };
+    const msg = p.chat.find((m) => m.id === msgId);
+    if (!msg) return { ok: false, error: t('找不到那条消息（它可能已经被清掉了）') };
+    if (msg.role !== 'user') return { ok: false, error: t('只有自己说的话能重跑') };
+    const body = typeof text === 'string' ? text.trim() : msg.content;
+    if (!body) return { ok: false, error: t('改完是空的，没发出去') };
+    const mentionOffset = Math.max(mentionStart(body, offset), keptMentionOffset(msg.content, body, msg.mentionOffset) ?? 0);
+    return doSend(panelId, body, msg.images, { editOf: { msgId }, mentionOffset }, source === 'native');
+  });
+  // 插件用同一条对话流程向面板发消息。
+  setChatSender((panelId, text, images, opts) => doSend(panelId, text, images, opts));
   // 插件要"排一句队"走这条（跟聊天区那个待发队列同一份账、同一处接力）
-  setChatEnqueuer(enqueue);
+  setChatEnqueuer((panelId, text, images) => enqueue(panelId, text, images));
   setTaskApi(tasks);
+  // 面板状态里那个「还差几件派出去的活」也要读这本账（见 awaitingMap）
+  taskApiRef = tasks;
+  // 开机先把账算一遍：上次进程要是在半路没了，留下的未结算任务不该被当成"已交付"
+  scheduleAwaiting();
   ipcMain.handle('tasks:list', (_e, panelId: string) => tasks.list(panelId));
   ipcMain.handle('tasks:get', (_e, id: string, panelId: string) => tasks.get(id, panelId));
   ipcMain.handle('tasks:cancel', (_e, id: string, panelId: string) => tasks.cancel(id, panelId));
@@ -4155,7 +3638,7 @@ function registerIpc() {
    */
   setChatSteerer((panelId, text) => {
     if (running.has(panelId)) {
-      const r = pushSteer(panelId, text, undefined, true);
+      const r = steering.push(panelId, text, undefined, { system: true });
       return Promise.resolve(r.ok ? { ok: true } : { ok: false, error: r.error });
     }
     return doSend(panelId, text, undefined, { silent: true });
@@ -4178,36 +3661,44 @@ function registerIpc() {
      */
     const mine = store.modelForPanel(panelId);
     const want = spec.pick ? resolvePick(spec.pick) : null;
-    const cfg = want ? { ...want, think: store.thinkFor(panelId) } : mine;
+    const baseCfg = want ? { ...want } : mine;
+    const cfg = { ...baseCfg, think: spec.think !== undefined && spec.think !== '' ? spec.think : store.thinkFor(panelId) };
     return askOnce(cfg, spec.system || '', spec.user, { maxTokens: spec.maxTokens, signal: spec.signal });
   });
-  /**
-   * 一块面板**此刻的上下文占用**：要送出去的 token / 这个模型的窗口。
-   *
-   * 口径必须和**压缩判定**那条线是同一份：同一套 estimateTokens、同一个
-   * contextWindowOf。分开算两遍的话，界面上会显示"才 60%"，而实际上这一轮
-   * 已经开始压缩了 —— 那两个数一旦打架，用户就再也不信这个指示器。
-   *
-   * 已压掉的那一段不再送出去，所以从 upTo 往后数；摘要本身很短，一并按字数折进来。
-   */
-  const contextUsageOf = (panelId: string): { used: number; window: number } | null => {
-    const p = store.panel(panelId);
-    if (!p) return null;
-    const windowTokens = contextTokensOf(store.modelForPanel(panelId));
-    const upTo = p.compact?.upTo ?? 0;
-    /*
-     * `p.chat` 可能是 undefined —— 面板正文是**按需从磁盘读**的，读失败（文件被写坏、
-     * 或者那一块刚建出来还没落过盘）时 store 里只剩骨架，骨架里没有 chat。
-     *
-     * 这件事的后果比"少显示一个数字"大得多：这个函数挂在 store.publicState() 上，
-     * 而 publicState 是**每次广播和每条 ws:state** 都要走的路。它一抛，整块界面
-     * 就拿不到状态，插件日志里是一串 "Error occurred in handler for 'ws:state'"。
-     * 所以这里必须容错：没有正文就当空对话。
-     */
-    const pending = (p.chat ?? []).slice(upTo).filter((m) => m.role !== 'tool');
-    const used = estimateTokens(pending) + (p.compact?.summary ? Math.round(p.compact.summary.length / 3) : 0);
-    return { used, window: windowTokens };
-  };
+  setModelStreamer(async (panelId, spec) => {
+    const mine = store.modelForPanel(panelId);
+    const want = spec.pick ? resolvePick(spec.pick) : null;
+    const baseCfg = want ? { ...want } : mine;
+    const cfg = { ...baseCfg, think: spec.think !== undefined && spec.think !== '' ? spec.think : store.thinkFor(panelId) };
+    const now = Date.now();
+    const msgs: ChatMessage[] = [];
+    if (spec.system) msgs.push({ id: 'vn-sys', role: 'system', content: spec.system, createdAt: now });
+    for (let i = 0; i < (spec.messages || []).length; i++) {
+      const m = spec.messages[i];
+      if (!m || !m.content) continue;
+      msgs.push({
+        id: `vn-m-${i}`,
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content),
+        createdAt: now + i + 1,
+      });
+    }
+    let errText = '';
+    const out = await streamChat(
+      msgs,
+      {
+        onDelta: (d) => spec.onDelta?.(d),
+        onReasoning: (r) => spec.onReasoning?.(r),
+        onDone: () => {},
+        onError: (e) => { errText = e; },
+      },
+      spec.signal,
+      cfg,
+    );
+    if (errText && !out) throw new Error(errText);
+    return out;
+  });
+  const contextUsageOf = (panelId: string) => contextBudget.usageOf(panelId);
   // 两条出口：广播（界面自己画那一行）与插件 API（用量类插件也看得到）
   store.setContextSource(contextUsageOf);
   setContextUsageSource(contextUsageOf);
@@ -4244,7 +3735,12 @@ function registerIpc() {
       const existing = loadProviders().find((x) => x.key === String(p.key));
       const incoming = Array.isArray(p.models) ? p.models : [];
       /** 用户在设置里动过这份目录（加过自己的模型）—— 那份就算用户的，插件不许整份盖掉 */
-      const hasCustomModels = existing && Array.isArray(existing.models) && existing.models.length > 0;
+      /* 判据是"这个提供方已存在"，不是"它的目录非空" —— 空目录是用户的明确意思（这些不要），
+         跟"从没配过"不是一回事。以前用 length>0，于是删空之后走 :incoming 分支，
+         插件那份全量清单把删掉的模型又全塞回来（"删了又全回来"就是这么来的）。
+         插件明确说"照我这份来"（replaceModels）时也走 incoming —— 那正是用户在面板上
+         亲手勾的那份，哪怕它是空的。 */
+      const hasCustomModels = !p.replaceModels && !!existing && Array.isArray(existing.models);
       /**
        * 用户那份照旧一个字不动（不增、不删、不覆盖它自己的字段），只把同一 id 的
        * contextWindow 同步进来 —— 那是插件才知道的客观值，而压缩阈值正拿它当分母。
@@ -4279,45 +3775,54 @@ function registerIpc() {
   /** 插件把自己那把钥匙存进凭据库 —— 别落在明文的插件参数里 */
   setCredentialWriter((slot, value) => setCredential(slot, value));
   setRefresher(refresh);
+  setPanelFocuser(id => !HEADLESS && focusLivePanel(id));
 
   // ———————————————————— 排队与插话（两条语义不同的边界）
   /** 排队：先摆着，这一整轮跑完自动接着发 */
-  ipcMain.handle('chat:enqueue', (_e, panelId: string, text: string, images?: string[]) =>
-    enqueue(panelId, text, images),
-  );
+  ipcMain.handleWithSource('chat:enqueue', (source, event, panelId: string, text: string, images?: string[], mentionOffset?: number, draft?: unknown) => {
+    if (source === 'rpc') return enqueue(panelId, text, images, { mentionOffset });
+    const submission = nativeDraftSubmission(panelId, draft, event);
+    if (draft && draftMedia.hasDraftReads(panelId)) return submission.finish(pendingReadFailure());
+    try {
+      return submission.finish(enqueue(panelId, text, images, { userInitiated: true, mentionOffset, onAccepted: submission.onAccepted }));
+    } catch (error) {
+      return submission.finish(submissionFailure(error));
+    }
+  });
   /** 插话：直接送进**此刻正在跑**的那一轮，等它手头这一步做完就读到 */
-  ipcMain.handle('chat:steer', (_e, panelId: string, text: string, images?: string[]) =>
-    steerIn(panelId, text, images),
-  );
+  ipcMain.handleWithSource('chat:steer', (
+    source, event, panelId: string, text: string, images?: string[], want?: string, clientId?: string, mentionOffset?: number, draft?: unknown,
+  ) => {
+    if (source === 'rpc') return steerIn(panelId, text, images, want, clientId, false, mentionOffset);
+    const submission = nativeDraftSubmission(panelId, draft, event);
+    if (draft && !steering.hasSeen(panelId, clientId) && draftMedia.hasDraftReads(panelId)) {
+      return submission.finish(pendingReadFailure());
+    }
+    try {
+      return submission.finish(steerIn(panelId, text, images, want, clientId, true, mentionOffset, submission.onAccepted));
+    } catch (error) {
+      return submission.finish(submissionFailure(error));
+    }
+  });
   /** 插队：把排队里某一条提到插话盒子里 —— 队还是要排，但这条先插进去 */
-  ipcMain.handle('chat:queueSteer', (_e, panelId: string, id: string) => promoteQueue(panelId, id));
+  ipcMain.handleWithSource('chat:queueSteer', (source, _e, panelId: string, id: string, want?: string) =>
+    promoteQueue(panelId, id, want, source === 'native'));
   /** 从队列里删掉一条（还没发出去的才删得掉） */
-  ipcMain.handle('chat:queueRemove', (_e, panelId: string, id: string) => {
-    const box = outboxOf(panelId);
-    if (!box) return { ok: false, error: t('面板不存在') };
-    const i = box.findIndex((x) => x.id === id);
-    if (i < 0) return { ok: false, error: t('这条已经开始发送了') };
-    if (box[i].taskId) return tasks.cancel(box[i].taskId!, panelId);
-    box.splice(i, 1);
-    store.save();
-    refresh();
-    return { ok: true };
-  });
-  /** 改一条排队的话（发出去之前都能改） */
-  ipcMain.handle('chat:queueEdit', (_e, panelId: string, id: string, text: string) => {
-    const box = outboxOf(panelId);
-    const item = box?.find((x) => x.id === id);
-    if (!item) return { ok: false, error: t('这条已经开始发送了') };
-    if (item.taskId) return { ok: false, error: '任务正文不能改写；请取消后提交新请求' };
-    item.text = String(text ?? '');
-    store.save();
-    refresh();
-    return { ok: true };
-  });
+  ipcMain.handle('chat:queueRemove', (_e, panelId: string, id: string) => outbox.remove(panelId, id));
+  ipcMain.handleWithSource('chat:queueEdit', (source, _e, panelId: string, id: string, text: string) =>
+    outbox.edit(panelId, id, text, source === 'native'));
   /** 界面挂载时问一次：这个面板现在还排着什么、插着什么 */
   ipcMain.handle('chat:outbox', (_e, panelId: string) => ({
-    queue: outboxView(panelId),
-    steer: (steerBox.get(panelId) ?? []).map((i) => ({ id: i.id, text: i.text, images: i.images })),
+    queue: outbox.view(panelId),
+    steer: steering.view(panelId),
+    /**
+     * 此刻在跑的那一轮（空串 = 没在跑）。
+     *
+     * 界面挂载后**必须**拿到它才能约束插话 —— 不然"我点的时候等的是哪一轮"
+     * 就没得比：切标签回来重挂的那一下（组件整个重建）如果不知道 runId，
+     * 之后每一次插话都会退化成"随便哪一轮"。running 表是真源，这里顺手带一份。
+     */
+    runId: running.get(panelId)?.runId ?? '',
   }));
 
   /**
@@ -4371,6 +3876,18 @@ function registerIpc() {
   });
 
   /** 界面挂载时问一句：这个面板有没有待用户点头的请求（换窗口、刷新之后也找得回来） */
+  ipcMain.handle('chat:asks', (_e, includeDetails?: boolean) =>
+    [...pendingAsk.entries()]
+      .map(([panelId, a]) => {
+        const v = askView(a);
+        if (!v) return null;
+        const p = store.panel(panelId);
+        return { panelId, title: p?.title || panelId, text: v.text, confirm: v.confirm, ...(includeDetails === true ? { ask: v } : {}) };
+      })
+      .filter(Boolean),
+  );
+
+  /** 界面挂载时问一句：这个面板有没有待用户点头的请求（换窗口、刷新之后也找得回来） */
   ipcMain.handle('chat:askState', (_e, panelId: string) => ({
     ask: askView(pendingAsk.get(panelId)),
     restartArmed: isRestartArmed(),
@@ -4393,7 +3910,7 @@ function registerIpc() {
      * 那种情况下 running.has() 拦的是'别人的一轮'才该拦。
      * 老路（请用户点头、点头之后跑一次工具）仍然照拦：那一次调用真可能把进程收掉。
      */
-    const blocked = running.has(panelId) && !(ask.questions && ask.questions.length);
+    const blocked = running.has(panelId) && !ask.live && !(ask.questions && ask.questions.length);
     if (blocked) {
       return { ok: false, error: t('这一轮还没写完 —— 等它停下再点，否则这段回复会跟着进程一起没。') };
     }
@@ -4413,7 +3930,7 @@ function registerIpc() {
      * 两块面板同时等人回答时，同一把 then.tool 会互相认成孪生而把对方清掉，
      * 那正是"A 的活被 B 接走"的串味来路，所以问答一律不参与去重。
      */
-    const twin = ask.questions && ask.questions.length
+    const twin = (ask.questions && ask.questions.length) || ask.then.tool === 'set_panel_mode'
       ? undefined
       : [...pendingAsk.entries()].find(
           ([pid, a2]) => pid !== panelId && a2.then.tool === ask.then.tool,
@@ -4421,8 +3938,9 @@ function registerIpc() {
     if (twin) {
       for (const [pid, other] of [...pendingAsk.entries()]) {
         if (pid === panelId || other.then.tool !== ask.then.tool) continue;
-        pendingAsk.delete(pid);
-        toAllWindows('chat:ask', { panelId: pid, ask: null, restartArmed: isRestartArmed() });
+        if (pendingAsk.take(pid, other)) {
+          toAllWindows('chat:ask', { panelId: pid, ask: null, restartArmed: isRestartArmed() });
+        }
       }
     }
     await runPending(panelId, ask);
@@ -4460,10 +3978,27 @@ function registerIpc() {
 
   /** 用户按下「先不」—— 请求作废，并且留下一条记录 */
   ipcMain.handle('chat:askCancel', async (_e, panelId: string) => {
-    const ask = pendingAsk.get(panelId);
+    const ask = pendingAsk.take(panelId);
     if (!ask) return false;
-    pendingAsk.delete(panelId);
     toAllWindows('chat:ask', { panelId, ask: null, restartArmed: isRestartArmed() });
+    /*
+     * 换档被拒：只把正卡着的那次 request_mode 解开，**不往对话里塞纸条** ——
+     * 它是这一轮中间发生的事，回执已经交给模型了；再 push 一条会插在流式输出中间，
+     * 把历史顺序搅乱（对话里也会多出一条“拒绝”的噪声）。
+     */
+    if (ask.then.tool === 'set_panel_mode') {
+      const target = String(ask.then.args?.mode ?? '') as PanelMode;
+      if (MODE_TIER[target] !== undefined) noteDenial(panelId, target);
+      ask.finishMode?.(t('用户选了「拒绝」 —— 档位没变。按现在这一档把能做的做到位，别反复申请。'));
+      refresh();
+      return true;
+    }
+    /*
+     * 撤掉的是**重启请求**：那一闸放开了，被它挡住的队列必须现在回头推一遍。
+     * 不推的话那些任务永远停在 queued（不报错、不超时、不通知）—— 用户看到的就是
+     * "派单发出去了，员工一个字都不动"。理由详见 resumeQueues 那一段注释。
+     */
+    if (ask.armed && ask.then.tool === 'restart_project') resumeQueues();
     /*
      * 结构化问答：用户点「不回答，跳过」时**必须把挂着的那次调用解开** ——
      * 模型正卡在 ask_user_question 上等它。不解开的话这次调用会一直挂到
@@ -4488,6 +4023,7 @@ function registerIpc() {
       toAllWindows('chat:message', { panelId, message: skipped });
       return true;
     }
+    // 换档（set_panel_mode）已在上面提前 return 处理掉了，走到这里的都是“真的事”
     const note: ChatMessage = {
       id: W.newId('m'),
       role: 'tool',
@@ -4585,6 +4121,12 @@ app.whenReady().then(async () => {
    * 迁移照旧排在插件之前 —— 插件要读的就是迁移刚落下的那份状态，这个先后不能反。
    */
   setUnconfinedSource((panelId) => store.panelFullAccess(panelId));
+  // 创造模式的第二落点：这份软件自己的源码树（打包版是空串 = 没有可改的源码树）。
+  // 判据与「工作区是不是指着别处」共用同一个函数，两处口径不会漂开。
+  setSelfRootSource(() => selfCheckoutDir());
+  // 创造模式的第二落点：边界按**档位表**判（第 3 档才放源码树），不要在这里再写一个"=== create"的口径 ——
+  // 档位以后若再多一格，这里就不需要跟着改。
+  setCreativeSource((panelId) => (MODE_TIER[store.panelMode(panelId)] ?? 2) >= 3);
   registerIpc();
   windows.onCloseRequest = (windowId) => {
     // 关掉浮窗 = 它里面的面板归一化回主窗口，不是删除
@@ -4596,75 +4138,35 @@ app.whenReady().then(async () => {
     store.unwidget(panelId);
     refresh();
   };
-  windows.createMainWindow();
+  if (!HEADLESS) windows.createMainWindow();
   refresh();
 
-  const migrationRoots = [...new Set([store.state.workspace, ...(store.state.recentWorkspaces ?? [])])].filter(dirAlive);
-  for (const root of migrationRoots) {
-    migrateWorkspaceState(root);
-    preparePluginStorage(root);
-    const migration = await migrateRuntimeData(root);
-    if (migration.errors.length) {
-      const detail = migration.errors.map(item => `${item.source}: ${item.error}`).join('; ');
-      if (path.resolve(root) === path.resolve(store.state.workspace)) throw new Error(`应用数据迁移失败：${detail}`);
-      console.warn(`[数据迁移] 最近工作区部分文件未迁移：${detail}`);
-    }
-    console.log(`[数据迁移] ${root}: ${migration.reportFile}`);
-  }
-  preparePluginStorage(store.state.workspace);
+  await workspaceMigration.start(store.state.workspace, store.state.recentWorkspaces ?? [], dirAlive);
   // 根就位之后：把老的单文件拆开、还留在组件本体里的做法搬进工作区的做法文件。
   // 这件事以前挂在「换工作区」那条路上，而启动根本没人走那条路 ——
   // 于是插件和核心都改好了，工作区里却一直是空的。
   store.syncCraftFiles();
   // 上次没选工作区时开过的文件，面板里冻着一句"读取失败" —— 根回来了就重读。
   // 少了这一步，重启之后看到的还是一句早就过期的错，正是"我明明选了工作区"
-  store.refreshFailedFiles((rel) => readText(rel));
+  store.refreshFailedFiles(readTextVersioned);
   // 上面两步可能刚改过状态，窗口已经开着，得让界面看见（广播幂等）
   refresh();
-  // 开机就把插件的状态部件接上，不等用户先发一条消息 —— 否则重启后那一排是空的
-  const bootExt = loadPlugins(store.disabledPlugins());
-  wireStatus(bootExt.status);
-  wireCommands(bootExt.commands);
-  dumpRpcTable();
-  // 电话线：把这张表挂到本机一个端口上。
-  //
-  // 这一步做完，"后端"就不再只能被 Electron 调用了 —— 浏览器标签页、脚本、
-  // 手机，只要拿到端口和令牌，就能调同一批能力、改同一份工作区。
-  // 注意它**不替代**原来的 IPC：窗口照旧走老路，这只是多开的一个入口。
-  void startRpcServer().then((port) => {
-    if (!port) {
-      console.error('[电话线] 端口没起来 —— 后端暂时仍只能在 Electron 里被调用');
-      return;
-    }
-    console.log(`[电话线] 已开通 127.0.0.1:${port} —— ${rpcCount()} 条能力可从 Electron 之外调用`);
-    try {
-      fs.writeFileSync(
-        userDataPath('rpc-endpoint.json'),
-        JSON.stringify({ at: Date.now(), port, token: rpcToken(), count: rpcCount() }, null, 2),
-      );
-    } catch (e: any) {
-      console.error('[电话线] 落盘失败：', e?.message ?? e);
-    }
-  });
+  loadPlugins(store.disabledPlugins());
 
   // 常驻 + 托盘。**必须放在主窗口建好之后** —— 托盘的「打开」要有个能叫回来的窗口，
   // 而且托盘菜单是这一层唯一的新入口，建不起来就整个退回老行为（见 daemonActive）。
-  setupTray({
-    show: () => {
-      const alive = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed());
-      if (!alive.length) {
-        // 窗口在常驻期间被全关了 —— 现在重建一扇，接上同一份 store（状态一直都在）
-        windows.createMainWindow();
+  // 无头模式跳过：容器里没有系统栏，托盘建不起来；而且它本来就不该被"窗口"叫回来。
+  if (!HEADLESS) {
+    setupTray({
+      // 「打开」= 把主界面叫回来：主窗口还在就顶上来，被关掉了就重建一扇。
+      // 与 second-instance / mac 的 activate 共用同一份实现 —— 判据是 main，不是"随便一扇窗"。
+      show: () => {
+        windows.showMainWindow();
         refresh();
-        return;
-      }
-      const w = alive[0];
-      if (w.isMinimized()) w.restore();
-      if (!w.isVisible()) w.show();
-      w.focus();
-    },
-    quit: () => quitApp(),
-  });
+      },
+      quit: () => quitApp(),
+    });
+  }
   // 软重启（app.relaunch + app.exit）**不触发** will-quit（实测只有 quit 事件），
   // 所以那条路上「退出前落盘」得靠这个钩子 —— 不注册的话，最后一次改动会跟着旧进程
   // 一起消失（store 的保存是 250ms 防抖，那一下正落在这个窗口里）。
@@ -4679,16 +4181,24 @@ app.whenReady().then(async () => {
     const crashed = sweepJournal();
     if (crashed) console.warn(`[流水] 上次有 ${crashed} 轮没走完就断了，已记成 crashed`);
   }
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      windows.createMainWindow();
+  // 轮中被杀的那几步：把步级流水折回 chat，恢复后模型才看得见"干到哪儿了"
+  {
+    const recovered = reconcileAllTurnTools();
+    if (recovered) {
+      console.warn(`[步级流水] 收回 ${recovered} 轮中断前的工具记录`);
       refresh();
     }
+  }
+
+  app.on('activate', () => {
+    if (HEADLESS) return;
+    windows.showMainWindow();
+    refresh();
   });
 });
 
 app.on('window-all-closed', () => {
+  if (HEADLESS) return;
   // 常驻模式：窗口全没了也**不退出**。
   //
   // 这一步就是「只在调出界面的时候才是 Electron」的全部实现 —— 窗口连同它的
@@ -4707,9 +4217,12 @@ app.on('window-all-closed', () => {
 // 正常退出（关窗、Cmd+Q、app.quit）前把工作区落盘。
 // store 的保存是 250ms 防抖，退出时那个 timer 很可能还挂着 —— 不兜这一下，
 // 最后一次改动就留在内存里没了。强杀的路径（重启自己）在 project.ts 里单独兜。
+app.on('before-quit', () => { windows.keepsDraftReads = () => false; });
 app.on('will-quit', () => {
   // 走到这儿就是真要走了：先把托盘收掉，别在系统栏里留个点了没反应的僵尸图标
   markQuitting();
   destroyTray();
+  // 右栏那些 shell 一起收：这是最后一次能收的机会，走了就没人管它们了
+  closeAllTerminals();
   store.flushNow();
 });

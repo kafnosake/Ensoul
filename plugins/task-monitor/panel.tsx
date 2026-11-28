@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { PanelFaceProps } from '../../src/shared/types';
+import { closeAllowed } from '../../src/renderer/ui/popover';
+import { pollWhenVisible } from '../../src/renderer/core/visible-poll';
+import { subscribeRunningPanels } from '../../src/renderer/core/running-panels';
 
 /**
  * 任务监视器 —— 方案 A 贴边悬浮抽屉大盘
@@ -98,6 +101,9 @@ function formatRelativeTime(ts?: number): string {
 export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
   const [units, setUnits] = useState<MonitorUnit[]>([]);
   const [runningIds, setRunningIds] = useState<Set<string>>(new Set());
+  const runningIdsRef = useRef(runningIds);
+  runningIdsRef.current = runningIds;
+  const refreshMonitorRef = useRef<(() => void) | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
   /** 快照读坏时顶上那句提示（'' = 一切正常） */
   const [snapBad, setSnapBad] = useState('');
@@ -116,45 +122,28 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
 
   const hoverTimerRef = useRef<any>(null);
   const cardHoveredRef = useRef(false);
+  /** 悬停卡"该收但被拖着/选着的挡住了"，抬手之后要补收一刀 */
+  const owedRef = useRef(false);
+  /** 那张悬停卡本身 —— 判"指针还在不在卡片上"、以及"选区是不是在卡片里" */
+  const cardRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const api = getEnsoulApi();
 
   // 1. 订阅模型真实运行态
-  useEffect(() => {
-    if (!api || !api.chat) return;
+  useEffect(() => subscribeRunningPanels(api?.chat, runningIdsRef.current, setRunningIds), [api]);
 
-    if (typeof api.chat.running === 'function') {
-      api.chat.running().then((list: any[]) => {
-        if (Array.isArray(list)) {
-          setRunningIds(new Set(list.map((x) => String(x.panelId || ''))));
-        }
-      }).catch(() => {});
-    }
-
-    if (typeof api.chat.onRunning === 'function') {
-      const unsub = api.chat.onRunning((evt: { panelId: string; running: boolean }) => {
-        setRunningIds((prev) => {
-          const next = new Set(prev);
-          if (evt.running) next.add(evt.panelId);
-          else next.delete(evt.panelId);
-          return next;
-        });
-      });
-      return () => unsub();
-    }
-  }, [api]);
+  useEffect(() => refreshMonitorRef.current?.(), [runningIds]);
 
   // 2. 真实活跃状态与全量时间戳聚合（解决假排序）
   useEffect(() => {
-    let unmounted = false;
-
-    async function loadData() {
+    async function loadData(signal: AbortSignal) {
       try {
         // 先看大小：快照被撑过 300KB 时，read 回来的是一句占位文字、不是 JSON
         const big = await fs
           .list('.ensoul/state')
           .then((l) => Number((l.find((x) => x.name === ESCHAT_NAME) || {}).size || 0) > SNAP_MAX, () => false);
+        if (signal.aborted || document.hidden) return;
         const [eschatRaw, inboxRaw, todoRaw, wsState] = await Promise.all([
           fs.read(ESCHAT_FILE).catch(() => ''),
           fs.read(INBOX_FILE).catch(() => ''),
@@ -162,7 +151,8 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
           api && api.workspace ? api.workspace.get().catch(() => null) : Promise.resolve(null),
         ]);
 
-        if (unmounted) return;
+        if (signal.aborted || document.hidden) return;
+        const runningIds = runningIdsRef.current;
 
         const eschatData = safeParse<any>(eschatRaw, { contacts: [] });
         const inboxData = safeParse<any>(inboxRaw, { entries: [] });
@@ -234,6 +224,15 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
           let status: UnitStatus = 'idle';
           let statusText = t('空闲待命');
 
+          /*
+           * 它自己派出去、**还没回来**的活有几件（判据见核心的 Panel.awaitingTasks）。
+           *
+           * 这一档必须排在"已交付成果"**前面**：那一轮把话说完了不等于这件活做完了，
+           * 派出去的那半还在别人的面板里跑着 —— 这时候挂一个"已交付成果"，
+           * 用户看到的就是「明明还差一大截，它跟我说交了」。
+           */
+          const awaitingN = Number(livePanel?.awaitingTasks) || 0;
+
           if (isRunning) {
             status = 'working';
             statusText = t('思考执行中…');
@@ -243,6 +242,12 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
           } else if (inProgressTodo) {
             status = 'working';
             statusText = t('进行中: {c}', { c: inProgressTodo.content });
+          } else if (awaitingN > 0) {
+            status = 'working';
+            const who = Array.isArray(livePanel?.awaitingNames) ? (livePanel!.awaitingNames as string[]) : [];
+            statusText = who.length
+              ? t('等 {who}（还差 {n} 件）', { who: who.join('、'), n: awaitingN })
+              : t('等 {n} 件派出去的活回来', { n: awaitingN });
           } else if (doneTicket && doneTicket.files && doneTicket.files.length) {
             status = 'deliverable';
             statusText = t('已交付成果 ({n} 个文件)', { n: doneTicket.files.length });
@@ -375,13 +380,13 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
       } catch {}
     }
 
-    loadData();
-    const interval = setInterval(loadData, 1000);
+    const poll = pollWhenVisible(loadData);
+    refreshMonitorRef.current = poll.refresh;
     return () => {
-      unmounted = true;
-      clearInterval(interval);
+      refreshMonitorRef.current = null;
+      poll.dispose();
     };
-  }, [fs, api, runningIds, panel.id]);
+  }, [fs, api, panel.id]);
 
   // ★ 双击主工作区智能寻址跳转
   const jumpToMainWorkspace = async (targetUnit: MonitorUnit) => {
@@ -463,12 +468,44 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
   const handleMouseLeave = () => {
     if (isPinned) return;
     hoverTimerRef.current = setTimeout(() => {
-      if (!cardHoveredRef.current) {
-        setActiveUnit(null);
-        setPortalPos(null);
+      /**
+       * 拖着 / 选着的时候不算"人走了"（判据见核心 ui/popover.tsx 的 closeAllowed）。
+       * 在卡片里拖选文字、手一滑出卡片边界，mouseleave 就来了 —— 卡片当场消失，
+       * 正要复制的选区跟着没了。抬手之后再判一次，指针真不在卡片上才收。
+       */
+      if (cardHoveredRef.current) return;
+      if (!closeAllowed(cardRef.current)) {
+        owedRef.current = true;
+        return;
       }
+      setActiveUnit(null);
+      setPortalPos(null);
     }, 160);
   };
+
+  /** 欠着的那一刀：抬手之后再判。指针还在卡片上、或者卡片里选区还亮着，就作罢 */
+  useEffect(() => {
+    const settle = () => {
+      if (!owedRef.current) return;
+      window.setTimeout(() => {
+        if (!owedRef.current) return;
+        if (cardHoveredRef.current || cardRef.current?.matches(':hover')) {
+          owedRef.current = false;
+          return;
+        }
+        if (!closeAllowed(cardRef.current)) return;
+        owedRef.current = false;
+        setActiveUnit(null);
+        setPortalPos(null);
+      }, 0);
+    };
+    window.addEventListener('pointerup', settle, true);
+    window.addEventListener('pointercancel', settle, true);
+    return () => {
+      window.removeEventListener('pointerup', settle, true);
+      window.removeEventListener('pointercancel', settle, true);
+    };
+  }, []);
 
   // 单击锁定卡片并聚焦输入
   const handleUnitClick = (e: React.MouseEvent<HTMLDivElement>, unit: MonitorUnit) => {
@@ -591,6 +628,7 @@ export default function TaskMonitorPanel({ fs, panel }: PanelFaceProps) {
       {/* 悬停与极速会话 Portal 挂载在 body 上 */}
       {activeUnit && portalPos && createPortal(
         <div
+          ref={cardRef}
           className="tm-popover-card"
           style={{ top: `${portalPos.top}px`, left: `${portalPos.left}px` }}
           onMouseEnter={() => {

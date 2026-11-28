@@ -3,9 +3,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { store } from './store';
 import { WIDGET_EDIT_REQUEST, type WidgetEditRequest } from '../shared/widget-editor';
+import type { DockDragSize, DragAnchor, DropHit, DropProbe, DropResult } from '../shared/dock-protocol';
 import { noteRecent } from './crash';
-import { applyTo, getZoom } from './zoom';
+import { registerWindowZoom, getZoom } from './zoom';
 import { appDir } from './paths';
+import { sendToAllWindows } from './host-electron';
+import { MAIN_HOST, type FloatingWindow } from '../shared/types';
+import { findPanel, tabById } from './workspace';
+import { hardenBrowserEmbedder } from './browser-guest';
 
 /**
  * 窗口层：主窗口一个，浮窗若干个。
@@ -15,37 +20,6 @@ import { appDir } from './paths';
  *
  * 这里只管窗口，不管布局；布局由 store 说了算，sync() 负责把两边对齐。
  */
-
-/**
- * 落点分区。前三个是「落在某一块面板上」，后四个是「落在窗口的一边」——
- * 后者在这边表现为「整扇窗一分为二」，也就是侧窗。
- */
-export type DropZone = 'tabs' | 'center' | 'left' | 'right' | 'top' | 'bottom';
-
-/**
- * 渲染层给的落点答案（形状和 renderer 的 DropProbe 一致，这边只需要认识它）。
- *   · { tabId, mode } → 落在某一块面板上：tabs 并进去 / center 做它的挂件 / 四边在旁边分栏
- *   · { side }        → 落在窗口的一边上：在根上分一块（侧窗，和窗口里原有的均等分隔）
- *   · { bar: true }   → 落在**顶上那条收纳区**上：这一拖里的面板收起来
- *   · null            → 哪儿都没落着，松手就留在原地
- *
- * 收纳区那个落点是**主窗口顶栏**上的一段，既不属于哪块面板、也不是窗口的哪条边，
- * 所以单开一类。没有它的话，面板一旦撕成浮窗就再也收不回去（见 landWindow）。
- */
-export interface DropHit {
-  tabId?: string;
-  mode?: DropZone;
-  side?: 'left' | 'right' | 'top' | 'bottom';
-  bar?: boolean;
-  barIndex?: number;
-  index?: number;
-}
-
-/** 一次落点探测的结果：落到哪扇窗，以及那扇窗自己说「落在哪」 */
-export interface DropResult {
-  target: string;
-  hit: DropHit | null;
-}
 
 const PRELOAD = path.join(__dirname, '..', 'preload', 'index.js');
 const RENDERER = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -62,7 +36,7 @@ const keyGuarded = new WeakSet<BrowserWindow>();
  *
  * 这个键 Chromium 自己就认（直接关窗口），渲染层一个事件都收不到 —— 只能在主进程
  * 按住它，再叫界面去关当前那块面板。主窗口和浮窗走同一条路，规则一致。
- * 界面那边没有面板可关时（空窗口）它自己会放行，窗口照常关，不会变成"按了没反应"。
+ * 空窗口保持打开，按住按键也只关闭一块面板。
  *
  * 用 WeakSet 去重：load() 在首次加载失败时会重试一次，不去重就会挂两遍监听。
  */
@@ -74,6 +48,7 @@ function guardKeys(win: BrowserWindow) {
     if (!(input.control || input.meta) || input.shift || input.alt) return;
     if ((input.key || '').toLowerCase() !== 'w') return;
     e.preventDefault();
+    if (input.isAutoRepeat || input.isComposing) return;
     win.webContents.send('ui:closePanel');
   });
 }
@@ -132,12 +107,14 @@ function armFirstPaintWatchdog(
 }
 
 function load(win: BrowserWindow, query: Record<string, string>, retried = false, tries = 0) {
+  // 开窗和重载都由渲染层的 useWorkspace 主动读取首份状态。工作区有变更时再广播给所有窗口。
   /** 这一次加载成过没有 —— 判断"中断要不要管"、看门狗要不要动手，都要靠它 */
   let everLoaded = false;
   win.webContents.once('did-finish-load', () => {
     everLoaded = true;
   });
   if (!retried) {
+    registerWindowZoom(win, query.mode === 'widget' && query.edit !== '1');
     win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
       if (!isMainFrame) return;
       /*
@@ -160,14 +137,6 @@ function load(win: BrowserWindow, query: Record<string, string>, retried = false
   } else {
     void win.loadFile(RENDERER, { query });
   }
-  /*
-   * 换页面之后补一遍乘区（幂等）。
-   *
-   * **不在这一刻同步补** —— 原生缩放是按文档记的，但赶在导航提交之前 setZoomFactor
-   * 会被这次导航吞掉（设完立刻读是 1.25，页面一提交就变回 1）。真正的乘区在
-   * `webPreferences.zoomFactor` 里建窗口时就给了，这一句只是给"换页面 / 改倍数"收尾。
-   */
-  win.webContents.on('did-finish-load', () => applyTo(win));
   guardKeys(win);
   armFirstPaintWatchdog(win, query, tries, () => everLoaded);
 }
@@ -185,6 +154,7 @@ function prefs(zoomFactor: number) {
     webviewTag: true,
     // 显式写出来：Electron 20 起这本来就是默认值，写明是为了不被人无心地关掉
     sandbox: true,
+    zoomMode: 'isolated' as const,
     zoomFactor,
   };
 }
@@ -193,8 +163,7 @@ function prefs(zoomFactor: number) {
  * 这个地址是不是我们自己的界面。
  *
  * 打包后是 file://（自己的 dist/renderer 那一份），开发时是 vite 那个地址。
- * 判据只有一条：**不是自己人就不许导航过去** —— 对话里的 markdown、插件面板、
- * 网页面板里出来的链接，都不是我们写的代码，不能让它把整个工作台导走
+ * 来自对话或插件面板的外部链接交给系统，避免把整个工作台导走
  * （同一个窗口，导走了连后退都回不到停靠树）。
  *
  * file: 不能一律放行：那样一个 [x](file:///C:/...) 的链接就能把界面顶掉。
@@ -215,20 +184,59 @@ function isOwnUrl(url: string): boolean {
 }
 
 /**
+ * 把 http(s) 链接交给系统默认浏览器 —— 交不出去时，给**触发这次动作的那扇窗**一条
+ * 可读、可操作的提示。
+ *
+ * ── 为什么不能直接 `void shell.openExternal(url)` ────────────────────────
+ *
+ * 那个 Promise 是会 reject 的：没设默认浏览器、关联程序被卸了、系统策略拦了。
+ * 原来两处调用（setWindowOpenHandler / will-navigate）都把结果整个丢掉 ——
+ * 用户点了一条外链，界面上一个像素都不动，他只会以为"点了没反应"，然后再点三遍。
+ *
+ * ── 三条边界（改这里之前请照着重核一遍）────────────────────────────────
+ *
+ *   1. **只放行 http(s)**：别的协议（file: / javascript: / 各种自定义协议）一律不交给
+ *      系统浏览器 —— 这是安全边界，不是体验问题。
+ *   2. **成功时一个字都不发**：点外链成功是常态，每成功一次弹一条提示就成了骚扰。
+ *      只有 Promise 走 reject 分支才发。
+ *   3. **只发给那一扇窗**：动作是它触发的，URL 也是它给的。发之前判 `isDestroyed()` ——
+ *      点完链接立刻关面板是常见操作，那时候静默收尾就够了；**绝不退化成广播**，
+ *      那会让别的面板无端弹出提示（谁也不认识那条链接是谁点的）。
+ *
+ * 提示里带着 URL，但**不替用户写剪贴板**：「复制链接」是渲染层在用户点下去之后
+ * 才做的事（见 renderer/ui/external-link-notice.tsx）。剪贴板是用户的东西，
+ * 自动写进去会把他刚复制的内容顶掉。
+ *
+ * 日志只记一句不含链接的信息：URL 里常带 token / 查询参数，落进日志就是泄密。
+ */
+function openExternalSafe(win: BrowserWindow, url: string): void {
+  if (!/^https?:/i.test(url)) return;
+  void shell.openExternal(url).catch(() => {
+    console.warn('[外链] openExternal 失败');
+    if (!win || win.isDestroyed()) return;
+    const wc = win.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    wc.send('ui:externalFailed', { url });
+  });
+}
+
+/**
  * 窗口硬化：只做"关门"的事，不改变任何现有行为。
  *
  * - 外部链接一律交给系统浏览器。以前点了 markdown 里的外链，是**整个界面被导走**；
  *   `target=_blank` 则开一个没有 preload 的裸窗口。
  * - 只允许导航回自己的地址；同页锚点（只有 #hash 变了）放行，否则长文里的目录跳转会被挡。
- * - webview（网页面板）只许拿网页能力，不许带 preload、更不许开 nodeIntegration。
  *
  * 注：sandbox 本来就默认开着（Electron 20 起），这里只是写明，免得被人无心地关掉。
+ *
+ * 交接成没成由 openExternalSafe 接住（上面那个函数）。
  */
 function harden(win: BrowserWindow) {
   const wc = win.webContents;
+  hardenBrowserEmbedder(wc);
 
   wc.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) void shell.openExternal(url);
+    if (/^https?:/i.test(url)) openExternalSafe(win, url);
     return { action: 'deny' };
   });
 
@@ -238,12 +246,7 @@ function harden(win: BrowserWindow) {
     // 只差一个 hash：同页跳转，放行（长文目录、面板锚点都靠它）
     if (now && url.split('#')[0] === now.split('#')[0]) return;
     e.preventDefault();
-    if (/^https?:/i.test(url)) void shell.openExternal(url);
-  });
-
-  wc.on('will-attach-webview', (_e, prefs) => {
-    delete (prefs as { preload?: string }).preload;
-    (prefs as { nodeIntegration?: boolean }).nodeIntegration = false;
+    if (/^https?:/i.test(url)) openExternalSafe(win, url);
   });
 
   // 崩的时候要能看见出事前最后那句 —— 渲染层的输出主进程只有这一条路能拿到
@@ -296,6 +299,8 @@ class Windows {
    */
   private widgets = new Map<string, BrowserWindow>();
   private shuttingDown = new Set<string>();
+  private waitingForDraftReads = new Set<string>();
+  keepsDraftReads: (webContentsId: number) => boolean = () => false;
   /** 合并窗口期挂着的那个定时器（见 broadcast） */
   private broadcastTimer: NodeJS.Timeout | null = null;
   /**
@@ -391,7 +396,7 @@ class Windows {
   /** 已经落到系统上的原生父子关系，避免每次 sync 都重设一遍 */
   private appliedParent = new Map<string, string>();
   /** 正在等答复的落点探测：id → 拿到答复时该唤醒谁 */
-  private asking = new Map<number, (r: { answered: boolean; hit: unknown }) => void>();
+  private asking = new Map<number, (r: { answered: boolean; hit: DropHit | null }) => void>();
   private askSeq = 0;
   private resizing = new Map<string, { x: number; y: number; w: number; h: number }>();
   /**
@@ -429,14 +434,6 @@ class Windows {
     });
     win.on('ready-to-show', () => win.show());
     harden(win);
-    /*
-     * 界面一准备好就把最新状态推给它。
-     *
-     * 必须走 broadcastNow（不等合并窗口）：窗口刚立起来时渲染层手上什么都没有，
-     * 这是它的**首份**状态 —— 让它多等 24 ms 合并窗口纯属白等。
-     * （首拉那条路本来就异步，这里补一份同步的，第一帧就拿得到真值。）
-     */
-    win.webContents.on('dom-ready', () => this.broadcastNow());
     win.on('closed', () => {
       this.main = null;
     });
@@ -459,11 +456,12 @@ class Windows {
     return win;
   }
 
-  openFloating(windowId: string): BrowserWindow | null {
-    const floating = store.state.floating.find((w) => w.id === windowId);
+  openFloating(windowId: string, planned?: FloatingWindow): BrowserWindow | null {
+    const floating = planned ?? store.state.floating.find((w) => w.id === windowId);
     if (!floating) return null;
     const existing = this.floating.get(windowId);
     if (existing && !existing.isDestroyed()) {
+      if (this.waitingForDraftReads.delete(windowId)) existing.show();
       existing.focus();
       return existing;
     }
@@ -518,15 +516,15 @@ class Windows {
         win.setBounds({ x: Math.round(r.x), y: Math.round(r.y), width: want.width, height: want.height });
       }
     });
-    win.on('close', () => {
+    win.on('close', (event) => {
       if (this.shuttingDown.has(windowId)) return;
+      if (this.onCloseRequest && this.keepsDraftReads(win.webContents.id)) event.preventDefault();
       this.onCloseRequest?.(windowId);
     });
-    // 浮窗也要在界面就绪时拿到第一份状态（同主窗口，见 createMainWindow）
-    win.webContents.on('dom-ready', () => this.broadcastNow());
     win.on('closed', () => {
       this.floating.delete(windowId);
       this.shuttingDown.delete(windowId);
+      this.waitingForDraftReads.delete(windowId);
       this.appliedParent.delete(windowId);
       this.lastPos.delete(windowId);
       // 手势会话也一并清掉，免得下次开同一个窗口时残留的锚点还在
@@ -576,8 +574,26 @@ class Windows {
   closeFloating(windowId: string) {
     const win = this.floating.get(windowId);
     if (!win || win.isDestroyed()) return;
+    if (this.keepsDraftReads(win.webContents.id)) {
+      if (!this.waitingForDraftReads.has(windowId)) {
+        this.waitingForDraftReads.add(windowId);
+        this.endGrab(windowId);
+        win.hide();
+      }
+      return;
+    }
+    this.waitingForDraftReads.delete(windowId);
     this.shuttingDown.add(windowId);
     win.close();
+  }
+
+  revealFloating(windowId: string) {
+    const win = this.floating.get(windowId);
+    if (win && !win.isDestroyed() && !win.isVisible()) win.showInactive();
+  }
+
+  closeFinishedDraftWindows() {
+    for (const id of this.waitingForDraftReads) this.closeFloating(id);
   }
 
   /**
@@ -643,7 +659,6 @@ class Windows {
       // 交给上层决定：默认是取消挂件状态、摆回停靠树，而不是删面板。
       this.onWidgetClose?.(panelId);
     });
-    win.webContents.on('dom-ready', () => this.broadcastNow());
     win.on('closed', () => {
       this.widgets.delete(panelId);
       this.shuttingDown.delete('w:' + panelId);
@@ -685,7 +700,7 @@ class Windows {
   frameWindowCount(): number {
     let n = 0;
     if (this.main && !this.main.isDestroyed()) n++;
-    for (const w of this.floating.values()) if (!w.isDestroyed()) n++;
+    for (const [id, w] of this.floating) if (!w.isDestroyed() && !this.waitingForDraftReads.has(id)) n++;
     return n;
   }
 
@@ -702,6 +717,98 @@ class Windows {
     for (const w of this.widgets.values()) if (!w.isDestroyed()) n++;
     return n;
   }
+  /**
+   * 把主界面摆到眼前 —— **常驻模式唯一的"回来"入口**。
+   *
+   * 三种叫法（第二次点 exe 的 second-instance、点托盘、mac 的 activate）都必须走它，
+   * 原因是一次真事故：关掉主窗口之后（常驻模式下窗口销毁、主进程活着），
+   * 再双击一次 exe，`BrowserWindow.getAllWindows()[0]` 拿到的是**挂件 / 浮窗**，
+   * 或者干脆一个都没有 —— 于是原代码 `if (!w) return;` 什么都不做，界面再也不出现。
+   * 用户只能整个退出（托盘菜单的「退出」）才能重新打开。
+   *
+   * 所以判据不能是"随便一扇窗"，而是 **main 这一扇**：
+   *   还在 → restore / show / focus（顺便把它名下挂着的浮窗一起带出来）
+   *   没了 → 就地重建一扇，接上同一份 store（状态一直都在，面板一个不少）
+   */
+  showMainWindow() {
+    const main = this.main && !this.main.isDestroyed() ? this.main : null;
+    if (!main) {
+      console.log('[窗口] 主窗口不在了 —— 重建一扇（常驻期间被关掉之后重新叫回来）');
+      this.createMainWindow();
+      this.sync();
+      this.broadcastNow();
+      return;
+    }
+    console.log('[窗口] 把已有主窗口叫到前面');
+    if (main.isMinimized()) main.restore();
+    if (!main.isVisible()) main.show();
+    main.focus();
+    // 挂在主窗口名下的浮窗跟着露脸（主窗口最小化时被一起藏了，见 setChildrenVisible）
+    this.setChildrenVisible('main', true);
+  }
+
+  /** 用户明确跳转时只选中面板的实际宿主。 */
+  focusPanel(panelId: string): boolean {
+    const panel = store.panel(panelId);
+    if (!panel) return false;
+    const placement = findPanel(store.state, panelId);
+    if (!placement && !panel.hidden) {
+      if (panel.widget) {
+        const win = this.widgets.get(panelId);
+        return win && !win.isDestroyed() ? this.focusWindow(win) : Boolean(this.openWidget(panelId));
+      }
+      if (panel.float) {
+        const { host, anchor } = panel.float;
+        const root = host === MAIN_HOST ? store.state.layout : store.state.floating.find(win => win.id === host)?.root;
+        if (root && tabById(root, anchor)) return this.focusDockHost(host);
+      }
+    }
+    if (!store.showPanel(panelId)) return false;
+    if (panel.widget) this.closeWidget(panelId);
+    return this.focusDockHost(placement?.where === 'floating' ? placement.windowId : MAIN_HOST);
+  }
+
+  private focusWindow(win: BrowserWindow): true {
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    win.focus();
+    return true;
+  }
+
+  private focusDockHost(host: string): boolean {
+    if (host === MAIN_HOST) {
+      const win = this.main;
+      return win && !win.isDestroyed() ? this.focusWindow(win) : Boolean(this.createMainWindow());
+    }
+    const layout = store.state.floating.find((win) => win.id === host);
+    if (!layout) return false;
+
+    // 系统的附属窗口会随父窗最小化。只恢复必要的父窗，焦点留给目标窗。
+    const parents: BrowserWindow[] = [];
+    const seen = new Set([host]);
+    let parent = layout.parent;
+    while (parent && !seen.has(parent)) {
+      seen.add(parent);
+      const win = parent === MAIN_HOST ? this.main : this.floating.get(parent);
+      if (win && !win.isDestroyed()) parents.unshift(win);
+      parent = store.state.floating.find((item) => item.id === parent)?.parent;
+    }
+    for (const win of parents) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.showInactive();
+    }
+
+    const win = this.floating.get(host);
+    if (!win || win.isDestroyed()) {
+      if (!this.openFloating(host)) return false;
+      this.applyParent(host);
+      return true;
+    }
+    this.waitingForDraftReads.delete(host);
+    this.applyParent(host);
+    return this.focusWindow(win);
+  }
+
   /** 让窗口集合与 store 对齐：该开的开，该关的关 */
   sync() {
     // 每刷新一次顺手清一遍孤儿状态：用户点任何东西都可能把卡死的那块窗口救回来
@@ -709,7 +816,7 @@ class Windows {
     const wanted = new Set(store.state.floating.map((w) => w.id));
     for (const id of wanted) {
       const win = this.floating.get(id);
-      if (!win || win.isDestroyed()) this.openFloating(id);
+      if (!win || win.isDestroyed() || this.waitingForDraftReads.has(id)) this.openFloating(id);
       this.applyParent(id); // 让系统窗口的归属关系跟上 store
     }
     for (const [id, win] of [...this.floating]) {
@@ -765,12 +872,9 @@ class Windows {
     }, 24);
   }
 
-  /** 不等合并，立刻推一版（窗口刚建好、要马上接到状态时用） */
+  /** 不等合并，立刻推送最新工作区状态。 */
   broadcastNow() {
-    const state = store.publicState();
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('ws:state', state);
-    }
+    sendToAllWindows('ws:state', store.publicState());
   }
 
   /**
@@ -997,7 +1101,7 @@ class Windows {
   // 这边只做两件事：光标压在哪扇窗上、把那个点换算成那扇窗**自己**的坐标。
 
   /** 目标窗口回话了（渲染层回的 drop:probe:reply 走到这儿） */
-  answerProbe(id: number, hit: unknown) {
+  answerProbe(id: number, hit: DropHit | null) {
     const done = this.asking.get(id);
     if (!done) return;
     this.asking.delete(id);
@@ -1010,7 +1114,7 @@ class Windows {
     draw: boolean,
     whole = false,
     timeoutMs = 400,
-  ): Promise<{ answered: boolean; hit: unknown }> {
+  ): Promise<{ answered: boolean; hit: DropHit | null }> {
     const win = winId === 'main' ? this.main : this.floating.get(winId);
     if (!win || win.isDestroyed()) return Promise.resolve({ answered: false, hit: null });
     const id = ++this.askSeq;
@@ -1025,14 +1129,8 @@ class Windows {
       setTimeout(() => {
         if (this.asking.delete(id)) resolve({ answered: false, hit: null });
       }, timeoutMs);
-      win.webContents.send('drop:probe', {
-        id,
-        x: Math.round(client.x),
-        y: Math.round(client.y),
-        draw,
-        // 问的是"一整块浮窗落哪"时，才认正中的「嵌成挂件」（见渲染层 probeAt）
-        whole,
-      });
+      const probe: DropProbe = { id, x: Math.round(client.x), y: Math.round(client.y), draw, whole };
+      win.webContents.send('drop:probe', probe);
     });
   }
 
@@ -1063,7 +1161,7 @@ class Windows {
       draw,
       whole,
     );
-    return { target: under.id, hit: ans.answered ? (ans.hit as DropHit | null) : null };
+    return { target: under.id, hit: ans.answered ? ans.hit : null };
   }
 
   /** 把各窗口上留着的落点提示收掉 */
@@ -1190,7 +1288,7 @@ class Windows {
    * 而请求位置是按**撕出来那一刻**的光标算的 —— 窗口建到上屏这几百毫秒里光标又挪了
    * 多少，偏差就永久留在这场拖动里。表现是拖得慢看着没问题、拖快了才偏。
    */
-  beginLive(sourceKey: string, windowId: string, anchor?: { dx?: number; dy?: number }) {
+  beginLive(sourceKey: string, windowId: string, anchor?: DragAnchor) {
     const win = this.floating.get(windowId);
     if (!win || win.isDestroyed()) return;
     const c = screen.getCursorScreenPoint();
@@ -1338,7 +1436,7 @@ class Windows {
    * 的容器，宽度越大越没用（屏幕就那么大，宽扁的形状反而放不下内容）。取原来那块
    * **较短的那条边**当边长，出来是方的，往哪儿摆都通用；再夹到工作区六成以内。
    */
-  floatSize(size?: { width?: number; height?: number }) {
+  floatSize(size?: Partial<DockDragSize>) {
     const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
     const cap = Math.max(360, Math.min(Math.round(area.width * 0.62), Math.round(area.height * 0.62)));
     /*
@@ -1352,11 +1450,21 @@ class Windows {
   }
 
   /** 撕下来那块用同一套尺寸（见 floatSize） */
-  tearSize(size?: { width?: number; height?: number }) {
+  tearSize(size?: Partial<DockDragSize>) {
     return this.floatSize(size);
   }
 
-  private finishLive(windowId: string) {
+  abandonLive(windowId: string, notify: boolean) {
+    for (const [source, id] of this.live) {
+      if (id !== windowId) continue;
+      this.live.delete(source);
+      this.liveSeen.delete(source);
+      this.liveBeat.delete(source);
+    }
+    this.finishLive(windowId, notify);
+  }
+
+  private finishLive(windowId: string, notify = true) {
     this.grab.delete(windowId);
     this.liveWindows.delete(windowId);
     this.topPinned.delete(windowId);
@@ -1366,6 +1474,7 @@ class Windows {
       win.setAlwaysOnTop(false);
       win.moveTop();
     }
+    if (!notify) return;
     this.clearProbe(); // 提示收掉：别让别的窗口留着一个过期的落点框
     /*
      * 广而告之：这一拖到此为止。
@@ -1378,9 +1487,7 @@ class Windows {
   }
 
   sendAll(channel: string) {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send(channel);
-    }
+    sendToAllWindows(channel);
   }
 
   cursorPoint() {

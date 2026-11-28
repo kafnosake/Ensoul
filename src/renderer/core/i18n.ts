@@ -26,94 +26,52 @@ function apply(lang: Lang): void {
   document.documentElement.dataset.lang = lang;
 }
 
-/**
- * **模块一加载就同步贴一次语言**（读 localStorage，不问主进程）。
- *
- * 为什么非得在这儿、不能等 initLang()：插件面板和内置类型注册表都在**模块顶层**取词
- * （billing 的 RANGES / VIEWS 就是 `label: t('24 小时')`），而它们的模块求值发生在
- * 渲染入口的函数体**之前** —— initLang() 里那次 apply 根本还没轮到。
- *
- * 后果就是那批 label 冻在中文上：界面全英文，唯独几块面板里的固定标签是中文，
- * 且只有整窗重载才会重取一次（语言是模块求值那一刻的快照，不会自己更新）。
- *
- * 这一下不改"以主进程为准"：initLang() 拿到权威值后照样会再 apply 一次盖过去。
- */
-(() => {
-  let v: string | null = null;
+// 内置面板在模块顶层取词，首帧须同步设置语言。随后再从主进程校正。
+function initialLang(): Lang {
   try {
-    v = localStorage.getItem(K_LANG);
+    const cached = localStorage.getItem(K_LANG);
+    return isLang(cached) ? cached : 'zh';
   } catch {
-    /* 隐私模式之类：按中文来 */
+    return 'zh';
   }
-  apply(isLang(v) ? v : 'zh');
-})();
-
-/** 别的窗口改了语言 —— 跟上 */
-if (api?.ui?.onLang) {
-  api.ui.onLang((next: any) => {
-    if (isLang(next) && next !== getLang()) {
-      try {
-        localStorage.setItem(K_LANG, next);
-      } catch {
-        /* 存不进去就只活这一次运行 */
-      }
-      apply(next);
-    }
-  });
 }
+apply(initialLang());
 
-/**
- * 开机把语言定下来。**以主进程为准**，拿不到才用 localStorage 里那份。
- * 返回 Promise 是为了让调用处能 await —— 但那不是必须的：定不下来时界面先按
- * localStorage（或中文）画，值回来了自己会重画一遍。
- */
-export async function initLang(): Promise<Lang> {
-  let local: Lang = 'zh';
-  try {
-    const v = localStorage.getItem(K_LANG);
-    if (isLang(v)) local = v;
-  } catch {
-    /* 隐私模式之类：回落中文 */
-  }
-  /**
-   * **进 IPC 之前先把这一份贴上去**：localStorage 是同步的，不用等主进程。
-   *
-   * 为什么不能等到 await 之后再贴：插件的脸（plugins/<名>/panel.tsx）是 eager 预加载的，
-   * 它们在**模块顶层**就取词（billing 的 RANGES / VIEWS 就是 label: t('24 小时')）。
-   * 模块求值发生在渲染入口的函数体之前 —— 而这里挂起等主进程的时候，
-   * 入口的函数体已经接着往下跑、插件模块随即求值了。等 IPC 回来再 apply，
-   * 那批 label 早就冻成中文，只有整窗重载才会重取一次。
-   *
-   * 表现就是：**界面全英文，唯独那几块插件面板里的固定标签还是中文**。
-   */
-  apply(local);
-  try {
-    const fromMain = await api.ui.getLang();
-    if (isLang(fromMain)) {
-      if (fromMain !== local) {
-        localStorage.setItem(K_LANG, fromMain);
-        apply(fromMain);
-      }
-      return fromMain;
-    }
-  } catch {
-    /* 主进程还没起来：先用 local 这一份，下一轮对不上会自己纠正 */
-  }
-  return local;
-}
-
-/** 换语言：主进程落盘 + 广播，本地立刻生效（不等广播回来，界面点了就该变） */
-export async function setLang(next: Lang): Promise<void> {
+let revision = 0;
+function remember(next: Lang) {
   try {
     localStorage.setItem(K_LANG, next);
   } catch {
-    /* 同上 */
+    // 存储不可写时，本窗口仍然使用用户选的语言。
   }
   apply(next);
+}
+
+api?.ui?.onLang?.(next => {
+  if (!isLang(next)) return;
+  revision++;
+  if (next !== getLang()) remember(next);
+});
+
+/** 启动时校正一次。等待期间用户或其它窗口的更新优先。 */
+export async function initLang(): Promise<Lang> {
+  const atRequest = revision;
+  try {
+    const saved = await api.ui.getLang();
+    if (revision === atRequest && isLang(saved) && saved !== getLang()) remember(saved);
+  } catch {
+    // 没有收到主进程回复时沿用当前窗口的语言。
+  }
+  return getLang();
+}
+
+export async function setLang(next: Lang): Promise<void> {
+  revision++;
+  remember(next);
   try {
     await api.ui.setLang(next);
   } catch {
-    /* 主进程没接住：界面这一份也算数，下次开机再同步 */
+    // 本窗口已更新。下次启动时仍可从主进程校正。
   }
 }
 

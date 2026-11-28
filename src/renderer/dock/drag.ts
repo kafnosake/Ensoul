@@ -1,6 +1,11 @@
 import { floatRatio, type DockTarget, type DropMode, type Rect } from '../../shared/types';
+import { isBarHit, type BarHit, type DockHit, type DropResult, type ProbeHit } from '../../shared/dock-protocol';
+
+export { isBarHit };
+export type { BarHit, DockHit, ProbeHit };
 import { api } from '../core/api';
 import { t } from '../core/i18n';
+import { readClosingDraft } from '../panel/chat/drafts';
 
 /**
  * 拖拽的落点判定 —— CSP 那套手感的关键就在这里。
@@ -16,34 +21,6 @@ import { t } from '../core/i18n';
 
 /** 这棵树属于谁 */
 export type Host = { kind: 'main' } | { kind: 'floating'; windowId: string };
-
-export interface DockHit {
-  tabId: string;
-  mode: DropMode;
-  /** 插在第几个位置（并进标签组时按它排） */
-  index?: number;
-  /** 命中标签组的矩形（视口坐标），画预览用 */
-  rect: Rect;
-}
-
-/**
- * 落在**顶上那条收纳区**上：松手就是把这扇窗里的面板收起来。
- *
- * 它不算"落在某一块面板上"，所以没有 tabId / mode —— 单独立一类，不硬塞进 DockHit：
- * 塞进去就得把 tabId 改成可选，所有读 `hit.tabId` 的地方都跟着变成"可能没有"。
- */
-export interface BarHit {
-  bar: true;
-  /** 插在收纳区第几格 */
-  barIndex?: number;
-  /** 收纳区那一条的矩形（视口坐标），画提示框用 */
-  rect: Rect;
-}
-
-/** 落点探测的答案：要么落在某块面板上，要么落在顶上那条收纳区上 */
-export type ProbeHit = DockHit | BarHit;
-
-export const isBarHit = (h: ProbeHit | null | undefined): h is BarHit => Boolean(h && 'bar' in h);
 
 /**
  * 这一拖落在收纳区上没有 —— 三条来源，命中哪条算哪条。
@@ -111,7 +88,7 @@ export interface DragState {
    * 一到手就得让提示语跟上 —— 拖着一块浮窗压在主窗口的收纳区上时，
    * 说"变成一块浮窗"就是在撒谎（那儿松手是收进收纳区）。
    */
-  foreign?: { target: string; hit: ProbeHit | null; own?: boolean } | null;
+  foreign?: (DropResult & { own?: boolean }) | null;
 }
 
 /** 把落点翻译成主进程认的目标 */
@@ -138,10 +115,9 @@ export function hitDock(x: number, y: number, edgePx = 40, allowCenter = false):
 
   const r = group.getBoundingClientRect();
   const rect: Rect = { x: r.left, y: r.top, width: r.width, height: r.height };
-  const index = insertIndexAt(el, group, x);
 
   // 顶上那条标签栏：落到这儿就是"并进这组标签"—— 一个明确、不用瞄准的动作
-  if (el?.closest('.tabstrip')) return { tabId, mode: 'tabs', index, rect };
+  if (el?.closest('.tabstrip')) return { tabId, mode: 'tabs', index: insertIndexAt(group, x), rect };
 
   // 方位一律相对**内容区**算：标签栏那一条不该被算进"上下"的判定里
   const body = (group.querySelector('.tabs-body') as HTMLElement | null)?.getBoundingClientRect() ?? r;
@@ -174,7 +150,7 @@ export function hitDock(x: number, y: number, edgePx = 40, allowCenter = false):
   const mode: DropMode =
     near === dLeft ? 'left' : near === dRight ? 'right' : near === dTop ? 'top' : 'bottom';
 
-  return { tabId, mode, index, rect };
+  return { tabId, mode, index: insertIndexAt(group, x), rect };
 }
 
 /**
@@ -202,19 +178,43 @@ function gutterSide(el: HTMLElement | null, x: number, y: number): DockHit | nul
   };
 }
 
-/** 并进某组标签时插在第几个位置 */
-function insertIndexAt(_el: HTMLElement | null, group: HTMLElement, x: number): number | undefined {
-  const tabs = Array.from(group.querySelectorAll<HTMLElement>('.tab'));
+/**
+ * 并进某组标签时插在第几个位置。
+ *
+ * 返回的是**面板数组下标**（"插在数组第 i 格之前"），不是"第几个看得见的标签"：
+ * 后者只在每一格都真有一块面板时才等于前者。停靠树里一旦留着面板表里已经没有的 id
+ * （渲染时被跳过、不画标签），两种数法就差出整整一段 —— 插入线整段偏左，正好落在
+ * 空格子上时干脆不画，"拖到这儿没反应"。所以下标一律从标签自己身上带的
+ * `data-panel-idx` 取（见 DockTree），末尾取容器上的 `data-panel-count`（数组长度，
+ * 不是"最后一个看得见的下标 + 1" —— 数组尾巴上可能还挂着画不出来的格子）。
+ *
+ * **不排除正在拖的那一块自己。** 原来这里要排掉它，是因为旧算法拿"排除之后的第几格"
+ * 去跟"自己占着的那一格"换算，两边只要有一边没生效就整体错一格；而现在下标本来就是
+ * 数组下标，排不排都不影响正确性。反过来，**排除**会把"自己那两格"变成一片死区：
+ * 光标压在自己左右半边时一个下标都算不出来，插槽不画、松手也不动 ——
+ * 拖中间那几个标签时，看上去就是"它两侧怎么都吸不上去"。
+ * 现在照样返回自己那一格：插槽画在自己边上（相当于"就停这儿"），松手也确实不挪。
+ */
+function insertIndexAt(group: HTMLElement, x: number): number | undefined {
+  /*
+   * 只数**标签栏里自己的**标签：`.tabs` 这一层是标签容器，面板内容在后面的
+   * `.tabs-body` 里。不加这一道限定，面板内部任何叫 .tab 的东西都会被数进来 ——
+   * 那就不是"第几格"了。
+   */
+  const strip = group.querySelector<HTMLElement>('.tabs') ?? group;
+  const tabs = strip.querySelectorAll<HTMLElement>('.tab');
   if (!tabs.length) return undefined;
-  // 同组拖拽排序：排除正在被拖动的 tab，使左右中线判定完全对称且 slot 不抖动
-  const draggingTab = tabs.find((t) => t.classList.contains('is-dragging'));
-  const candidateTabs = draggingTab ? tabs.filter((t) => t !== draggingTab) : tabs;
-  let i = 0;
-  for (const t of candidateTabs) {
-    const r = t.getBoundingClientRect();
-    if (x > r.left + r.width / 2) i++;
+  // 标题按水平方向排列，滚出视口的标签也在同一有序序列里。
+  let low = 0;
+  let high = tabs.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const rect = tabs[mid].getBoundingClientRect();
+    if (x <= rect.left + rect.width / 2) high = mid;
+    else low = mid + 1;
   }
-  return i;
+  const raw = low === tabs.length ? strip.dataset.panelCount : tabs[low].dataset.panelIdx;
+  return raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : low;
 }
 
 /** 落在收纳区时，计算插在收纳区第几个位置 */
@@ -304,6 +304,14 @@ export const probeAt = (x: number, y: number, whole = false): ProbeHit | null =>
    */
   const bar = barHitAt(cx, cy);
   if (bar) return bar;
+  /*
+   * `whole = true` 那一档是给**光标底下的窗口**回答"一整块浮窗落哪"的。两条调用前提
+   * 都成立才准用它：① 拖的是整扇窗；② 面板已经被 tear / detach 从布局里摘走了。
+   *
+   * 第二条要紧：这里算出的下标是"插在目标组第 i 格之前"，而主进程接这一路的是
+   * attachWindow / mergeWindowInto —— **只插入、不先摘自己**。面板若还挂在目标组里
+   * 就被 probe，下标会把它自己算进去，差一格。现在的调用方都满足这两条前提。
+   */
   // whole = 被问的是"一整块浮窗落哪"：这种才认正中的「嵌成挂件」
   return hitDock(cx, cy, 40, whole);
 };
@@ -560,11 +568,69 @@ export function filterForWindow(hit: ProbeHit | null, floating: boolean): ProbeH
  * "就在这儿立户"，也就是拖出去。上一版把四边降级成 tabs、又给主体兜了个"整扇窗算并进去"，
  * 于是浮窗里的标签根本撕不出来，拖到主体上还被并回去。
  */
+export function onlyTabs(hit: DockHit | null): DockHit | null;
+export function onlyTabs(hit: ProbeHit | null): ProbeHit | null;
 export function onlyTabs(hit: ProbeHit | null): ProbeHit | null {
   if (!hit) return null;
   // 收纳区不在这一层管：它认的是"收起来"，和标签栏那点事无关，原样放行
   if (isBarHit(hit)) return hit;
   return hit.mode === 'tabs' ? hit : null;
+}
+
+/**
+ * 交给主进程的落点下标 —— **补掉"先把自己摘掉"那一格**之后的版本。
+ *
+ * 主进程的 `dock()` 是"先把这块面板从树里摘掉，再按 index 插进去"（见 store.dock），
+ * 而 `hit.index` 现在是**还含着自己**的那份数组下标（指示线就是照着它画的）。
+ * 自己原来那格如果在目标位置前面，摘掉之后后面整段前移一位 —— 不补这一格，
+ * 往右拖就会多走一格：指示线在这儿、松手却落到右边去。
+ *
+ * "自己"按 panelId 认：面板拖动就是它本人；监视台那一行、收纳区入口指向的也是同一块
+ * 面板（开着就挪过去，不开才现场打开 —— 见 store.openComponent / placeDrag）。
+ * 目标组里找得到它，就说明主进程会先摘掉它，这一格必须补。
+ */
+function dropIndex(d: DragState): number | undefined {
+  const idx = d.hit?.index;
+  if (idx === undefined) return undefined;
+  const panelId = sourcePanelId(d.source);
+  if (!panelId) return idx;
+  /*
+   * 自己那格的下标只能从 DOM 上问（标签身上带着 data-panel-idx）—— 渲染层手上没有
+   * 停靠树。查的是**目标那一组**的标签栏（`.tabs`）：面板主体上也有 data-panel-id
+   * （见 PanelSurface），不缩到标签栏里问，问到的可能根本不是标签、下标就成了 NaN。
+   * 跨组 / 还没打开的面板在那儿根本没有标签，主进程也就不摘它，原样发出去正是对的。
+   */
+  const strip = groupEl(d.hit?.tabId)?.querySelector<HTMLElement>('.tabs');
+  const self = strip?.querySelector<HTMLElement>(`.tab[data-panel-id="${panelId}"]`);
+  const selfIdx = Number(self?.dataset.panelIdx);
+  if (!Number.isFinite(selfIdx)) return idx;
+  return idx > selfIdx ? idx - 1 : idx;
+}
+
+/** 这一拖动的是**哪块面板** —— 面板本人 / 监视台那一行 / 收纳区入口，指的都是同一个 id */
+export function sourcePanelId(source: DragSource): string | undefined {
+  if (source.kind === 'panel' || source.kind === 'monitor') return source.panelId;
+  return source.kind === 'component' ? source.componentId : undefined;
+}
+
+/** 取当前窗口这些标签上的同步输入，供收纳写入原面板本体。 */
+export function readTabDrafts(root: ParentNode | null): Record<string, string> | undefined {
+  const drafts: Record<string, string> = {};
+  for (const tab of root?.querySelectorAll<HTMLElement>('.tab[data-panel-id]') ?? []) {
+    const id = tab.dataset.panelId;
+    if (!id) continue;
+    const draft = readClosingDraft(id);
+    if (draft !== undefined) drafts[id] = draft;
+  }
+  return Object.keys(drafts).length ? drafts : undefined;
+}
+
+export const readGroupDrafts = (id: string) => readTabDrafts(groupEl(id));
+
+function stowPanel(panelId: string, name: string, index?: number): void {
+  const draft = readClosingDraft(panelId);
+  if (draft === undefined) void api.components.save(panelId, name, index);
+  else void api.components.save(panelId, name, index, draft);
 }
 
 /** 松手：把这一拖的结果交给主进程。整组和单个面板走的是不同通道。 */
@@ -576,13 +642,17 @@ export function placeDrag(d: DragState) {
   if (barHit) {
     const barIndex = barHit.barIndex;
     if (d.source.kind === 'panel') {
-      void api.components.save(d.source.panelId, '', barIndex);
+      stowPanel(d.source.panelId, '', barIndex);
     } else if (d.source.kind === 'tabs') {
       // 整组：组里每个面板各收一件（一组没有"本体"，见 store 的 stowTabGroup）
-      void api.components.saveGroup(d.source.tabId, fromWindowId, barIndex);
+      const drafts = readGroupDrafts(d.source.tabId);
+      if (drafts) void api.components.saveGroup(d.source.tabId, fromWindowId, barIndex, drafts);
+      else void api.components.saveGroup(d.source.tabId, fromWindowId, barIndex);
     } else if (d.source.kind === 'monitor') {
       // 监视台里**开着**的面板拖到收纳区 = 收成组件；还没打开的先不收（本体还在 closed/ 里）
-      if (d.source.state !== 'closed') void api.components.save(d.source.panelId, d.source.name, barIndex);
+      if (d.source.state !== 'closed') {
+        stowPanel(d.source.panelId, d.source.name, barIndex);
+      }
     } else if (d.source.kind === 'component' && typeof barIndex === 'number') {
       void api.components.list().then((all) => {
         const pinned = all.filter((c) => c.pinned).map((c) => c.id);
@@ -606,7 +676,7 @@ export function placeDrag(d: DragState) {
     if (!d.outside && d.hit) {
       const pId = d.source.panelId;
       const target = targetOf(d.from, d.hit);
-      const idx = d.hit.index;
+      const idx = dropIndex(d);
       const place = () => void api.dock.drop(pId, target, idx);
       if (d.source.state === 'visible') place();
       else if (d.source.state === 'hidden') void api.panel.activate(pId).then(place, place);
@@ -617,10 +687,10 @@ export function placeDrag(d: DragState) {
 
   // 收纳区入口拖出来的面板：只认落点 —— 中间 → 并进那组标签，边上 → 在那儿分出新的一块。
   // 没命中任何标签组（松在菜单栏、窗口外）就什么都不做：入口一直在，想开随时再点。
-  // 主进程分两种情况：没开 → 打开到落点；开着 → 把同一个面板挪过去。
+  // 主进程分两种情况：没开 → 打开到落点；开着 → 把同一个面板挪过去（会先摘掉它，见 dropIndex）。
   if (d.source.kind === 'component') {
     if (!d.outside && d.hit) {
-      void api.components.create(d.source.componentId, targetOf(d.from, d.hit), d.hit.index);
+      void api.components.create(d.source.componentId, targetOf(d.from, d.hit), dropIndex(d));
     }
     return;
   }
@@ -641,6 +711,6 @@ export function placeDrag(d: DragState) {
   if (d.source.kind === 'tabs' && d.hit.tabId === d.source.tabId) return;
 
   const target = targetOf(d.from, d.hit);
-  if (d.source.kind === 'panel') void api.dock.drop(d.source.panelId, target, d.hit.index);
+  if (d.source.kind === 'panel') void api.dock.drop(d.source.panelId, target, dropIndex(d));
   else void api.dock.dropTab(d.source.tabId, target, fromWindowId);
 }

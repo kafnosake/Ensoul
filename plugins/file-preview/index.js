@@ -26,7 +26,7 @@
  *   · 工作区外的文件要面板显式排一条命令来授权，授权记在状态文件里；
  *   · 只实现 GET / HEAD / OPTIONS，没有任何写入口。
  *
- * 地址形如 http://127.0.0.1:<port>/fs/<token>/D%3A/ensoul/a.png
+ * 地址形如 http://127.0.0.1:<port>/fs/<token>/C%3A/workspace/example.png
  * 路径**按段拆开**而不是整条塞进 query：gltf 里的相对贴图要能顺着 URL
  * 相对解析到同一个目录（foo.gltf 里的 ./tex.png 得解析成隔壁那张图）。
  *
@@ -48,6 +48,9 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { createThumbnailReader, thumbnailVersion } = require('./thumbnails.cjs');
+const { createThumbnailCache } = require('./thumbnail-cache.cjs');
+const THUMBNAIL_PROFILE = 'webp:640:q80:a100:e0:v1';
 
 /** 插件写、面板读 */
 const STATE = '.ensoul/state/file-preview.json';
@@ -126,6 +129,7 @@ const mimeOf = (p) => MIME[path.extname(p).toLowerCase()] || 'application/octet-
 let server = null;
 let timer = null;
 let lastSeq = 0;
+let thumbnailReader = null;
 
 /** 读一份 JSON；读不到、写坏了都当没有 —— 下一跳还有机会 */
 function readJson(file, fallback) {
@@ -151,19 +155,76 @@ function writeJson(file, value) {
  * 这个路径读不读得动。
  * 先 resolve，再（存在的话）过一遍 realpath —— 软链接指向工作区外也要拦住。
  */
-function makeGate(root, allow) {
+function makeGate(root, allow, cacheRoot) {
   const rlow = path.resolve(root).toLowerCase();
   return (abs) => {
     let p = path.resolve(abs);
+    if (cacheRoot && insidePath(cacheRoot, p)) return '';
     try {
       p = fs.realpathSync.native(p);
     } catch {
       /* 还不存在：就按原路径判，反正下一步 stat 会失败 */
     }
+    if (cacheRoot && insidePath(cacheRoot, p)) return '';
     const low = p.toLowerCase();
-    if (low === rlow || low.startsWith(rlow + path.sep)) return true;
-    return allow.has(low);
+    if (low === rlow || low.startsWith(rlow + path.sep) || allow.has(low)) return p;
+    return '';
   };
+}
+
+function insidePath(root, file) {
+  const rel = path.relative(root, file);
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+function realDirectory(directory) {
+  try {
+    if (typeof directory !== 'string' || !path.isAbsolute(directory)) return '';
+    const actual = fs.realpathSync.native(directory);
+    return fs.statSync(actual).isDirectory() ? actual : '';
+  } catch {
+    return '';
+  }
+}
+
+function privateThumbnailDirectory() {
+  try {
+    const userData = realDirectory(require('electron')?.app?.getPath?.('userData'));
+    return userData && path.join(userData, 'file-preview-thumbnail-cache');
+  } catch {
+    return '';
+  }
+}
+
+function matchesThumbnailVersion(file, expected) {
+  try {
+    const actual = fs.lstatSync(file);
+    return actual.isFile() && thumbnailVersion(actual) === thumbnailVersion(expected);
+  } catch {
+    return false;
+  }
+}
+
+async function isLinkedCacheFile(file, expected) {
+  if (expected.nlink < 2 || expected.size < 76) return false;
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+  let handle;
+  try {
+    handle = await fs.promises.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const opened = await handle.stat();
+    if (!opened.isFile() || thumbnailVersion(opened) !== thumbnailVersion(expected)) return true;
+    // 缓存格式是两个 SHA-256 摘要再接 WebP。仅嗅认有多个硬链接的文件。
+    const prefix = Buffer.alloc(76);
+    const { bytesRead } = await handle.read(prefix, 0, prefix.length, 0);
+    return bytesRead !== prefix.length || (
+      prefix.toString('ascii', 64, 68) === 'RIFF' && prefix.toString('ascii', 72, 76) === 'WEBP'
+      && prefix.readUInt32LE(68) + 72 === opened.size
+    );
+  } catch {
+    return true;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 module.exports = {
@@ -208,7 +269,22 @@ module.exports = {
       (readJson(statePath, {}).allowAt || []).map((pair) => [String(pair[0] || '').toLowerCase(), Number(pair[1]) || 0]),
     );
 
-    const gate = makeGate(root, allow);
+    const cacheRoot = privateThumbnailDirectory();
+    const cacheWorkspace = cacheRoot && !api.headless ? realDirectory(api.workspace) : '';
+    const disk = cacheWorkspace ? createThumbnailCache(cacheRoot, THUMBNAIL_PROFILE) : null;
+    const thumbnailRoot = cacheWorkspace || root;
+    const gate = makeGate(root, allow, cacheRoot);
+    let canDecode = false;
+    try {
+      require.resolve('sharp');
+      canDecode = true;
+    } catch { /* 缺少可选模块时，只能使用已有缓存。 */ }
+    const thumbnails = createThumbnailReader(undefined, () => {
+      if (thumbnails.closed) return;
+      canDecode = false;
+      saveState();
+    }, { disk, workspace: cacheWorkspace, canDecode });
+    thumbnailReader = thumbnails;
 
     /** 授权表按"最近用过"封顶 —— 不按时间清，清了下次还得再授权一遍 */
     function trimAllow() {
@@ -245,6 +321,7 @@ module.exports = {
         ok: !!port,
         port,
         token,
+        thumbnail: canDecode || Boolean(disk),
         at: Date.now(),
         reason: port ? '' : extra && extra.reason ? extra.reason : '',
         allow: [...allow],
@@ -280,7 +357,7 @@ module.exports = {
       'draco_decoder.wasm': 'application/wasm',
     };
 
-    function serve(req, res) {
+    async function serve(req, res) {
       /*
        * 这几个头不是可选的，少一句浏览器就把请求整个掐掉（报 TypeError: Failed to fetch，
        * 连状态码都看不到 —— 我第一版就是栽在这儿：node 侧测着 200，界面里一直"读不了"）。
@@ -364,7 +441,8 @@ module.exports = {
             ? path.normalize(segs[0] + path.sep + segs.slice(1).join(path.sep))
             : path.normalize(path.sep + segs.join(path.sep));
 
-        if (!gate(abs)) return fail(403, t('这个路径不在工作区里，也没被授权'));
+        const permitted = gate(abs);
+        if (!permitted) return fail(403, t('这个路径不在工作区里，也没被授权'));
 
         let st;
         try {
@@ -373,9 +451,34 @@ module.exports = {
           return fail(404, t('找不到这个文件'));
         }
         if (!st.isFile()) return fail(404, t('这是个目录，不是文件'));
+        if (st.nlink > 1) {
+          const privateLink = await isLinkedCacheFile(permitted, st);
+          if (res.destroyed) return;
+          if (privateLink) return fail(403, t('无法读取该文件'));
+        }
 
-        const total = st.size;
-        const type = mimeOf(abs);
+        let thumbnail = null;
+        if (url.searchParams.get('thumb') === '1') {
+          const inside = permitted !== thumbnailRoot && insidePath(thumbnailRoot, permitted);
+          if (res.destroyed) return;
+          if ((canDecode || disk) && inside) {
+            const request = new AbortController();
+            const cancel = () => request.abort();
+            res.once('close', cancel);
+            try { thumbnail = await thumbnails.read(permitted, st, request.signal); }
+            finally { res.removeListener('close', cancel); }
+          }
+          if (res.destroyed) return;
+          if (thumbnails.closed) return res.destroy();
+          if (!thumbnail || gate(abs) !== permitted || !matchesThumbnailVersion(permitted, st)) {
+            // 前端单独回退这张图，缩略图失败时只返回状态。
+            res.writeHead(404, { ...cors, 'cache-control': 'no-store' });
+            return res.end();
+          }
+        }
+
+        const total = thumbnail ? thumbnail.length : st.size;
+        const type = thumbnail ? 'image/webp' : mimeOf(abs);
         const head = {
           ...cors,
           'content-type': type,
@@ -404,6 +507,7 @@ module.exports = {
             res.end();
             return;
           }
+          if (thumbnail) end = Math.min(end, total - 1);
           partial = true;
         }
 
@@ -417,6 +521,7 @@ module.exports = {
           return;
         }
 
+        if (thumbnail) return res.end(partial ? thumbnail.subarray(start, end + 1) : thumbnail);
         const stream = fs.createReadStream(abs, partial ? { start, end } : undefined);
         stream.on('error', () => {
           try {
@@ -432,7 +537,7 @@ module.exports = {
       }
     }
 
-    const s = http.createServer((req, res) => serve(req, res));
+    const s = http.createServer((req, res) => serve(req, res).catch((error) => res.destroy(error)));
     s.on('error', (e) => {
       api.log(`文件预览服务起不来：${(e && e.message) || e}`);
       server = null;
@@ -624,6 +729,8 @@ module.exports = {
   },
 
   dispose() {
+    thumbnailReader?.close();
+    thumbnailReader = null;
     if (timer) {
       clearInterval(timer);
       timer = null;

@@ -39,9 +39,72 @@ function show(p) {
   return `${p.name}${p.enabled ? '' : '［已停用］'} —— ${p.description || '（没写说明）'}\n${lines.join('\n')}`;
 }
 
+/** 展开一个插件的完整契约：面板 / 工具 / 参数 / 状态与命令文件 */
+function detail(s, withTools) {
+  const out = [];
+  out.push(`# ${s.name}${s.enabled ? '' : '［已停用］'}`);
+  if (s.description) out.push(s.description);
+  out.push(`位置：${s.dir}（${s.source}）`);
+
+  if (s.panel) {
+    const p = s.panel;
+    out.push(
+      `\n## 面板\nkind: ${p.kind}` +
+        (p.aliases && p.aliases.length ? `（旧名 ${p.aliases.join(' / ')} 也认）` : '') +
+        `\nbody: ${p.body || 'messages'}${p.floatBare ? '；floatBare（浮起来只有实心件吃鼠标）' : ''}` +
+        (p.keepAlive ? '；keepAlive（切走不卸载）' : '')
+    );
+  } else {
+    out.push('\n## 面板\n（没有自带面板，纯后台插件）');
+  }
+
+  out.push(`\n## 工具（${s.tools.length}）`);
+  if (!s.tools.length) out.push('（没有注册工具）');
+  for (const t2 of s.tools) {
+    const tag = [
+      t2.kits && t2.kits.length ? `套件 ${t2.kits.join(',')}` : '',
+      t2.level ? `level ${t2.level}` : '',
+      t2.scope && t2.scope.length ? `只在 ${t2.scope.join('/')} 面板` : '',
+    ].filter(Boolean);
+    out.push(`· ${t2.name}${tag.length ? `［${tag.join('；')}］` : ''}\n  ${t2.description || '（没写说明）'}`);
+  }
+  if (withTools) out.push('（参数表要看完整签名，读 addTool 的 parameters —— 这里不重复一遍省空间）');
+
+  out.push(`\n## 可调参数（${s.params.length}）`);
+  if (!s.params.length) out.push('（不声明参数 —— 不能通过 plugin_params 改它）');
+  for (const d of s.params) {
+    const cur = s.values[d.key];
+    const range = d.type === 'number' ? ` ${d.min ?? '-∞'}–${d.max ?? '∞'}` : '';
+    out.push(`· ${d.key} = ${fmt(cur)}（${d.type}${range}）— ${d.label}${d.hint ? `：${d.hint}` : ''}`);
+  }
+
+  const pr = s.protocol;
+  if (!pr) {
+    out.push(
+      '\n## 接口契约\n（这个插件还没声明 protocol —— 状态/命令文件只能去读它的 index.js；' +
+        '给它补一份是值得的，见 docs/plugin-spec.md §3-8）'
+    );
+    return out.join('\n');
+  }
+  if (pr.summary) out.push(`\n## 接口契约\n${pr.summary}`);
+  else out.push('\n## 接口契约');
+  if (pr.state) out.push(`状态文件（插件写、面板读）：${pr.state}`);
+  if (pr.cmd) out.push(`命令文件（面板写、插件读）：${pr.cmd}（每条命令必须带 panelId + 递增 seq）`);
+  if (pr.commands) {
+    out.push('认这些命令：');
+    for (const [c, a] of Object.entries(pr.commands)) {
+      const args = Object.entries(a || {});
+      out.push(`· ${c}${args.length ? `（${args.map(([k, v]) => `${k}: ${v}`).join('，')}）` : '（无参数）'}`);
+    }
+  }
+  if (pr.fields && pr.fields.length) out.push(`状态里的字段：\n${pr.fields.map((f) => `· ${f}`).join('\n')}`);
+  if (pr.notes && pr.notes.length) out.push(`注意：\n${pr.notes.map((f) => `· ${f}`).join('\n')}`);
+  return out.join('\n');
+}
+
 module.exports = {
   name: 'plugin-kit',
-  description: t('给助手上一个 plugin_params 工具：看 / 改各个插件的可调参数'),
+  description: t('给助手上两个工具：plugin_params 看/改插件参数，plugin_spec 看插件的接口契约'),
 
   setup(api) {
     api.addTool(
@@ -98,5 +161,64 @@ module.exports = {
     );
 
     api.log(t('就绪：plugin_params 工具（看 / 改插件参数）'));
+
+    /**
+     * 第二个工具：**看插件的接口契约**。
+     *
+     * 为什么和 plugin_params 分开而不是塞进同一个：一个是「改值」，一个是「看形状」。
+     * 合成一个的话，"我只想知道 git 面板能发什么命令"也会被带着看一遍所有参数。
+     *
+     * 为什么是"按需取"而不是写进系统提示：几十个插件的契约按轮计价，
+     * 还会把稳定前缀打掉（缓存全废）。所以这里只给**清单**，要细节再取一份。
+     */
+    api.addTool(
+      {
+        name: 'plugin_spec', kits: ['ui'], level: 'read',
+        description:
+          t('看插件的接口契约：它有什么工具、接受哪些命令、状态/命令文件长什么样、参数什么形状。') +
+          t('不给 name 就是清单（一行一个插件）；给了 name 就展开那一个的全部细节。') +
+          t('要操作或改造某个插件、又不知道它的接口时用它，别去翻 index.js。'),
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: t('插件名，如 git / pomodoro / comfyui；不填 = 列清单') },
+            tools: { type: 'boolean', description: t('展开时要不要带上每个工具的参数表（默认不带，省空间）') },
+          },
+        },
+        level: 'read',
+      },
+      (args) => {
+        const specs = typeof api.pluginSpecs === 'function' ? api.pluginSpecs() : [];
+        if (!specs.length) return t('没有装载任何插件。');
+
+        const want = String((args && args.name) || '').trim();
+        if (!want) {
+          const lines = specs
+            .filter((s) => s.enabled)
+            .map((s) => {
+              const bits = [];
+              if (s.panel) bits.push(`面板 ${s.panel.kind}`);
+              if (s.tools.length) bits.push(`工具 ${s.tools.map((t2) => t2.name).join('/')}`);
+              if (s.protocol && s.protocol.commands) bits.push(`命令 ${Object.keys(s.protocol.commands).join('/')}`);
+              if (s.params.length) bits.push(`${s.params.length} 个参数`);
+              if (s.protocol) bits.push('有契约');
+              return `· ${s.name} —— ${s.description || '（没写说明）'}${bits.length ? `\n    ${bits.join('；')}` : ''}`;
+            });
+          return (
+            `已装载插件（${lines.length} 个）：\n\n${lines.join('\n')}\n\n` +
+            t('要看某一个的完整契约：plugin_spec({ name: "git" })。')
+          );
+        }
+
+        const s = specs.find((x) => x.name === want) || specs.find((x) => x.name.toLowerCase() === want.toLowerCase());
+        if (!s) {
+          return `没有这个插件：${want}\n已装载：${specs.filter((x) => x.enabled).map((x) => x.name).join('、')}`;
+        }
+
+        return detail(s, Boolean(args && args.tools));
+      },
+    );
+
+    api.log(t('就绪：plugin_spec 工具（看插件接口契约）'));
   },
 };

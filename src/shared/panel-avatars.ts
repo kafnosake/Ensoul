@@ -53,7 +53,7 @@ const KIND_FAMILY: Record<string, PanelAvatarFamily> = {
   'prompt-manager': 'prompt',
   billing: 'billing',
   'usage-meter': 'billing',
-  browser: 'chat',
+  browser: 'research',
   eschat: 'chat',
   files: 'file',
   file: 'file',
@@ -61,13 +61,11 @@ const KIND_FAMILY: Record<string, PanelAvatarFamily> = {
   git: 'file',
   history: 'file',
   histconv: 'file',
-  pomodoro: 'time',
   todo: 'time',
   jobs: 'monitor',
   'task-monitor': 'monitor',
   'loop-guard': 'monitor',
   web: 'research',
-  mcp: 'research',
 };
 
 /**

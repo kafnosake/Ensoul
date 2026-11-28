@@ -616,73 +616,31 @@
 /* ------------------------------------------------------------ 右：总提示词 */
 
 /* 分段编辑 + 合成预览都挤在这一栏，所以封顶窄一点，给中间角色卡留地方 */
-.dp-prompt {
-  flex: 0 0 340px;
-  max-width: 340px;
-  min-width: 260px;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 10px 12px 18px;
-  border-left: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  background: color-mix(in srgb, var(--panel-2) 50%, transparent);
+.dp-add-person { margin-inline-start: auto; }
+.dp { container-type: inline-size; }
+.dp-create { display: grid; gap: 18px; width: min(100%, 520px); }
+.dp-create h2 { margin: 4px 0 0; font-size: 18px; }
+.dp-create fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 13px; }
+.dp-create fieldset > label { display: grid; gap: 5px; font-weight: 550; }
+.dp-create :is(input[type=text], select, textarea) {
+  box-sizing: border-box; width: 100%; padding: 7px 9px; font: inherit; font-weight: normal;
+  color: var(--text); background: var(--card-2); border: 1px solid var(--line); border-radius: 6px;
+}
+.dp-create textarea { min-height: 76px; resize: vertical; }
+.dp-fold { padding: 9px 0; border-top: 1px solid var(--line); }
+.dp-fold summary { cursor: pointer; color: var(--text); font-weight: 550; }
+.dp-fold[open] > summary { margin-bottom: 10px; }
+.dp-fold .dp-field + .dp-field { margin-top: 9px; }
+.dp-create .dp-kit { display: block; padding: 3px 0; }
+.dp-rules { margin: 0 0 12px; }
+.dp-rules dt { margin: 10px 0 3px; color: var(--muted); }
+.dp-rules dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container (max-width: 560px) {
+  .dp-body { flex-direction: column; }
+  .dp-tree { width: auto; flex: 0 1 auto; max-height: 26%; border-right: 0; border-bottom: 1px solid var(--line); }
+  .dp-card { flex: 1 1 0; }
 }
 
-.dp-pt-head {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.dp-pt-sec {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.dp-pt-sec.grow {
-  flex: 1 1 auto;
-  min-height: 120px;
-}
-
-.dp-pt-label {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--faint);
-}
-
-.dp-pt-count {
-  margin-left: auto;
-  font-size: 10.5px;
-  color: var(--faint);
-}
-
-.dp-pt-area {
-  width: 100%;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--card-2);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  line-height: 1.55;
-  resize: vertical;
-}
-
-.dp-pt-area:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
-.dp-pt-area:disabled {
-  opacity: 0.5;
-}
-
-/* 合成结果：只读、等宽一点，长得像"最终那份文件" */
 .dp-pt-prev {
   flex: 1 1 auto;
   min-height: 100px;

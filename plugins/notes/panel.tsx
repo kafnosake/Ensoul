@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { PanelFaceProps } from '../../src/shared/types';
+import { outsideClickClose } from '../../src/renderer/ui/popover';
 import { NOTE_PREFIX, hasNotePrefix } from '../../src/shared/note-prefix';
+import { noteAction } from '../../src/renderer/core/note-dispatch';
 
 /** 派单命令队列 —— 跟 SidebarMonitor 走的是同一条（消费方 plugins/dispatch/index.js 的 openPanel） */
 const CMD_FILE = '.ensoul/state/dispatch.cmd.json';
@@ -24,6 +26,9 @@ export interface MemoPin {
   };
   targetDue?: number;
   targetSent?: boolean;
+  targetRequestId?: string;
+  targetTaskId?: string;
+  targetError?: string;
   /**
    * 「已完成」章 —— 员工干完活之后由插件盖上来的，**盖在原卡上，不另立新卡**。
    *
@@ -52,7 +57,6 @@ export interface MemoPin {
 const MEMO_DIR = '.ensoul/state/memo';
 /** 老版本所有面板共用一份，第一次打开时把里面那几条搬进新位置 */
 const LEGACY_MEMO = '.ensoul/state/notes.memo.json';
-const CANVAS_FILE = '.ensoul/state/canvas.json';
 
 /** 面板 id 变文件名 —— 跟插件那边（plugins/notes/index.js）那条规则必须一模一样 */
 function memoFileOf(panelId: string): string {
@@ -374,58 +378,42 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
     loadPins();
     const interval = setInterval(loadPins, 1500);
 
-    const onWindowClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (!target.closest('.note-ring-popover') && !target.closest('.note-clock-btn')) {
-        setActiveRing(null);
-      }
-    };
+    /**
+     * 点别处收掉那个圆环（判据见核心 ui/popover.tsx 的 outsideClickClose）。
+     * 只听 pointerdown 是不行的 —— 用户在圆环里拖选文字、松手落在卡片外，
+     * 浏览器会在卡片外补一个 click，圆环当场就关，刚选的那段也没了。
+     * 那一串是从圆环里按下去的，就不算"点了别处"。
+     */
+    const off = outsideClickClose(
+      () => [document.querySelector('.note-ring-popover'), document.querySelector('.note-clock-btn')],
+      () => setActiveRing(null),
+    );
 
-    window.addEventListener('click', onWindowClick);
     return () => {
       clearInterval(interval);
-      window.removeEventListener('click', onWindowClick);
+      off();
     };
   }, [memoFile]);
 
   useEffect(() => {
     if (editingId && editInputRef.current) {
-      editInputRef.current.focus();
-      editInputRef.current.select();
+      const el = editInputRef.current;
+      el.focus();
+      el.select();
+      el.style.height = 'auto';
+      el.style.height = `${Math.max(36, el.scrollHeight)}px`;
     }
   }, [editingId]);
 
-  /**
-   * 写盘前**先跟磁盘核对一次**。
-   *
-   * 白板这份文件有两个写者：这里的面板（用户增删挪）和主进程那边的插件
-   * （员工交回执时自动钉一张）。两边各拿各的内存快照整份写回，谁后写谁赢 ——
-   * 插件刚钉的那张，会被面板下一次保存直接抹掉（用户在板上根本看不到它）。
-   * 所以写之前把磁盘上"我不认识的"那些并进来，一个都不丢。
-   */
-  const mergeWithDisk = async (list: MemoPin[]): Promise<MemoPin[]> => {
-    if (!memoFile) return list;
+  const updateBoard = async (action: 'cancel' | 'edit', payload: object) => {
     try {
-      const raw = await fs.read(memoFile);
-      const parsed = raw ? JSON.parse(raw) : null;
-      if (!Array.isArray(parsed)) return list;
-      const ids = new Set(list.map((p) => p.id));
-      const extra = parsed.filter((p) => p && p.id && !ids.has(p.id));
-      return extra.length ? [...list, ...extra] : list;
-    } catch {
-      return list;
+      await noteAction(action, { boardId: panel.id, ...payload });
+      await loadPins();
+      return true;
+    } catch (error) {
+      console.warn('[NotesPanel] 便签操作失败:', error);
+      return false;
     }
-  };
-
-  const savePins = async (newPins: MemoPin[], isDelete = false) => {
-    // 只有在非删除（如新增、编辑、改时间）时才与磁盘未知卡片合并；
-    // 删除操作必须遵从用户的显式删除意图，绝不能把刚删掉的卡当作“磁盘新卡”复活回来！
-    const finalPins = isDelete ? newPins : await mergeWithDisk(newPins);
-    setPins(finalPins);
-    if (!memoFile) return;
-    try {
-      await fs.write(memoFile, JSON.stringify(finalPins.map(p => ({ ...p, isNew: false })), null, 2));
-    } catch {}
   };
 
   const createPin = async (initialText: string = '') => {
@@ -440,8 +428,7 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
       delayMin: 0,
     };
 
-    const nextPins = [...pins, newPin];
-    await savePins(nextPins, false);
+    if (!await updateBoard('edit', { noteId: newPin.id, pin: newPin })) return;
     setEditingId(newPin.id);
 
     requestAnimationFrame(() => {
@@ -449,37 +436,6 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
         boardRef.current.scrollTop = boardRef.current.scrollHeight;
       }
     });
-
-    try {
-      let canvasDoc: any = { panels: {} };
-      try {
-        const raw = await fs.read(CANVAS_FILE);
-        canvasDoc = JSON.parse(raw) || { panels: {} };
-      } catch {}
-
-      if (!canvasDoc.panels) canvasDoc.panels = {};
-      const targetPanelId = Object.keys(canvasDoc.panels)[0] || 'default';
-      if (!canvasDoc.panels[targetPanelId]) {
-        canvasDoc.panels[targetPanelId] = { elements: [] };
-      }
-      if (!Array.isArray(canvasDoc.panels[targetPanelId].elements)) {
-        canvasDoc.panels[targetPanelId].elements = [];
-      }
-
-      const existingCount = canvasDoc.panels[targetPanelId].elements.length;
-      canvasDoc.panels[targetPanelId].elements.push({
-        id: 'canvas_' + newPin.id,
-        type: 'note',
-        text: newPin.text,
-        x: 60 + (existingCount % 6) * 150,
-        y: 60 + Math.floor(existingCount / 6) * 130,
-        width: 130,
-        height: 100,
-        color: newPin.color,
-      });
-
-      await fs.write(CANVAS_FILE, JSON.stringify(canvasDoc, null, 2));
-    } catch (e) {}
   };
 
   const handleBoardDoubleClick = (e: React.MouseEvent) => {
@@ -523,7 +479,7 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
       e.stopPropagation();
       e.preventDefault();
     }
-    savePins(pins.filter(p => p.id !== id), true);
+    void updateBoard('edit', { noteId: id, remove: true });
     if (activeRing?.pin.id === id) setActiveRing(null);
     if (editingId === id) setEditingId(null);
   };
@@ -541,8 +497,7 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
     if (!trimmed) {
       handleDelete(id);
     } else {
-      const nextPins = pins.map(p => p.id === id ? { ...p, text: trimmed } : p);
-      savePins(nextPins);
+      void updateBoard('edit', { noteId: id, text: trimmed });
     }
     setEditingId(null);
   };
@@ -561,8 +516,7 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
   };
 
   const updatePinDelay = (id: string, delayMin: number) => {
-    const updated = pins.map(p => p.id === id ? { ...p, delayMin } : p);
-    savePins(updated);
+    void updateBoard('edit', { noteId: id, delayMin });
   };
 
   return (
@@ -606,27 +560,13 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
                 }}
                 draggable={!isEditing}
                 onDragStart={(e) => {
-                  // 正文只留前缀 + 原话（用户明确要求别的东西不许影响视线）；
-                  // 来源白板、甲方是谁写进投递账本，员工看不到、回执时才用得上
-                  const outgoing = hasNotePrefix(pin.text)
-                    ? pin.text
-                    : `${NOTE_PREFIX}\n${pin.text}`;
-
-                  // 又派出去一次 = 这活儿重新开始了：旧章当场撤掉。
-                  // 留着章会变成"已完成"的卡还在干活，比没有章更骗人。
-                  if (pin.done) {
-                    savePins(pins.map(p => (p.id === pin.id ? { ...p, done: undefined } : p)));
-                  }
+                  const outgoing = hasNotePrefix(pin.text) ? pin.text : `${NOTE_PREFIX}\n${pin.text}`;
 
                   const payload = {
                     text: outgoing,
-                    rawText: pin.text,
                     delayMin: pin.delayMin || 0,
-                    delayMs: (pin.delayMin || 0) * 60 * 1000,
                     noteId: pin.id,
-                    memoFile,
                     boardId: panel.id,
-                    from: panel.title || '便利贴',
                   };
 
                   e.dataTransfer.setData('text/plain', outgoing);
@@ -689,11 +629,16 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
                     ref={editInputRef}
                     className="note-pin-edit-area"
                     defaultValue={pin.text}
-                    rows={2}
+                    rows={1}
                     spellCheck={false}
                     onClick={(e) => e.stopPropagation()}
                     onDoubleClick={(e) => e.stopPropagation()}
                     onMouseDown={(e) => e.stopPropagation()}
+                    onInput={(e) => {
+                      const target = e.currentTarget;
+                      target.style.height = 'auto';
+                      target.style.height = `${Math.max(36, target.scrollHeight)}px`;
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
@@ -730,7 +675,7 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
                   {pin.targetEmp && (
                     <div
                       className={`note-target-emp ${pin.targetSent ? 'is-sent' : ''}`}
-                      title={`${pin.targetSent ? t('已发送给') : t('定时派单给')}：${pin.targetEmp.name}`}
+                      title={pin.targetError || `${pin.targetSent ? t(pin.targetTaskId ? '已登记派单给' : '已发送给') : t('定时派单给')}：${pin.targetEmp.name}`}
                     >
                       <div
                         className="note-emp-avatar"
@@ -744,29 +689,14 @@ export default function NotesPanel({ panel, fs }: PanelFaceProps) {
                       </div>
                       <span className="note-emp-name">{pin.targetEmp.name}</span>
                       {pin.targetSent ? (
-                        <span className="note-emp-check" title={t('已成功送达')}>✓</span>
+                        <span className="note-emp-check" title={t(pin.targetTaskId ? '已登记派单' : '已成功送达')}>✓</span>
                       ) : (
                         <button
                           className="note-emp-cancel"
                           title={t('取消定时派单')}
-                          onClick={async (e) => {
+                          onClick={(e) => {
                             e.stopPropagation();
-                            // 从定时账里删去这个任务
-                            try {
-                              const sRaw = await fs.read('.ensoul/state/notes.timers.json');
-                              const sDoc = JSON.parse(sRaw);
-                              if (Array.isArray(sDoc?.tasks)) {
-                                sDoc.tasks = sDoc.tasks.filter((t: any) => t.noteId !== pin.id);
-                                await fs.write('.ensoul/state/notes.timers.json', JSON.stringify(sDoc, null, 2));
-                              }
-                            } catch {}
-                            // 更新便签移除 targetEmp
-                            const updated = pins.map((p) =>
-                              p.id === pin.id
-                                ? { ...p, targetEmp: undefined, targetDue: undefined, targetSent: undefined }
-                                : p
-                            );
-                            savePins(updated);
+                            void updateBoard('cancel', { noteId: pin.id, requestId: pin.targetRequestId });
                           }}
                         >
                           ×

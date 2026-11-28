@@ -111,6 +111,32 @@ test('已结束的经理仍保留父子取消关系，覆盖运行中与排队�
   assert.equal(queue.size, 0);
 });
 
+test('父任务失败时立即取消运行中及待发的后代', () => {
+  const { root, service, queue } = fixture();
+  const parent = service.submit(request(), context()).task;
+  start(service, parent);
+  const child = service.submit(request({ panelId: 'child', requestId: 'child' }),
+    context({ panelId: 'worker', taskId: parent.id, runId: 'worker-run' })).task;
+  const childCtrl = start(service, child, 'child-run');
+  const grandchild = service.submit(request({ panelId: 'grandchild', requestId: 'grandchild' }),
+    context({ panelId: 'child', taskId: child.id, runId: 'child-run' })).task;
+  const unrelated = service.submit(request({ requestId: 'independent' }), context()).task;
+
+  service.finish(parent.id, 'worker-run', { ok: false, error: '模型请求失败' });
+
+  const readStatuses = () => new Map(JSON.parse(fs.readFileSync(journalFile(root), 'utf8')).tasks
+    .map((task) => [task.id, task.status]));
+  const statuses = readStatuses();
+  assert.equal(statuses.get(parent.id), 'failed');
+  assert.equal(statuses.get(child.id), 'cancelling');
+  assert.equal(statuses.get(grandchild.id), 'cancelled');
+  assert.equal(childCtrl.signal.aborted, true);
+  assert.deepEqual([...queue.keys()], [unrelated.id]);
+
+  service.finish(child.id, 'child-run', { ok: true, content: '迟到的成功' });
+  assert.equal(readStatuses().get(child.id), 'cancelled');
+});
+
 test('父任务结束或冒用父 runId 时拒绝新增子任务', () => {
   const { service } = fixture();
   const parent = service.submit(request(), context()).task;
@@ -196,24 +222,53 @@ test('未结束的后代阻止根任务验收；无关面板不可查看或取�
   assert.equal(service.accept(parent.id, 'owner').ok, true);
 });
 
-test('分身立即入队并继承模型与工具，跨轮重试不新建面板', () => {
+test('分身立即入队并继承模型与工具，跨轮重试不新建面板', async () => {
   const { root, service, queue } = fixture();
   let handler, created = 0;
-  require('../plugins/subagent').setup({
+  /*
+   * 假宿主走**同一套兜底**（见 scripts/plugin-test-shim.js 的空实现思路）：
+   * 这里原来是一个裸对象，只写了当年需要的那几个口子。插件后来陆续用上了
+   * `api.addPrompt` 之类（subagent 的 setup 里就会挂一段提示），于是这个用例
+   * 红在 `api.addPrompt is not a function` —— **红的是假宿主没跟上**，不是插件坏了。
+   * 有真行为的仍显式给出，不会被兜底盖掉。
+   */
+  const host = {
     workspace: root, tasks: service, addTool: (_spec, fn) => { handler = fn; },
     createPanel: (partial) => { created++; return { ...partial, id: 'child' }; },
+    // 分身建出来后要挂到发起面板右侧那一栏（sideTabs）—— 宿主会给这两个口子
+    panels: () => [{ id: 'owner', title: '发起人' }],
+    log() {},
     tools: () => [{ name: 'read_file' }, { name: 'subagent_run' }, { name: 'dispatch' }, { name: 'task_status' }],
-    patchPanel: (_id, patch) => assert.deepEqual(patch.tools, ['read_file', 'task_status']),
+    patchPanel: (_id, patch) => { if (patch.tools) assert.deepEqual(patch.tools, ['read_file', 'task_status']); },
     modelPick: () => 'provider::model', setModel: (_id, pick) => assert.equal(pick, 'provider::model'),
     closePanel() { throw Error('不应关闭已登记面板'); },
+  };
+  const hostProxy = new Proxy(host, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      if (typeof prop !== 'string') return undefined;
+      if (prop === 'codeRoot') return '';
+      /*
+       * `state` / `sessionState` 是**对象**，不是函数 —— 兜底返回 `() => {}` 会让
+       * `api.state.load()` 变成 "api.state.load is not a function"。
+       * 这两个必须显式给形状：load 给空、save 假装成功。
+       */
+      if (prop === 'state' || prop === 'sessionState') {
+        return { load: () => null, save: () => true };
+      }
+      if (prop === 'workspace') return root;
+      return () => {};
+    },
   });
+  require('../plugins/subagent').setup(hostProxy);
   const args = { title: '分身', task: '具体任务', requestId: 'stable' };
-  const result = JSON.parse(handler(args, context()));
+  // `spawn` 是 async（plugins/subagent/index.js:316），所以 handler 返回 Promise —— 必须 await
+  const result = JSON.parse(await handler(args, context()));
   assert.equal(result.status, 'queued'); assert.equal(created, 1); assert.equal(queue.size, 1);
   queue.clear();
-  const again = JSON.parse(handler(args, context({ runId: 'new-run' })));
+  const again = JSON.parse(await handler(args, context({ runId: 'new-run' })));
   assert.equal(again.taskId, result.taskId); assert.equal(created, 1); assert.equal(queue.size, 1);
-  assert.equal(JSON.parse(handler({ ...args, task: '其他任务' }, context())).ok, false);
+  assert.equal(JSON.parse(await handler({ ...args, task: '其他任务' }, context())).ok, false);
 });
 
 test('真实派单插件：忙时入队、令牌去重、交付不串单、撤单取消执行', async () => {
@@ -227,12 +282,48 @@ test('真实派单插件：忙时入队、令牌去重、交付不串单、撤�
   const panels = [{ id: 'owner', title: '发起人' }, { id: 'mgr', title: '经理' }, { id: 'emp', title: '开发员' }];
   const handlers = new Map(), prompts = [];
   let images = 0;
+  /*
+   * 公共桩 + 本测试特有的覆盖（2026-11-20）。
+   *
+   * `check-plugin-api-contract.js` 逐条点名这里缺 `setModel` / `activatePanel` /
+   * `showPanel` / `send` —— dispatch 全都用到了（派单要建面板、要换模型、要发话）。
+   * 原来手搓的对象只是**当时恰好跑通**，插件后来加了口子它就跟不上；
+   * 而跟不上时表现是 `api.xxx is not a function`，看不出是测试的锅。
+   *
+   * 用公共工厂之后，PluginHost 里有的它都有（按真源给全），本测试要断言的部分
+   * （handlers / prompts / panels / service）仍显式覆盖。
+   */
+  const { pluginApiStub } = require('./plugin-test-shim');
+  const stub = pluginApiStub({ workspace: root, dataPath, tasks: service, panels: () => panels });
   const api = {
-    workspace: root, dataPath, tasks: service, panels: () => panels, log() {},
-    addTool: (spec, fn) => handlers.set(spec.name, fn), addPrompt: (fn) => prompts.push(fn),
-    onAfterTool() {}, addCommand() {}, addSettingsSection() {},
-    patchPanel: (id, patch) => Object.assign(panels.find((p) => p.id === id), patch),
-    models: () => [], live: { image() { images++; } },
+    ...stub,
+    allPluginTools: () => [
+      { name: 'dispatch', kits: ['router'] },
+      { name: 'task_status', kits: ['router'] },
+      { name: 'subagent_run', kits: ['router'] },
+      { name: 'read_file', kits: ['dev', 'router'] },
+      { name: 'write_file', kits: ['dev'] },
+    ],
+    // 这几项要**被本测试观察**，所以钉成自己的实现（不能用公共桩那份只记不用的）
+    addTool: (spec, fn) => { handlers.set(spec.name, fn); stub.tools.set(spec.name, fn); },
+    addPrompt: (fn) => prompts.push(fn),
+    /*
+     * `patchPanel` 要**容得下"不认识的 id"**（2026-11-22 修）。
+     *
+     * 派单改成一枚一次性地下工位之后（见 plugins/dispatch 的 spawnStation），
+     * 工位 id 是 `api.createPanel` 现给的（`stub-panel-1`），不在本文那三块 fixture 面板里。
+     * 原来这里写的是 `Object.assign(panels.find(...), patch)` —— find 落空就
+     * `Object.assign(undefined, …)` 抛 TypeError，而 spawnStation 把异常包成
+     * 「「开发员」的工位开不出来」，测试就红在一句与真因无关的话上。
+     * 打补丁打到不存在的面板本来就该是**无害的空操作**（真宿主也是这么做的）。
+     */
+    patchPanel: (id, patch) => {
+      const hit = panels.find((p) => p.id === id);
+      if (hit) Object.assign(hit, patch);
+      return hit || null;
+    },
+    models: () => [],
+    live: { image() { images++; } },
   };
   let commandSeq = Date.now() * 1000;
   const command = async (cmd, token, done) => {
@@ -247,15 +338,28 @@ test('真实派单插件：忙时入队、令牌去重、交付不串单、撤�
     const first = JSON.parse(await dispatch({ emp: '开发员', task: '制作文件', requestId: 'stable' }, context()));
     const inboxFile = dataPath('.ensoul/state/dispatch.inbox.json');
     const readInbox = () => JSON.parse(fs.readFileSync(inboxFile)).entries;
+    /*
+     * 承办人现在是一枚**一次性的地下工位**（plugins/dispatch 的 spawnStation，2026-11-21 重构），
+     * 不再是那块常驻工作面 `emp`。所以 holder 断言改成"落到了某个真面板上"，
+     * 并把工位 id 取出来给后面的上下文用 —— 断言的是同一件事（令牌记在承办人名下），
+     * 只是承办人的 id 现在由 createPanel 现给。
+     */
+    const station = readInbox()[0].holder;
+    assert.ok(station && station !== 'owner', `令牌该记在承办人工位名下，实际是 ${JSON.stringify(station)}`);
     const gap = readInbox(); gap[0].holder = ''; gap[0].taskId = '';
     put('.ensoul/state/dispatch.inbox.json', { entries: gap });
     plugin.dispose(); plugin.setup(api);
-    assert.equal(readInbox()[0].holder, 'emp'); assert.equal(readInbox()[0].taskId, first.taskId);
+    assert.equal(readInbox()[0].holder, station); assert.equal(readInbox()[0].taskId, first.taskId);
     const again = JSON.parse(await dispatch({ emp: '开发员', task: '制作文件', requestId: 'stable' }, context({ runId: 'another' })));
     assert.equal(first.status, 'queued'); assert.equal(first.taskId, again.taskId); assert.equal(queue.size, 1);
     await assert.rejects(dispatch({ emp: '经理', task: '变更任务', requestId: 'stable' }, context()), /另一份派单/);
     const second = JSON.parse(await dispatch({ emp: '开发员', task: '另一任务', requestId: 'other' }, context()));
-    const workerContext = context({ panelId: 'emp', taskId: first.taskId, runId: 'work' });
+    /*
+     * 承办面板按**任务账上记着的**那块取：一人一枚一次性工位之后，同一件活重试会换工位，
+     * 任务的 panelId 也跟着转挂（见 task-service 的 submit）。写死 'emp' 会跟任务对不上。
+     */
+    const workerPanel = service.get(first.taskId).panelId;
+    const workerContext = context({ panelId: workerPanel, taskId: first.taskId, runId: 'work' });
     const ctrl = start(service, { id: first.taskId }, 'work');
     const prompt = prompts.map((fn) => fn(workerContext)).join('\n');
     assert.ok(prompt.includes(first.token)); assert.ok(!prompt.includes(second.token));
@@ -288,7 +392,14 @@ test('真实派单插件：忙时入队、令牌去重、交付不串单、撤�
     const manager1 = JSON.parse(await dispatch({ emp: '经理', task: '第一件经理任务', requestId: 'mgr1' }, context()));
     const manager2 = JSON.parse(await dispatch({ emp: '经理', task: '第二件经理任务', requestId: 'mgr2' }, context()));
     start(service, { id: manager1.taskId }, 'manager-run');
-    const managerContext = context({ panelId: 'mgr', taskId: manager1.taskId, runId: 'manager-run' });
+    /*
+     * 经理的上下文也要用**他这单真正落在的那块面板**（service 账上的 panelId）。
+     * 一人一枚一次性工位之后，派给"经理"开的是经理自己的工位，不是那块叫 mgr 的常驻面板 ——
+     * 写死 'mgr' 会让他手上那条令牌认不出来（issueToken 按 fromPanel + taskId 找 carry），
+     * 结果转发时另起一条新令牌，跟"同一令牌交下去"的规矩对不上。
+     */
+    const managerPanel = service.get(manager1.taskId).panelId;
+    const managerContext = context({ panelId: managerPanel, taskId: manager1.taskId, runId: 'manager-run' });
     const forwarded = JSON.parse(await dispatch({ emp: '开发员', task: '第一件员工任务' }, managerContext));
     assert.equal(forwarded.token, manager1.token); assert.notEqual(forwarded.token, manager2.token);
     assert.equal(service.get(forwarded.taskId).parentTaskId, manager1.taskId);

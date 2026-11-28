@@ -1,0 +1,27 @@
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const ipcMain = new EventEmitter();
+let point = { x: 150, y: 150 }, nativeMoves = 0, commits = 0;
+let bounds = { x: 100, y: 100, width: 360, height: 260 };
+const win = { isDestroyed: () => false, webContents: { getURL: () => 'file:///index.html?mode=widget&panel=p1' }, getBounds: () => ({ ...bounds }), setBounds: patch => { bounds = { ...bounds, ...patch }; nativeMoves++; } };
+const electron = { ipcMain, screen: { getCursorScreenPoint: () => point }, BrowserWindow: { fromWebContents: sender => sender.id === 1 ? win : null } };
+const sandbox = { module: { exports: {} }, require: () => electron, URL, Map, t: s => s };
+vm.runInNewContext(fs.readFileSync(__dirname + '/drag.js', 'utf8'), sandbox);
+const dispose = sandbox.module.exports({ widgetPanels: () => [{ panelId: 'p1', box: { card: true } }], moveWidgetPanel: (id, box) => { assert.equal(id, 'p1'); assert.deepEqual(box, bounds); commits++; }, log: s => { throw Error(s); } });
+const event = { sender: { id: 1 } };
+ipcMain.emit('float:dragBegin', event);
+for (let i = 0; i < 1000; i++) ipcMain.emit('float:dragMove', event);
+ipcMain.emit('float:dragEnd', event);
+assert.equal(nativeMoves, 0); assert.equal(commits, 0, 'plain clicks must not save or refresh');
+ipcMain.emit('float:dragBegin', event);
+for (let i = 1; i <= 60; i++) { point = { x: 150 + i, y: 150 + i }; ipcMain.emit('float:dragMove', event); }
+assert.equal(nativeMoves, 60); assert.equal(commits, 0, 'drag frames must not publish workspace changes');
+ipcMain.emit('float:dragEnd', event);
+assert.equal(commits, 1); assert.equal(bounds.x, 160); assert.equal(bounds.width, 360);
+ipcMain.emit('float:dragEnd', event); assert.equal(commits, 1);
+ipcMain.emit('float:dragBegin', { sender: { id: 2 } });
+dispose();
+assert.equal(ipcMain.listenerCount('float:dragMove'), 0);
+console.log('PASS: 1,000 stationary ticks = 0 native moves/commits; 60 drag frames = 60 native moves + 1 final commit; sender isolation and disposal');

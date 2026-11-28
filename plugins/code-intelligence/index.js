@@ -405,7 +405,7 @@ module.exports = {
     api.addTool({
       name: 'symbol_find',
       level: 'read',
-      kits: ['dev', 'review'],
+      kits: ['dev'],
       description: t('精准查找代码符号（函数、类、接口、类型定义、变量）。返回定义所在文件与行号，过滤普通文本引用，避免全盘盲目搜索。'),
       parameters: {
         type: 'object',
@@ -473,7 +473,7 @@ module.exports = {
     api.addTool({
       name: 'review_changes',
       level: 'read',
-      kits: ['dev', 'review'],
+      kits: ['dev'],
       description: t('检查 Git 变更与未跟踪文件中的调试语句和候选隐患。输出启发式线索，不替代构建、测试和人工复核。'),
       parameters: {
         type: 'object',
@@ -515,7 +515,7 @@ module.exports = {
     api.addTool({
       name: 'investigation_record',
       level: 'write',
-      kits: ['dev', 'troubleshoot'],
+      kits: ['dev'],
       description: t('按当前面板和任务保存排查假设、结论与排除项；新证据可以更新同一假设。'),
       parameters: {
         type: 'object',
@@ -554,7 +554,7 @@ module.exports = {
     api.addTool({
       name: 'repo_map',
       level: 'read',
-      kits: ['dev', 'nav'],
+      kits: ['dev'],
       description: t('生成高密度、小预算的核心代码骨架地图。提取文件中的核心导出、类与函数签名，控制在 1000~2000 字预算内，避免盲目遍历整目录。'),
       parameters: {
         type: 'object',
@@ -624,7 +624,7 @@ module.exports = {
     api.addTool({
       name: 'ui_text_find',
       level: 'read',
-      kits: ['dev', 'troubleshoot', 'i18n'],
+      kits: ['dev', 'copy'],
       description: t('根据用户在界面、截图或报错中看到的文本（如英文模式下漏翻译的中文、按钮标题、提示文本），精准溯源其在源码组件中的位置，并自动检测该文本是属于硬编码未提取、还是缺少翻译字典、亦或是提取被局部变量遮蔽。'),
       parameters: {
         type: 'object',

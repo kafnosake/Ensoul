@@ -8,7 +8,7 @@ import { store } from './store';
 import { onBeforeRelaunch, relaunchApp } from './daemon';
 import { t } from '../shared/i18n';
 import { BuildCoordinator, buildInput, buildOutput, type BuildTarget } from './project-build';
-import { killProcessTree } from './process-control';
+import { killProcessTree, type KillResult } from './process-control';
 
 /**
  * 项目的运行控制 —— 工作区里那个项目，能被启动、停止、重建、重启，也能看到它的输出。
@@ -64,6 +64,32 @@ function electronExe(): string {
     return path.join(dist, 'Electron.app', 'Contents', 'MacOS', 'Electron');
   }
   return path.join(dist, 'electron'); // linux
+}
+
+/**
+ * 自管理时该用哪个壳去拉下一份自己 —— **品牌壳**，不是裸 electron.exe。
+ *
+ * 为什么非改不可：Windows 上 AUMID 那层身份（通知卡片头那行字、那个图标）是
+ * Electron 44 的 `EnsureShortcut()` 在开始菜单里落一条 `<ProductName>.lnk` 建起来的。
+ * 跑裸 electron.exe，ProductName 就是 "Electron"，于是开始菜单里长出一条挂着
+ * **我们这个 AUMID** 的 `Electron.lnk`；卡片头从此显示 "Electron" + 蓝色原子。
+ * 通知身份和快捷方式规则见 toast-identity.ts。
+ *
+ * 算不出来（stamp 变了但新壳还没打包 / 打包机不在）就退回裸 electron.exe ——
+ * 那是"总比起不来强"，不是"这样对"。
+ */
+function selfShellExe(): string {
+  try {
+    const script = path.join(appDir(), 'scripts', 'brand-runtime.js');
+    if (fs.existsSync(script)) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const exe = require(script).brandedExecutable?.();
+      if (typeof exe === 'string' && exe && fs.existsSync(exe)) return exe;
+    }
+  } catch {
+    /* 掉下去用裸的 */
+  }
+  return electronExe();
 }
 
 /** 探测这个项目该怎么起：优先项目自己的启动脚本，其次 package.json */
@@ -173,11 +199,31 @@ export function needsBuild(): boolean {
     ...['package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.main.json', 'vite.config.ts', 'index.html'].map(stamp)) > out;
 }
 
-/** 跑一条构建命令。返回退出码与完整输出，构建失败时不往下走。 */
+/**
+ * 跑一条构建命令。返回退出码与完整输出，构建失败时不往下走。
+ *
+ * ── 超时后的停止确认 ───────────────────────────────────────────────
+ *
+ * 原来 5 分钟一到就先写一句「构建超过 5 分钟，已停止」，然后才请求终止。问题是：
+ * `killProcessTree` 只是**发出请求**（Windows 上是一条 taskkill），它被系统拒绝或
+ * 拖了几秒才成，界面那句"已停止"就已经先在日志里了 —— 用户按它以为是停了，
+ * 而构建树其实还在跑、还在写 dist。这正是那条建议说的"未确认停止前不能报成功"。
+ *
+ * 现在的次序：到点 → 写「正在停止」→ 终止 → **拿到终止结果、并且子进程真的 close 了**
+ * → 才写结论（成功 / 失败 + 原因）。两条都齐了才算"确实停了"。
+ * `timedOut` 单独记一笔：后面 `close` 拿到非零码时要判它是"超时被杀"还是"自己跑挂了"，
+ * 不然会把一次超时记成"构建报错"。
+ */
 function runBuild(use: string, root: string, fallback = false): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
     push(`$ ${use}`);
     let out = '';
+    /** 这一次是被超时掐掉的吗（判 close 的归因用，见上面那段） */
+    let timedOut = false;
+    /** 子进程是不是已经 close 了 */
+    let closed = false;
+    /** 终止请求的结论 —— 没回来之前不许报"已停止" */
+    let killResult: KillResult | null = null;
     const eat = (b: Buffer | string) => {
       const s = String(b);
       out += s;
@@ -198,27 +244,78 @@ function runBuild(use: string, root: string, fallback = false): Promise<{ ok: bo
       resolve({ ok: false, out: msg });
       return;
     }
-    const timer = setTimeout(() => { eat('\n构建超过 5 分钟，已停止。'); killProcessTree(p); }, 300_000);
+    /** 只 resolve 一次（超时那条路会被两个来源唤醒，见 afterStop） */
+    let done = false;
+    /**
+     * **超时之后：两样都齐了才下结论**（终止有回音 + 子进程 close）。
+     *
+     * 少一样都不许说"已停止"—— 这正是那条建议要的。原因写出来给用户看，
+     * 不是一句含糊的"已停止"：终止被系统拒绝时，构建树可能还在写 dist，
+     * 这时候说停了就是在骗人。
+     */
+    const afterStop = () => {
+      if (done) return;
+      if (!closed || !killResult) return;
+      done = true;
+      const kr = killResult;
+      eat(
+        kr.ok
+          ? '\n构建超过 5 分钟，进程树已确认终止。'
+          : `\n构建超过 5 分钟，终止没确认成功（${kr.reason || '未知原因'}）—— 请手动核对还有没有 npm / node 在跑。`,
+      );
+      resolve({ ok: false, out });
+    };
+    const timer = setTimeout(() => {
+      if (timedOut) return;
+      timedOut = true;
+      eat('\n构建超过 5 分钟，正在停止…');
+      killProcessTree(p, (r) => {
+        killResult = r;
+        afterStop();
+      });
+      /*
+       * **有界等待**：终止请求发出去了、子进程却一直不 close（僵尸孙进程挂着句柄
+       * 是最常见的一种），不能让这一轮构建永远挂在这儿。30 秒后按"未确认"收场，
+       * 并且把"可能还在跑"明写出来 —— 宁可让用户去核对，也不能假报。
+       */
+      setTimeout(() => {
+        if (done) return;
+        done = true;
+        eat('\n终止请求发出 30 秒仍未确认（子进程没有关闭）—— 请手动核对还有没有 npm / node 在跑。');
+        resolve({ ok: false, out });
+      }, 30_000);
+    }, 300_000);
     p.stdout?.on('data', eat);
     p.stderr?.on('data', eat);
     p.on('error', (e) => {
       clearTimeout(timer);
+      if (done) return;
+      done = true;
       push(`构建失败：${e.message}`);
       resolve({ ok: false, out: `${out}\n${e.message}` });
     });
     p.on('close', async (code) => {
       clearTimeout(timer);
+      closed = true;
       push(`（构建结束，退出码 ${code ?? '?'}）`);
+      if (timedOut) {
+        /* 超时那条路：结论交给 afterStop（它还要等 killResult） */
+        afterStop();
+        return;
+      }
+      if (done) return;
       if (code !== 0 && !fallback && process.platform === 'win32' && /Could not determine Node\.js install directory/.test(out)) {
         const node = 'C:\\Program Files\\nodejs\\node.exe';
         const npm = 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js';
         if (fs.existsSync(node) && fs.existsSync(npm)) {
           const command = use.replace(/(^|&&\s*)node /g, `$1"${node}" `)
             .replace(/(^|&&\s*)npm /g, `$1"${node}" "${npm}" `);
+          done = true;
           resolve(await runBuild(command, root, true));
           return;
         }
       }
+      done = true;
       resolve({ ok: code === 0, out });
     });
   });
@@ -230,10 +327,14 @@ function buildAt(root: string, target: BuildTarget): Promise<{ ok: boolean; out:
   const key = path.resolve(root);
   let coordinator = builds.get(key);
   if (!coordinator) {
+    // 自身的 Vite 配置已执行类型门禁；工作区项目仍使用原有构建命令。
+    const rendererCommand = path.relative(appDir(), key) === ''
+      ? 'npm run build:renderer'
+      : 'node scripts/check-types.js && npm run build:renderer';
     coordinator = new BuildCoordinator(
       (target) => buildInput(key, target),
       (target) => buildOutput(key, target),
-      (target) => runBuild(target === 'full' ? 'npm run build' : 'node scripts/check-types.js && npm run build:renderer', key),
+      (target) => runBuild(target === 'full' ? 'npm run build' : rendererCommand, key),
     );
     builds.set(key, coordinator);
   }
@@ -435,9 +536,7 @@ function workspaceHasProject(): boolean {
  * 两条来路 —— 工作区本来就是源码树自己；或者工作区里根本没有能构建的项目，
  * 而进程又是从源码树里跑起来的（这时「重启项目」只可能是在重启这份应用自己）。
  *
- * 少了第二条，就是 2026-10-09 那个「关掉后没重启」：工作区是个空目录，
- * restart 在它里面跑 npm run build 直接 ENOENT，built=false，一声不吭地停在原地 ——
- * 界面上那条确认请求点了也没用，窗口既不关也不换。
+ * 第二种情况下在当前工作区运行构建会报 ENOENT，应以源码根目录为构建目标。
  */
 function selfManaged(): boolean {
   return isSelf() || (runsFromSource() && !workspaceHasProject());
@@ -489,14 +588,19 @@ export type RestartResult = {
  * 路都没了，对话会僵在半句上。所以那一下交给一个脱离的脚本，延迟两秒动手 ——
  * 先把话说完，再换新实例。
  */
-export async function restart(cmd?: string): Promise<RestartResult> {
+export async function restart(cmd?: string, opts?: { force?: boolean }): Promise<RestartResult> {
   if (cmd) setCommand(cmd);
 
   // 只改了界面代码的话，没必要惊动整个应用：重建界面 + 刷新窗口就够了。
   // 主进程改了才必须真重启 —— 它的代码已经在内存里跑着，热替换不了。
   // 注意第二个条件：构建可能已经在 build_project 那一步做完了（那时 mainNeedsBuild()
   // 已经是 false），但内存里跑的还是旧代码 —— 那也必须真重启（见 runningMainIsStale）。
-  if (!mainNeedsBuild() && !runningMainIsStale()) {
+  // force = 用户在界面上亲手点了确认重启。
+  // 上面这条快路原本是为 agent 自动调用准备的（只改了界面，别扰民），但它只看
+  // dist/main 与界面产物，看不见内存里的东西：插件被 require 了两份、旧实例的
+  // 定时器停不掉、模块级缓存里留着旧值 —— 这些只有真换一次进程才清得掉。
+  // 界面确认重启时跳过窗口热刷新，确保实际替换进程。
+  if (!opts?.force && !mainNeedsBuild() && !runningMainIsStale()) {
     const rr = await buildRenderer();
     if (!rr.ok) {
       return { status: status(), built: false, selfRestart: false, reloaded: false, out: rr.out };
@@ -521,9 +625,8 @@ export async function restart(cmd?: string): Promise<RestartResult> {
   if (selfManaged()) {
     // 工作区就是 ensoul 自己 —— 要走的就是当前这个进程。
     //
-    // 这一支以前交给「外部脚本里 taskkill 自己 + start」：它能成的前提是脚本比被杀的进程活得久，
-    // 而 taskkill /T 收掉的正是脚本所依附的那棵 cmd 树 —— 2026-10-03 的「关得掉、起不来」就是这么来的：
-    // 脚本自杀在 taskkill 那一行，start 一次都没跑到。换成 Electron 自带的 relaunch 之后，没有 pid、没有 cmd、没有引号拼接。
+    // taskkill /T 可能连同执行重启命令的脚本一起结束。使用 Electron 的 relaunch
+    // 避免依赖外部脚本完成下一次启动。
     if (relaunchApp()) {
       push(t('（已交给 Electron 自己重启：约半秒后这个窗口关掉，新实例自动接上）'));
       return { status: status(), built: true, selfRestart: true, reloaded: false, out: r.out };
@@ -538,8 +641,13 @@ export async function restart(cmd?: string): Promise<RestartResult> {
   }
 
   // 走到这儿 = relaunch 起不来（极端环境），下面改由外部脚本接手。
+  //
+  // 拉起新实例要用**品牌壳**，不是裸 electron.exe：自管理时这个脚本等于"把这份
+  // 应用重新拉起来"，而用裸 electron.exe 每起一次，Electron 就往开始菜单里写一条
+  // 挂着我们 AUMID 的 `Electron.lnk` —— 通知卡片头从此显示 "Electron"（见
+  // toast-identity.ts 的文件头）。launch() 那条路不用管：它只在非自管理时走。
 
-  const exe = electronExe();
+  const exe = selfManaged() ? selfShellExe() : electronExe();
   const isWin = process.platform === 'win32';
   const target = fs.existsSync(exe)
     ? `"${exe}" "${root}"`

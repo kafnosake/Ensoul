@@ -8,6 +8,8 @@ import { PanelSurface } from './PanelSurface';
 import { panelType, panelTypesRevision, subscribePanelTypes } from './registry';
 import { t } from '../core/i18n';
 import { useFloatUnlock } from './useFloatUnlock';
+import { useFloatMenuHold } from './float-menu-hold';
+import { isFloatLocked } from './float-lock';
 
 /**
  * 悬浮面板 —— 脱离布局、浮在**所属那块区域**上方的便签。
@@ -58,10 +60,19 @@ function place(f: PanelFloat, avail: { w: number; h: number }): Box {
   return { x: Math.round(rx * slackX), y: Math.round(ry * slackY), width, height };
 }
 
-export function FloatPanel({ panel, hostKey }: { panel: Panel; hostKey?: string }) {
+export function FloatPanel({
+  panel,
+  hostKey,
+  onOpenMenu,
+}: {
+  panel: Panel;
+  hostKey?: string;
+  /** 打开**面板管理菜单**（就是标签右键那一个）。锁着的便签上没有任何控件，这是它唯一的入口 */
+  onOpenMenu?: (panelId: string, clientX: number, clientY: number) => void;
+}) {
   const f = panel.float!;
   /** 缺省锁住：只有显式写 false 才算解开（旧数据没有这个字段 = 锁住） */
-  const locked = f.locked !== false;
+  const locked = isFloatLocked(panel);
   /** 锁是挂件自己的字段，跟位置一样存回主进程 */
   const setLocked = (next: boolean) => void api.panel.moveFloat(panel.id, { locked: next });
   const unlockGesture = useFloatUnlock(locked, () => setLocked(false));
@@ -194,6 +205,23 @@ export function FloatPanel({ panel, hostKey }: { panel: Panel; hostKey?: string 
   React.useSyncExternalStore(subscribePanelTypes, panelTypesRevision, panelTypesRevision);
   const bare = panelType(panel.kind)?.floatBare === true;
 
+  /**
+   * 锁着的便签**自己就是一个可聚焦的东西** —— 这是键盘 / 触屏用户唯一的那道门。
+   *
+   * 不这么做的话：锁着的便签上一颗控件都没有（桌面歌词那条规矩），它只是内容，
+   * 于是 Tab 走不到这里、右键要点在空白处、触屏连右键都没有 ——
+   * 「解锁悬浮面板」那条菜单对这批用户根本不存在。
+   *
+   * 开了菜单的位置：键盘用**面板自己这一格的中心**（没有指针坐标可换算）；
+   * 触屏长按用**手指按住的那一点**。两条都交给 `onOpenMenu`，菜单只有一份。
+   */
+  const openMenuCentered = () => {
+    const r = box.current?.getBoundingClientRect();
+    if (!r) return;
+    onOpenMenu?.(panel.id, r.left + r.width / 2, r.top + Math.min(24, r.height / 2));
+  };
+  useFloatMenuHold(box, Boolean(locked && onOpenMenu), (x, y) => onOpenMenu?.(panel.id, x, y));
+
   const grab = (kind: 'move' | 'size') => (e: React.PointerEvent) => {
     // 锁着就没有"拖动"这回事。操纵件本来就没渲染，这儿再挡一道，
     // 免得以后谁把按钮放回锁着的那一支里，悄悄又能拖了
@@ -219,6 +247,25 @@ export function FloatPanel({ panel, hostKey }: { panel: Panel; hostKey?: string 
           : // 还没量到区域：挂在这儿把 ref 接上就行，别先画在 (0,0) 再飞过来
             { display: 'none' }
       }
+      /*
+       * 锁着的时候**只这一格能拿到焦点**（解开了就交给里面那颗锁按钮，别多一个停靠点）：
+       * 键盘用户 Tab 到这儿，按 Shift+F10 / 菜单键（Windows 上还有 Enter）就把面板管理菜单叫出来。
+       * 这一条是"锁定面板没有任何控件"与"Tab 必须能到"之间唯一的让路方式 ——
+       * 不去画边框、不去加常驻按钮。
+       */
+      tabIndex={locked && onOpenMenu ? 0 : -1}
+      aria-label={locked && onOpenMenu ? t('{s}（已锁定：按 Shift+F10 或回车打开面板管理菜单）', { s: panel.title }) : undefined}
+      onKeyDown={(e) => {
+        if (!locked || !onOpenMenu) return;
+        const self = e.target === e.currentTarget;
+        const menuKey = (e.key === 'F10' && e.shiftKey) || e.key === 'ContextMenu';
+        // 正文里的输入框按 Enter 是它自己的事 —— 只有焦点确实在面板这一格上才认
+        if (!menuKey && !(self && e.key === 'Enter')) return;
+        if (e.target !== e.currentTarget && e.target instanceof HTMLElement && e.target.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        openMenuCentered();
+      }}
       onPointerDownCapture={unlockGesture.onPointerDownCapture}
       onContextMenuCapture={unlockGesture.onContextMenuCapture}
       onPointerMove={onMove}

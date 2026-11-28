@@ -181,7 +181,10 @@ module.exports = {
        */
       for (let i = idx + 1; i < chat.length; i += 1) {
         const m = chat[i];
-        if (m && m.role === 'user' && !m.silent) return null;
+        // 机器铺垫不算"用户自己接上了"：refs（工具与技能清单）/ ctx（面板上下文）
+        // 也挂在 role:'user' 上，下一轮一开口就先插两条 —— 拿它们当"用户回来了"，
+        // 用户真没回来也会被判成接上了，本该续跑的那一轮就丢了。
+        if (m && m.role === 'user' && !m.silent && !m.refs && !m.ctx) return null;
       }
 
       // 断在**什么时候**：优先用这一轮的收尾时刻（stats.at）—— 一轮可能跑几十分钟，

@@ -1,51 +1,26 @@
-# 仓库展示素材
+# Ensoul 0.2.0 功能巡览
 
-这组素材围绕“随手开面板 → 挂入一块待办 → 便利贴派单 → 员工回执”介绍 ensoul。每个场景只展示一个动作，嵌入场景只保留一块小工具。品牌暂用 ensoul 文字标识，没有使用旧图标。
+回声放映室是为这次录制创建的示例工作区。片中用到的海报、片头、节目单和现场记录都属于这个项目。工作区要解决的第一个问题是让节目单和播放清单使用同一个开场时间。
 
-## 可直接使用的文件
+[完整视频](assets/showcase/demo.mp4) · [循环动图](assets/showcase/demo.gif) · [静态封面](assets/showcase/cover.png) · [分享图](assets/showcase/share.png) · [英文字幕](assets/showcase/tour.en.vtt)
 
-| 文件 | 用途 |
+| 起点 | 章节 |
 | --- | --- |
-| [cover.png](assets/showcase/cover.png) | README 首屏，1400 × 1120 |
-| [demo.mp4](assets/showcase/demo.mp4) | 14 秒连续动作演示，1280 × 950，30 fps |
-| [demo.gif](assets/showcase/demo.gif) | README 循环演示，1280 × 950，24 fps |
-| [embed.png](assets/showcase/embed.png) | 会话中嵌入一块待办，1280 × 850 |
-| [collaborate.png](assets/showcase/collaborate.png) | 员工会话与原便利贴完成章，1280 × 940 |
-| [share.png](assets/showcase/share.png) | 分享封面，1200 × 630 |
+| 0:00 | [面板、模型和本地文件](assets/showcase/tour/workspace.mp4) |
+| 0:13 | [授权范围与本地执行](assets/showcase/tour/execution.mp4) |
+| 0:19 | [把对话改成组件](assets/showcase/tour/components.mp4) |
+| 0:25 | [搜索、读网页与浏览器操作](assets/showcase/tour/web.mp4) |
+| 0:32 | [本地视频抽帧](assets/showcase/tour/frames.mp4) |
+| 0:37 | [ComfyUI 工作流和作品](assets/showcase/tour/comfyui.mp4) |
+| 0:47 | [员工派单、经验和子代理](assets/showcase/tour/staff.mp4) |
+| 0:57 | [Ebot 排班与回执](assets/showcase/tour/ebot.mp4) |
+| 1:03 | [插件与技能](assets/showcase/tour/extensions.mp4) |
 
-旧版截图、主题拼图与动画已从当前版本移除。新素材使用 125% 渲染缩放，便利贴使用面板自带的 160% 内容缩放。视频以连续缓动轨迹呈现拖动、落点提示、松手挂入与派单。
+## 画面从哪里来
 
-## 展示口径
+- 使用发布版的渲染层和 preload，在临时工作区中录制。面板停靠、模型菜单、工作区文件、组件声明与技能正文都由 Ensoul 的界面展示。镜头按操作重点裁切，指针轨迹经编排。
+- 节目单网站使用本地示例数据。搜索与正文提取走发布版插件的解析逻辑，内置浏览器实际打开页面并点击节目单。终端中的失败和通过来自两次本地播放清单校验。
+- 视频插件实际调用 FFmpeg 与 sharp 处理示例片头，生成带时间码的帧图。ComfyUI 的画廊、接线图和卡片使用本地样本，选中风格卡会更新工作流参数。没有连接真实 ComfyUI 服务提交生成。
+- 便利贴使用派单和回执处理逻辑。员工回复、子代理的任务进度和 Ebot 执行记录采用虚构数据，演示过程中没有调用在线模型。
 
-一句话介绍：**随手开一块面板，把工具嵌进会话，让面板彼此协作。**
-
-仓库简介：**随手开面板，把小面板嵌进会话，让便利贴和 AI 员工彼此协作。每块面板都有自己的会话与模型，组成由你定义的工作台。Electron / Node.js agent 编辑器。**
-
-英文简介：**Open panels freely, embed tools inside conversations, and let panels work together. Sticky notes hand tasks to AI employees and receive completion receipts. Built with Electron and Node.js.**
-
-建议标签：`agent`、`ai-workspace`、`electron`、`llm`、`nodejs`、`plugins`、`react`、`typescript`。
-
-当前远端为 Gitea。分享封面是可下载素材，没有作为仓库头像上传，也没有更改实例级 Open Graph 模板。
-
-## 画面来源
-
-- 使用已构建的真实 Electron 渲染层；待办、便签、员工列表、会话、落点提示和完成章来自现有界面代码。
-- 截图进程使用独立临时用户目录、内存工作区和模拟 IPC。会话与任务为虚构示例，不打开用户实际会话、不启动插件后端、不调用模型、不修改工作区状态。
-- 点击「＋」使用现有新建交互；独立工具窗口和挂入提示使用现有窗口界面；便签拖给员工使用现有前端派单处理，并确认隔离 IPC 收到原话。最终布局、生成结果和完成章使用演示状态。
-- 光标、窗口与便签移动由脚本合成，采用连续缓动；这是功能演示，不能描述为实际指针操作录像或模型现场生成。14 秒是剪辑时长。
-- 不展示被 Git 忽略的私有扩展与暂停开发的桌面组件。挂件指应用内嵌入面板，独立浮窗指普通 Electron 窗口。
-
-发布时保留“真实界面 / 演示数据 / 脚本编排 / 未调用真实模型”说明。界面更新后应重新生成素材。
-
-## 重新制作
-
-需要已有 `dist/renderer` 与 `dist/preload` 产物、本机 Electron。该脚本不运行项目主进程，不需要构建或重启正在使用的 ensoul。
-
-```bash
-node scripts/render-showcase.cjs
-python scripts/make-showcase.py
-```
-
-合成需要 Python、Pillow 和 ffmpeg。当前字体使用 Windows 微软雅黑；其他系统需调整字体路径。Electron 可通过已安装的 `electron` 包定位，ffmpeg 可通过 `FFMPEG` 环境变量指定。
-
-截图与动画中间帧在被忽略的 `.ensoul/tmp/showcase-v3/`，最终素材输出到 `docs/assets/showcase/`。[本地预览页](repository-preview.html) 使用 MP4 自动循环播放。
+[查看嵌入会话的挂件](assets/showcase/embed.png) · [查看员工会话与原便利贴](assets/showcase/collaborate.png)

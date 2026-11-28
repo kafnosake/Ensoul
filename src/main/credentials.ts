@@ -1,6 +1,6 @@
 import * as fs from 'fs';
+import * as path from 'path';
 import { userDataPath } from './paths';
-import { readTextFile } from './chat-core';
 import { writeFileAtomicSync, withFileLockSync } from './atomic-write';
 
 /**
@@ -29,13 +29,30 @@ let cache: Record<string, string> | null = null;
 /** 这份缓存照着**哪个版本的文件**算出来的（mtime+size）—— 文件被外面改了就作废 */
 let cacheStamp = '';
 
-function fileStamp(): string {
+/** 真的是现在这一刻的文件指纹 */
+function fileStampNow(file = FILE()): string {
   try {
-    const s = fs.statSync(FILE());
+    const s = fs.statSync(file);
     return `${s.mtimeMs}:${s.size}`;
   } catch {
     return '';
   }
+}
+
+/**
+ * 文件指纹（**1 秒 TTL**）。
+ *
+ * 这个函数在 `keyOf` 的热路径上：以前每取一次钥匙就 `statSync` 一次 —— 2026-11-07 的
+ * IO 探针实测到 **400 次/秒**，光 stat 就把主进程的 IO 队列塞满了（同步 stat 还直接占
+ * 主线程）。文件的意义是"外面改了我们才要重读"，晚 1 秒认出来没有任何代价。
+ */
+let stampCache = { at: 0, value: '' };
+
+function fileStamp(): string {
+  const now = Date.now();
+  if (now - stampCache.at < 1000) return stampCache.value;
+  stampCache = { at: now, value: fileStampNow() };
+  return stampCache.value;
 }
 
 /** 提供方 key（`deepseek`、`p-mud9030z`）→ 环境变量名（`ENSOUL_KEY_DEEPSEEK`） */
@@ -55,7 +72,7 @@ let quarantined = '';
  */
 function quarantineCorrupt(): void {
   try {
-    const stamp = fileStamp();
+    const stamp = fileStampNow();
     if (!stamp || stamp === quarantined) return;
     const dest = `${FILE()}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
     fs.copyFileSync(FILE(), dest);
@@ -66,34 +83,66 @@ function quarantineCorrupt(): void {
   }
 }
 
-/** 文件里那份（不含环境变量层）。读坏了当作空，但会先留底（见 quarantineCorrupt） */
-function readFile(): Record<string, string> {
-  const stamp = fileStamp();
-  if (cache && stamp && stamp === cacheStamp) return cache;
-  let keys: Record<string, string> = {};
-  try {
-    if (fs.existsSync(FILE())) {
-      /**
-       * 走 readTextFile 而不是裸 readFileSync：PowerShell / 记事本存过的 JSON 带 UTF-8 BOM，
-       * `JSON.parse` 会直接抛。这里一旦抛，整批密钥就被当空 —— 接着下一次写把它们全盖掉。
-       * providers.json 一直走的是这个剥 BOM 的读法，凭据这边漏了，是真实丢过数据的口子。
-       */
-      const raw = JSON.parse(readTextFile(FILE()));
-      const src = raw?.keys;
-      if (src && typeof src === 'object') {
-        for (const [k, v] of Object.entries(src)) {
-          if (typeof v === 'string' && v) keys[k] = v;
-        }
-      }
-    }
-  } catch (e) {
-    quarantineCorrupt();
-    console.error('[凭据] 读取失败（已留底）：', e);
-    return {};
+function cleanKeys(entries: Record<string, unknown>): Record<string, string> {
+  const keys: Record<string, string> = Object.create(null);
+  for (const [key, value] of Object.entries(entries)) {
+    if (key && typeof value === 'string' && value) keys[key] = value;
   }
-  cache = keys;
-  cacheStamp = stamp;
   return keys;
+}
+
+function readDisk(file: string): { raw?: Buffer; keys: Record<string, string> } {
+  let raw: Buffer;
+  try {
+    raw = fs.readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return { keys: cleanKeys({}) };
+  }
+
+  let parsed: unknown;
+  try {
+    // PowerShell 和记事本写过的旧文件可能有 UTF-8 BOM。
+    parsed = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    // JSON.parse 的原始异常可能带一截文件内容。
+    throw new Error('凭据文件不是有效的 JSON。');
+  }
+  const keys = parsed && typeof parsed === 'object' && 'keys' in parsed ? parsed.keys : null;
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys)) throw new Error('凭据文件缺少有效的密钥表。');
+  return { raw, keys: cleanKeys(keys as Record<string, unknown>) };
+}
+
+function publishCache(file: string, keys: Record<string, string>): void {
+  cache = keys;
+  cacheStamp = fileStampNow(file);
+  stampCache = { at: Date.now(), value: cacheStamp };
+}
+
+function invalidateCache(): void {
+  cache = null;
+  cacheStamp = '';
+  stampCache = { at: 0, value: '' };
+}
+
+// 同步提交配置时，进程里的读取仍用修改前的已确认版本。
+let pendingRead: Record<string, string> | null = null;
+
+/** 平常读取允许暂时退为空。所有写入入口单独读取磁盘，碰到错误会中止。 */
+function readFile(): Record<string, string> {
+  if (pendingRead) return pendingRead;
+  const stamp = fileStamp();
+  if (cache && stamp === cacheStamp) return cache;
+  try {
+    const { keys } = readDisk(FILE());
+    cache = keys;
+    cacheStamp = stamp;
+    return keys;
+  } catch (error) {
+    quarantineCorrupt();
+    console.error('[凭据] 读取失败：', error);
+    return cleanKeys({});
+  }
 }
 
 /** 此刻生效的那把钥匙：环境变量优先，其次文件 */
@@ -108,62 +157,100 @@ export function hasKey(providerKey: string): boolean {
   return Boolean(keyOf(providerKey));
 }
 
-/**
- * 落盘。
- *
- * 进来的是**整份**密钥表（key → 密钥），空串表示删掉这一条。
- * 写之前先拿锁：主进程和插件会同时改这个文件，不串起来就会互相盖。
- * 拿不到锁（孤儿锁超时）也照样写 —— 宁可冒并发的险，也不能让用户这次改的密钥丢掉。
- */
+const PRIVATE_FILE = { mode: 0o600 };
+
+function writeKeys(file: string, keys: Record<string, string>): void {
+  const document: CredFile = { version: 1, keys };
+  writeFileAtomicSync(file, JSON.stringify(document, null, 2), PRIVATE_FILE);
+}
+
+function withCredentialsLock<T>(operation: (file: string) => T): T {
+  const file = FILE();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  return withFileLockSync(file, () => operation(file));
+}
+
+/** 显式替换整份密钥表，空串表示移除。写锁或提交失败时由调用方接收异常。 */
 export function writeAll(keys: Record<string, string>): void {
-  const clean: Record<string, string> = {};
-  for (const [k, v] of Object.entries(keys)) {
-    if (typeof v === 'string' && v && k) clean[k] = v;
-  }
-  const text = JSON.stringify({ version: 1, keys: clean }, null, 2);
-  const put = () => {
-    writeFileAtomicSync(FILE(), text, { mode: 0o600 });
-    cache = clean;
-    cacheStamp = fileStamp();
-  };
-  try {
-    withFileLockSync(FILE(), put);
-  } catch (e: any) {
-    console.error('[凭据] 没拿到写锁，仍然直接写：', e?.message ?? e);
+  const clean = cleanKeys(keys);
+  withCredentialsLock(file => {
+    writeKeys(file, clean);
+    publishCache(file, clean);
+  });
+}
+
+function mutate<T>(edit: (keys: Record<string, string>) => boolean, commit: (changed: boolean) => T): T {
+  return withCredentialsLock(file => {
+    const before = readDisk(file);
+    const next = Object.assign(cleanKeys({}), before.keys);
+    const changed = edit(next);
+    if (changed) writeKeys(file, next);
+
+    let result: T;
+    if (changed) pendingRead = before.keys;
     try {
-      put();
-    } catch (e2: any) {
-      console.error('[凭据] 保存失败：', e2?.message ?? e2);
+      result = commit(changed);
+    } catch (error) {
+      if (changed) {
+        invalidateCache();
+        try {
+          if (before.raw) writeFileAtomicSync(file, before.raw, PRIVATE_FILE);
+          else fs.unlinkSync(file);
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], '配置保存失败，凭据也未能还原。');
+        }
+      }
+      throw error;
+    } finally {
+      pendingRead = null;
     }
-  }
+    publishCache(file, next);
+    return result;
+  });
 }
 
-/** 改一条（空串 = 删掉）。读—改—写在锁里做，免得和别人的那次改动互相盖 */
-export function setKey(providerKey: string, value: string): void {
-  const key = String(providerKey || '');
-  if (!key) return;
-  const next = { ...readFile() };
-  const v = String(value ?? '');
-  if (v) next[key] = v;
-  else delete next[key];
-  writeAll(next);
-}
-
-/** 把一批从别处（旧版 providers.json）翻出来的密钥并进来，返回真的动了没有 */
-export function mergeIn(keys: Record<string, string>): boolean {
-  const cur = readFile();
-  let changed = false;
-  for (const [k, v] of Object.entries(keys)) {
-    if (v && !cur[k]) {
-      cur[k] = v;
+/**
+ * 只写明确提交的条目，空串表示删除。调用方在回调中同步写入配置。
+ * 配置提交失败时在同一把锁内还原凭据，成功后才更新读取缓存。
+ */
+export function withKeyChanges<T>(changes: Record<string, string>, commit: () => T): T {
+  const entries = Object.entries(changes).filter(([key]) => key);
+  if (!entries.length) return commit();
+  return mutate(keys => {
+    let changed = false;
+    for (const [key, value] of entries) {
+      if (typeof value !== 'string') throw new TypeError('密钥必须是字符串。');
+      if ((keys[key] ?? '') === value) continue;
+      if (value) keys[key] = value;
+      else delete keys[key];
       changed = true;
     }
-  }
-  if (changed) writeAll(cur);
-  return changed;
+    return changed;
+  }, commit);
 }
 
-/** 此刻文件里那份（不含环境变量层）—— 迁移时要拿它去比 */
+/** 改一条（空串表示删除）。 */
+export function setKey(providerKey: string, value: string): void {
+  const key = String(providerKey || '');
+  if (key) withKeyChanges({ [key]: String(value ?? '') }, () => {});
+}
+
+/** 合并从旧文件读到的密钥，已有的槽位保持原值。 */
+export function mergeIn(keys: Record<string, string>): boolean {
+  const entries = Object.entries(cleanKeys(keys));
+  if (!entries.length) return false;
+  return mutate(next => {
+    let changed = false;
+    for (const [key, value] of entries) {
+      if (Object.hasOwn(next, key)) continue;
+      next[key] = value;
+      changed = true;
+    }
+    return changed;
+  }, changed => changed);
+}
+
+/** 此刻文件里那份（不含环境变量层）。 */
 export function fileKeys(): Record<string, string> {
   return { ...readFile() };
 }

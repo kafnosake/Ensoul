@@ -26,15 +26,6 @@ if [ -z "$node_path" ]; then
     exit 1
   fi
   echo '[setup] Preparing a project-local Node.js 22 runtime...'
-  if [ -z "${HTTPS_PROXY:-${https_proxy:-${ALL_PROXY:-}}}" ] && command -v nc >/dev/null 2>&1; then
-    for port in 7890 7897 10809 10808; do
-      if nc -z -w 1 127.0.0.1 "$port" 2>/dev/null; then
-        HTTPS_PROXY="http://127.0.0.1:$port"
-        export HTTPS_PROXY
-        break
-      fi
-    done
-  fi
   mkdir -p "$runtime_dir"
   base=https://nodejs.org/download/release/latest-v22.x
   curl -fL --connect-timeout 15 --max-time 180 "$base/SHASUMS256.txt" -o "$runtime_dir/SHASUMS256.txt"

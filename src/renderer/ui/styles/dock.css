@@ -74,7 +74,6 @@
   min-height: 0;
   background: var(--panel);
   border: 1px solid var(--line-soft);
-  border: 1px solid var(--line-soft);
   border-radius: var(--r-lg);
   overflow: hidden;
   box-shadow: 0 1px 0 var(--tint-a) inset, 0 10px 30px rgba(0, 0, 0, 0.25);
@@ -91,7 +90,9 @@
 }
 
 .tabstrip {
-  display: flex;
+  display: grid;
+  /* 标签够多时只有第一列滚动。末列把可拖动的空白留在新建按钮之后。 */
+  grid-template-columns: minmax(0, max-content) max-content 1fr;
   align-items: center;
   gap: 4px;
   height: 34px;
@@ -108,16 +109,26 @@
   align-items: center;
   gap: 3px;
   min-width: 0;
-  overflow: hidden;
+  position: relative;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.tabs::-webkit-scrollbar:horizontal {
+  height: 4px;
+}
+
+.tabs::-webkit-scrollbar-thumb {
+  border: 0;
 }
 
 .tab {
   position: relative;
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: 200px;
-  /* 顶掉 min-width:auto 的内容下限，不然 nowrap 标题会把标签钉死在自然宽度 */
+  max-width: min(200px, 100%);
   min-width: 0;
   align-self: stretch;
   padding: 0 6px 0 9px;
@@ -138,6 +149,37 @@
   color: var(--text);
 }
 
+.tab-select,
+.tab-select:hover {
+  position: relative;
+  align-self: stretch;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: inherit;
+}
+
+.tab-select:active {
+  transform: none;
+}
+
+.tab-select:focus-visible {
+  outline: none;
+}
+
+.tab-select:focus-visible::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 4px;
+  margin-inline: auto;
+  width: min(24px, 100%);
+  border-block-end: 2px solid currentColor;
+  pointer-events: none;
+}
+
 .tab-dot {
   width: 6px;
   height: 6px;
@@ -154,6 +196,15 @@
 .tab-dot.st-error,
 .tab-dot.st-confirm {
   box-shadow: 0 0 6px currentColor;
+}
+/*
+ * 等活那一档（这一轮说完了、派出去的还没回来，见 ui/status.ts 的 statusPending）。
+ * 慢呼吸而不是静止：它**不是**"完事了"，但也不能跟"正在工作"一个节奏 ——
+ * 那会让人以为它自己还在跑，而它其实停在这儿等人。
+ */
+.tab-dot.st-awaiting {
+  box-shadow: 0 0 6px currentColor;
+  animation: dot-breathe 2.8s ease-in-out infinite;
 }
 
 .tab-title {
@@ -178,7 +229,9 @@
 
 .tab:hover .tab-x,
 .tab.is-on .tab-x,
-.tab:hover .tab-chat {
+.tab:hover .tab-chat,
+.tab-x:focus-visible,
+.tab-chat:focus-visible {
   opacity: 1;
 }
 
@@ -297,6 +350,21 @@
 
 .group-empty button {
   margin-top: 6px;
+}
+
+/*
+ * 常驻但当前不在显示的那一块面板。
+ *
+ * 用 visibility:hidden 而不是 display:none —— 后者会把整棵子树从布局里摘掉，
+ * webview 跟着掉尺寸（尺寸掉到 0 时 guest 直接不画了，切回来还要重排一遍）；
+ * visibility 只是不画，DOM、布局、内嵌网页都活着。绝对定位是为了不参与
+ * .tabs-body 的 flex 分配（活动那块照旧撑满，隐藏那块占同一片地但让位）。
+ * 鼠标与键盘由 PanelSurface 上的 inert 挡掉，这里只管画不画。
+ */
+.tabs-body > .panel-zoom-box.is-alive-hidden {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
 }
 
 /* ---------------------------------------------------------------- 拖拽跟随 */

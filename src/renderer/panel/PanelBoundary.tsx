@@ -29,7 +29,7 @@ const BUILD_TAG: string = typeof __BUILD_TAG__ === 'string' ? __BUILD_TAG__ : 'd
  * 连"是哪块面板坏的"都看不出来，只能重启软件。有了它，坏的是这块面板、话摆在脸上。
  */
 export class PanelBoundary extends React.Component<
-  { kind: string; children: React.ReactNode; fallback?: React.ReactNode },
+  { kind: string; children: React.ReactNode; fallback?: React.ReactNode; onError?: (error: Error) => void },
   { error: Error | null; at: number }
 > {
   state: { error: Error | null; at: number } = { error: null, at: 0 };
@@ -43,6 +43,11 @@ export class PanelBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
+    // 截图窗只返回错误，避免写工作区日志或排队重画。
+    if (this.props.onError) {
+      this.props.onError(error);
+      return;
+    }
     // 落一份到控制台：出错信息在界面上说不全（尤其栈），排查时得有
     console.error(`[panel] 面板（${this.props.kind}）渲染出错：`, error);
     /**

@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const vm = require('node:vm');
 const ts = require('typescript');
 
 const box = fs.mkdtempSync(path.join(os.tmpdir(), 'ensoul-storage-integration-'));
@@ -21,7 +20,7 @@ require.extensions['.ts'] = (mod, file) => mod._compile(ts.transpileModule(fs.re
 }).outputText, file);
 global.t = text => text;
 const { setWorkspaceRoot } = require('../src/main/fsapi.ts');
-const { projectDataPath, registerProjectStorage } = require('../src/main/storage.ts');
+const { projectDataPath } = require('../src/main/storage.ts');
 test.after(() => fs.rmSync(box, { recursive: true, force: true }));
 
 test('tool output remains readable in the same panel after switching projects', () => {
@@ -39,24 +38,73 @@ test('tool output remains readable in the same panel after switching projects', 
 });
 
 test('turn journal cache and writes follow the original project partition', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  const start = source.indexOf('const TURN_JOURNAL');
-  const end = source.indexOf('/** 只把该给界面看的', start);
-  assert.ok(start >= 0 && end > start);
-  const context = vm.createContext({ fs, path, projectDataPath, registerProjectStorage,
-    workspaceRoot: () => current, exports: {} });
-  vm.runInContext(ts.transpileModule(source.slice(start, end) + '\nexports.read = journalRead; exports.start = turnStart;', {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText, context);
-  let current = a;
-  context.exports.start('panel-a', 1, 'A');
+  const { turnStart } = require('../src/main/turn-journal.ts');
+  setWorkspaceRoot(a);
+  turnStart('panel-a', 1, 'A');
   const journalA = projectDataPath('.ensoul/state/turn-journal.json', a);
   assert.ok(fs.existsSync(journalA), 'journal is stored outside project files');
-  current = b;
-  context.exports.start('panel-b', 2, 'B');
+  setWorkspaceRoot(b);
+  turnStart('panel-b', 2, 'B');
   const journalB = projectDataPath('.ensoul/state/turn-journal.json', b);
   assert.deepEqual(JSON.parse(fs.readFileSync(journalA)).turns.map(item => item.panelId), ['panel-a']);
   assert.deepEqual(JSON.parse(fs.readFileSync(journalB)).turns.map(item => item.panelId), ['panel-b']);
+});
+
+test('tool records survive until their exact turn is committed, including two overlapping saves', () => {
+  setWorkspaceRoot(a);
+  const { store } = require('../src/main/store.ts');
+  const { turnToolAppend, reconcileTurnTools } = require('../src/main/turn-journal.ts');
+  const panel = store.createPanel({ kind: 'chat' });
+  const file = projectDataPath('.ensoul/state/turn-tools/' + panel.id + '.jsonl', a);
+  const call = id => ({ id, name: 'example', args: '{}', result: id });
+  turnToolAppend(panel.id, 'first', call('one'));
+  turnToolAppend(panel.id, 'first', call('one'));
+  turnToolAppend(panel.id, 'second', call('two'));
+  assert.equal(reconcileTurnTools(panel.id), true);
+  assert.equal(fs.existsSync(file), true, 'a debounced save has not committed yet');
+  assert.equal(reconcileTurnTools(panel.id), false);
+  assert.deepEqual(panel.chat.map(m => [m.id, m.toolCalls.map(c => c.id)]), [['first', ['one']], ['second', ['two']]]);
+  assert.equal(store.flushNow(), true);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('private turns keep prompts and tool results out of both recovery files', () => {
+  setWorkspaceRoot(a);
+  const { store } = require('../src/main/store.ts');
+  const { turnStart, turnStep, turnToolAppend, forgetPanelJournal } = require('../src/main/turn-journal.ts');
+  const panel = store.createPanel({ kind: 'chat' });
+  turnStart(panel.id, 1, 'earlier-visible');
+  const file = projectDataPath('.ensoul/state/turn-tools/' + panel.id + '.jsonl', a);
+  const call = { id: 'tool', name: 'example', args: '{}', result: 'private-result' };
+  turnToolAppend(panel.id, 'early', call);
+  store.setPanelPrivacy(panel.id, true);
+  forgetPanelJournal(panel.id);
+  turnStart(panel.id, 2, 'private-prompt');
+  turnStep(panel.id, 'tool', 'private-note');
+  turnToolAppend(panel.id, 'private', call);
+  assert.equal(fs.existsSync(file), false);
+  const progress = fs.readFileSync(projectDataPath('.ensoul/state/turn-journal.json', a), 'utf8');
+  for (const secret of [panel.id, 'earlier-visible', 'private-prompt', 'private-note']) assert.equal(progress.includes(secret), false);
+  store.flushNow();
+});
+
+test('chat can recover before choosing a project, and an unreadable journal cannot block the next turn', t => {
+  const paths = require('../src/main/fsapi.ts');
+  const { store } = require('../src/main/store.ts');
+  const journal = require('../src/main/turn-journal.ts');
+  const panel = store.createPanel({ kind: 'chat' });
+  const original = paths.workspaceRoot;
+  t.after(() => { paths.workspaceRoot = original; store.flushNow(); });
+  paths.workspaceRoot = () => '';
+  journal.turnStart(panel.id, 3, 'first message');
+  journal.turnToolAppend(panel.id, 'unassigned', { id: 'one', name: 'example', args: '{}', result: 'one' });
+  assert.equal(journal.reconcileTurnTools(panel.id), true);
+  assert.equal(store.flushNow(), true);
+  paths.workspaceRoot = () => a;
+  const file = projectDataPath('.ensoul/state/turn-tools/' + panel.id + '.jsonl', a);
+  fs.mkdirSync(file, { recursive: true });
+  assert.equal(journal.reconcileTurnTools(panel.id), false);
+  assert.ok(fs.statSync(file).isDirectory());
 });
 
 test('extension installation defaults to user scope and retains explicit project scope', () => {
@@ -74,33 +122,47 @@ test('extension installation defaults to user scope and retains explicit project
   assert.equal(fs.readFileSync(path.join(projectDir, 'index.js'), 'utf8'), 'module.exports = {};');
 });
 
-test('a failed migration leaves the active and saved workspace unchanged', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  const start = source.indexOf('const openWorkspace =');
-  const end = source.indexOf("ipcMain.handle('settings:setWorkspace'", start);
+function migrationFixture(migrate) {
+  const { WorkspaceMigration } = require('../src/main/workspace-migration.ts');
+  const prepared = [];
+  return { prepared, service: new WorkspaceMigration({
+    migrateLegacy() {}, prepare: dir => prepared.push(dir), migrate,
+  }) };
+}
+
+test('a failed migration leaves the original workspace active', async () => {
+  const { service, prepared } = migrationFixture(async () => ({ errors: [{ source: 'state.json', error: 'locked' }] }));
   let selected = a;
-  const store = { state: { workspace: a }, setWorkspaceRoot: root => { store.state.workspace = root; },
-    syncCraftFiles() {}, refreshFailedFiles() {}, disabledPlugins: () => [] };
-  const context = vm.createContext({ exports: {}, running: new Map(), store,
-    setFsRoot: root => { selected = root; return root; }, workspaceRoot: () => selected,
-    migrateWorkspaceState() {}, preparePluginStorage() {},
-    migrateRuntimeData: () => ({ errors: [{ source: 'state.json', error: 'locked' }] }),
-    tasks: { recover() {} }, loadPlugins() {}, refresh() {}, readText() {} });
-  vm.runInContext(ts.transpileModule(source.slice(start, end) + '\nexports.open = openWorkspace;', {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText, context);
-  assert.throws(() => context.exports.open(b), /迁移失败/);
+  await assert.rejects(service.open(b, a, () => 0, root => { selected = root; return root; }), /locked/);
   assert.equal(selected, a);
-  assert.equal(store.state.workspace, a);
+  assert.deepEqual(prepared, [b, a]);
 });
 
-test('a migration error in a recent project does not prevent the current project from opening', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  const start = source.indexOf('const migrationRoots =');
-  const end = source.indexOf('preparePluginStorage(store.state.workspace);', start);
-  const context = vm.createContext({ path, store: { state: { workspace: a, recentWorkspaces: [b] } },
-    dirAlive: () => true, migrateWorkspaceState() {}, preparePluginStorage() {},
-    migrateRuntimeData: root => ({ errors: root === b ? [{ source: 'link', error: 'symlink' }] : [], reportFile: 'report.json' }),
-    console: { log() {}, warn() {} } });
-  assert.doesNotThrow(() => vm.runInContext(source.slice(start, end), context));
+test('the active project starts even when a recent project cannot migrate', async () => {
+  const { service, prepared } = migrationFixture(async root => {
+    if (root === b) throw new Error('inaccessible');
+    return { errors: [], reportFile: 'report.json' };
+  });
+  await service.start(a, [b, a], () => true);
+  assert.deepEqual(prepared, [a, b, a]);
+});
+
+test('two requests cannot activate competing roots while a migration is in progress', async () => {
+  let done;
+  let busy = 0;
+  const { service, prepared } = migrationFixture(() => new Promise(resolve => { done = resolve; }));
+  const activated = [];
+  const commit = dir => { activated.push(dir); return dir; };
+  const first = service.open(b, a, () => busy, commit);
+  await assert.rejects(service.open(a, a, () => busy, commit), /迁移/);
+  busy = 1;
+  done({ errors: [], reportFile: '' });
+  await assert.rejects(first, /任务/);
+  assert.deepEqual(activated, []);
+  assert.deepEqual(prepared, [b, a]);
+  busy = 0;
+  const next = service.open(b, a, () => busy, commit);
+  done({ errors: [], reportFile: '' });
+  assert.equal(await next, b);
+  assert.deepEqual(activated, [b]);
 });

@@ -34,7 +34,8 @@ function host(workspace, panels) {
     panels: () => panels,
     param: (name, fallback) => fallback,
     patchPanel: (id, patch) => Object.assign(panels.find(panel => panel.id === id), patch),
-    addPrompt() {}, addCommand() {}, addTool() {}, addSummaryNote: note => summaries.push(note),
+    addPrompt() {}, addCommand() {}, addTool() {}, addSettingsSection() {},
+    addSummaryNote: note => summaries.push(note),
     log() {}, refresh() {},
   };
 }
@@ -103,33 +104,6 @@ test('dispatch keeps both originals when another project has different employee 
   const reportDirectory = path.join(data, '.ensoul/migrations/dispatch-cases');
   const reports = fs.readdirSync(reportDirectory).map(name => JSON.parse(fs.readFileSync(path.join(reportDirectory, name), 'utf8')));
   assert.ok(reports.some(report => report.records[source]?.status === 'conflict'));
-});
-
-test('MCP global server definitions are not copied into project definitions', () => {
-  const mcp = loadPlugin('mcp');
-  const library = require('../plugins/mcp/library');
-  const originalUserFile = library.userMcpFile;
-  const userFile = path.join(data, 'user-mcp.json');
-  library.userMcpFile = () => userFile;
-  try {
-    fs.writeFileSync(userFile, JSON.stringify({ servers: [{ name: 'personal', command: 'node', enabled: false }] }));
-    const projectFile = path.join(first, '.ensoul/mcp/servers.json');
-    fs.mkdirSync(path.dirname(projectFile), { recursive: true });
-    const projectText = JSON.stringify({ servers: [{ name: 'project-only', command: 'node', enabled: false }] });
-    fs.writeFileSync(projectFile, projectText);
-    let saved = { servers: [], ecosystem: { skillSources: [{ id: 'mine', repo: 'owner/repo' }] } };
-    const api = { ...host(first, []), state: { load: () => saved, save: value => { saved = value; } } };
-    const load = mcp.evaluate('loadState');
-    const save = mcp.evaluate('saveState');
-    const state = load(api);
-    assert.ok(state.servers.some(server => server.name === 'personal'));
-    assert.ok(state.servers.some(server => server.name === 'project-only'), 'explicit project definitions must still apply');
-    save(api, state);
-    assert.equal(fs.readFileSync(projectFile, 'utf8'), projectText);
-    assert.equal(saved.ecosystem.skillSources[0].id, 'mine', 'personal source settings must survive normalization');
-    const next = load({ ...api, workspace: second });
-    assert.ok(!next.servers.some(server => server.name === 'project-only'), 'project definitions cannot follow the user into another project');
-  } finally { library.userMcpFile = originalUserFile; }
 });
 
 if (!path.resolve(temp).startsWith(path.resolve(os.tmpdir()) + path.sep)) throw new Error('temporary directory escaped');

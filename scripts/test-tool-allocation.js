@@ -11,7 +11,7 @@ const { renderToolsSdk, executeRunCode } = require('../dist/main/ptc');
 const names = (level, allow) => toolsFor(level, 'chat', allow).map((tool) => tool.function.name);
 
 test('通用面板改写显示类型或带旧清单时仍有命令、构建与重启工具', () => {
-  for (const kind of ['chat', 'code', 'table', 'form', 'web', 'custom-plugin']) {
+  for (const kind of ['chat', 'code', 'table', 'form', 'custom-plugin']) {
     const tools = toolsForPanel({ kind, tools: ['read_file'] });
     const available = tools.map((tool) => tool.function.name);
     for (const name of ['run_command', 'build_project', 'restart_project']) {

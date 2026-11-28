@@ -1,0 +1,207 @@
+/* ============================================================================
+   归档路由台（plugins/route/panel.tsx）
+
+   这块脸只画，不判断。数据来自 .ensoul/state/route/view.json（插件写的瘦身索引，
+   十几个 KB —— 界面读文件有 300 KB 硬上限，超了只会读到一句占位文字）。
+
+   三件事：
+     · 顶部：归档几份 / 可用几段 / 上次编在什么时候，加一个「重建索引」
+     · 中间：按活儿分堆的过滤条（点一下只看那一堆）
+     · 下面：一行一段旧会话，点开后面板里那三个按钮（接着干 / 忘掉 / 发过去）
+   ========================================================================== */
+
+.route-board {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px 8px;
+  gap: 8px;
+  overflow: hidden;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.route-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.route-stats {
+  color: var(--fg-dim, #9aa4b2);
+  font-size: 12px;
+}
+.route-stats b {
+  color: var(--fg, #e6e9ef);
+  font-weight: 600;
+}
+.route-dot {
+  margin: 0 6px;
+  opacity: 0.5;
+}
+.route-at {
+  margin-left: 8px;
+  opacity: 0.7;
+}
+
+.route-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.route-q {
+  width: 220px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+  background: var(--input-bg, rgba(255, 255, 255, 0.06));
+  color: var(--fg, #e6e9ef);
+  font-size: 12px;
+  outline: none;
+}
+.route-q:focus {
+  border-color: var(--accent, #7cc6f0);
+}
+
+.route-acts button,
+.route-btns button,
+.route-ask button {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+  background: var(--btn-bg, rgba(255, 255, 255, 0.08));
+  color: var(--fg, #e6e9ef);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.route-acts button:hover,
+.route-btns button:hover,
+.route-ask button:hover {
+  border-color: var(--accent, #7cc6f0);
+}
+.route-ask button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 分堆那一条 */
+.route-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+}
+.chip {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 12px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+  background: transparent;
+  color: var(--fg-dim, #9aa4b2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chip.on {
+  border-color: var(--accent, #7cc6f0);
+  color: var(--accent, #7cc6f0);
+}
+
+/* 列表：这一层滚，上面几条不跟着动 */
+.route-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+}
+
+.route-row {
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.route-row.on {
+  border-color: var(--accent, #7cc6f0);
+  background: rgba(124, 198, 240, 0.06);
+}
+
+.route-main {
+  flex: 1 1 320px;
+  min-width: 0;
+  cursor: pointer;
+}
+.route-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.route-meta {
+  margin-top: 2px;
+  color: var(--fg-dim, #9aa4b2);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.route-btns {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+.route-btns .ghost {
+  background: transparent;
+  color: var(--fg-dim, #9aa4b2);
+}
+
+/* 点开「接着干」之后那一条输入 */
+.route-ask {
+  flex: 1 1 100%;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 2px;
+}
+.route-ask input {
+  flex: 1 1 auto;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+  background: var(--input-bg, rgba(255, 255, 255, 0.06));
+  color: var(--fg, #e6e9ef);
+  font-size: 12px;
+  outline: none;
+}
+.route-ask input:focus {
+  border-color: var(--accent, #7cc6f0);
+}
+
+.route-blank {
+  padding: 24px 8px;
+  color: var(--fg-dim, #9aa4b2);
+  text-align: center;
+  font-size: 12.5px;
+}
+
+.route-note {
+  flex: none;
+  color: var(--accent, #7cc6f0);
+  font-size: 12px;
+  padding: 2px 2px 0;
+}

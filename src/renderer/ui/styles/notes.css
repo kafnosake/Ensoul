@@ -122,6 +122,40 @@
   box-shadow: none;
 }
 
+/* 键盘那一路（Tab 进到整条轨道上之后）：
+   **整条轨道只有一个停靠点**，刻度一格都不加 tabIndex —— 三十条便签就是三十次
+   Tab，光路过这儿就得按三十下。当前指着第几条由 aria-activedescendant 报出去，
+   视觉上靠 is-current + is-hot 两样一起说明。
+   焦点态用 :focus-visible：鼠标点进来的那一下不该亮描边（那是"我点了一格"，
+   不是"我现在在这条轨道上，方向键能用了"）。 */
+.note-gauge:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* 键盘选中的那一条：跟鼠标吸附的 is-hot 同一副样子（同一件事不该有两种长相）。
+   is-hot 由 JS 在鼠标与键盘两路都标，is-current 记住"键盘这一路选的是哪条" —— 后者
+   在鼠标移开之后仍留着，那是 Enter 会打开的那一条。 */
+.note-tick.is-current {
+  width: 16px;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+}
+
+/* 读屏与鼠标提示用的一句话，不占地方：只给读屏念，视觉上藏起来
+   （position:absolute + 1px + clip，**不用 display:none** —— 那会连读屏一起藏掉） */
+.note-gauge-help {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 /* 悬停摊开的那张卡：位置由 JS 按被指的那一格算，所以是 fixed */
 .note-pop {
   position: fixed;

@@ -30,6 +30,11 @@
   animation: pop-in 140ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
 }
 
+/* 弹层本身拿到焦点时不该描一圈（它有 tabIndex=-1，只是给焦点一个落点） */
+.modal:focus {
+  outline: none;
+}
+
 /* 标题压一条线：上面是"这是设置"，下面是内容，边界一眼看得出来 */
 .modal-head {
   display: flex;
@@ -84,123 +89,220 @@
 
 /* ---------------------------------------------------------------- 设置面板 */
 
+.modal.settings-dialog {
+  width: min(936px, calc(100vw - 32px));
+  height: min(760px, calc(100dvh - 36px));
+  max-height: none;
+  padding: 0;
+  border-radius: 16px;
+  color-scheme: light;
+}
+
+html[data-theme='dark'] .settings-dialog {
+  color-scheme: dark;
+}
+
+.settings-dialog .modal-head {
+  flex: none;
+  min-height: 52px;
+  margin: 0;
+  padding: 8px 16px 8px 20px;
+  background: var(--panel);
+  border-color: var(--line);
+}
+
+.settings-dialog .modal-title {
+  font-size: 16px;
+}
+
+.settings-dialog .modal-x {
+  width: 32px;
+  height: 32px;
+}
+
 .settings {
   display: grid;
-  grid-template-columns: 172px minmax(0, 1fr);
-  gap: 22px;
-  /* 内容顶多把这格撑到卡片上限，超了就自己内部滚（.set-body 那份 overflow 靠这个才生效） */
+  grid-template-columns: 180px minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
-  /* **只有这一层在动**：两栏自己不过是跟着被撑开，列表、输入框全不参与 ——
-     满屏元素一起动会显得晃。高度由 usePaneStretch 量出来写在行内，过渡完交回 auto。 */
-  transition: height 260ms cubic-bezier(0.22, 0.85, 0.3, 1);
 }
 
-/* 关掉动效偏好的人：切换就该是到位即完成 */
-@media (prefers-reduced-motion: reduce) {
-  .settings {
-    transition: none;
-  }
-}
-
-/* 左边是分类导航。它自己不滚，滚的是右边 */
 .set-nav {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding-right: 16px;
-  border-right: 1px solid var(--line-soft);
+  gap: 4px;
+  min-height: 0;
+  padding: 12px 8px 12px 12px;
+  border-right: 1px solid var(--line);
+  background: var(--panel-2);
   overflow: auto;
-}
-
-/* 内置那几页与「要下载的外部插件」分区之间那一道 —— 那些是后来装上去的，别跟骨架混成一片 */
-.set-nav-sep {
-  height: 1px;
-  margin: 6px 2px 5px;
-  background: var(--line-soft);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-hi) transparent;
 }
 
 .set-nav-item {
   position: relative;
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   justify-content: flex-start;
-  padding: 8px 10px 8px 12px;
-  font-size: 12.5px;
+  min-height: 34px;
+  padding: 6px 10px 6px 12px;
+  font-size: 13px;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 9px;
+  border-radius: 7px;
   color: var(--dim);
 }
 
 .set-nav-item:hover {
-  background: var(--tint-a);
+  background: var(--card);
+  border-color: transparent;
   color: var(--text);
 }
 
-/* 选中的那一条：左边一小条强调色 —— 比整块变色安静，但一眼认得出来 */
-.set-nav-item.is-on {
+.set-nav-item[aria-selected='true'] {
   background: var(--accent-soft);
   color: var(--text);
+  font-weight: 600;
 }
 
-.set-nav-item.is-on::before {
+.set-nav-item[aria-selected='true']::before {
   content: '';
   position: absolute;
-  left: 0;
-  top: 50%;
+  inset: 8px auto 8px 0;
   width: 2px;
-  height: 15px;
-  margin-top: -7.5px;
   border-radius: 2px;
   background: var(--accent);
 }
 
 .set-nav-label {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .set-nav-count {
-  font-size: 10.5px;
-  line-height: 16px;
-  color: var(--faint);
-  background: var(--tint-b);
-  border-radius: 999px;
-  padding: 0 6px;
-  font-family: var(--font-code);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+}
+
+.set-main {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.set-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 18px 26px 15px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line-soft);
+  overflow-wrap: anywhere;
+}
+
+.set-head-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.set-head-desc {
+  font-size: 12px;
+  color: var(--dim);
 }
 
 .set-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+  min-width: 0;
   min-height: 0;
-  padding-right: 6px;
+  padding: 16px 15px 24px 26px;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scroll-padding-block: 12px;
+  container-type: inline-size;
 }
 
-/* 每页顶上那一行：这页是干什么的 */
-.set-head {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 2px 2px 4px;
+.set-body > * {
+  flex-shrink: 0;
+  min-width: 0;
 }
 
-.set-head-title {
-  font-size: 16px;
-  font-weight: 650;
-  letter-spacing: 0.2px;
+.settings-dialog.is-compact .settings {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
-.set-head-desc {
-  font-size: 11.5px;
-  color: var(--faint);
+.settings-dialog.is-compact .modal-head {
+  min-height: 44px;
+  padding: 4px 10px 4px 14px;
 }
 
-/* 一块就是一张卡片：同类的东西装在一起，比一条条平铺好认 */
+.settings-dialog.is-compact .set-nav {
+  flex-direction: row;
+  gap: 5px;
+  padding: 5px 9px;
+  border-right: 0;
+  border-bottom: 1px solid var(--line);
+  scroll-padding-inline: 8px;
+}
+
+.settings-dialog.is-compact .set-nav-item {
+  max-width: min(320px, 70vw);
+  padding-inline: 10px;
+  white-space: nowrap;
+}
+
+.settings-dialog.is-compact .set-nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.settings-dialog.is-compact .set-nav-item[aria-selected='true']::before {
+  inset: auto 10px -1px;
+  width: auto;
+  height: 2px;
+}
+
+.settings-dialog.is-compact .set-head {
+  padding: 11px 14px 10px;
+}
+
+.settings-dialog.is-compact .set-head-title {
+  font-size: 19px;
+}
+
+.settings-dialog.is-compact .set-body {
+  padding: 12px 7px 18px 14px;
+}
+
+.settings-dialog .set-loading {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  color: var(--dim);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-mask,
+  .modal.settings-dialog {
+    animation: none;
+  }
+}
+
+/* 常规设置内容组 */
 .set-block {
   display: flex;
   flex-direction: column;
@@ -215,13 +317,20 @@
   font-size: 12.5px;
   font-weight: 650;
   color: var(--text);
-  letter-spacing: 0.2px;
 }
 
 .set-note {
   font-size: 11.5px;
-  color: var(--faint);
-  line-height: 1.75;
+  color: var(--dim);
+  line-height: 1.65;
+}
+
+.set-read-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--danger);
 }
 
 .set-note strong {
@@ -404,6 +513,14 @@
   margin: 4px 0;
 }
 
+.md-ul > li > :is(.md-p, .md-ul):first-child {
+  margin-top: 0;
+}
+
+.md-ul > li > :is(.md-p, .md-ul):last-child {
+  margin-bottom: 0;
+}
+
 .md-view code {
   font-family: var(--font-code);
   font-size: 12px;
@@ -446,6 +563,26 @@
   border-bottom-color: var(--accent);
 }
 
+/* 行内代码里那个是文件名时，它就是一个入口：长相跟 code 一模一样，
+   只是鼠标上去会有下划线。 */
+/* 行内代码里那个是文件名时，它就是一个入口：长相跟 code 一模一样（浅底 + 细边），
+   只是鼠标上去会变主题色。 */
+.md-file {
+  font-family: var(--font-code);
+  font-size: 12px;
+  background: var(--card);
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  padding: 1px 5px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.md-file:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
 .md-hr {
   margin: 18px 0;
   border: none;
@@ -484,10 +621,153 @@
   font-weight: 650;
 }
 
-/* 插件分区行里那一格小控件（员工的模型下拉）：跟旁边的按钮一样安静，指过去才亮 */
+/* 固定标题下的分区正文与可交互设置 */
+.settings-dialog :is(button, input, select, textarea, .set-body):focus-visible {
+  outline: 2px solid var(--accent-fg);
+  outline-offset: 2px;
+}
+
+.settings-dialog .set-body:focus-visible {
+  outline-offset: -2px;
+}
+
+.settings-dialog .set-pane {
+  gap: 0;
+}
+
+.settings-dialog .set-pane > .set-block {
+  gap: 10px;
+  padding: 14px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings-dialog .set-pane > .set-block:first-child {
+  padding-top: 2px;
+}
+
+.settings-dialog .set-pane .set-title {
+  font-size: 14px;
+}
+
+.settings-dialog .set-pane .set-row-desc {
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.settings-dialog .set-pane .set-fk {
+  min-width: min(165px, 100%);
+}
+
+.settings-dialog .set-pane .set-frow {
+  flex-wrap: wrap;
+}
+
+.settings-shortcuts summary {
+  padding: 4px 0;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.settings-shortcut-list {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.settings-shortcut-list > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.settings-shortcut-list dd {
+  margin: 0;
+}
+
+.settings-shortcut-list kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font: 11px var(--font-code);
+  white-space: nowrap;
+}
+
+.settings-dialog .set-pane .set-zoom-ticks {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.settings-dialog .set-section > .set-note {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border-left: 2px solid var(--line-hi);
+  background: var(--panel-2);
+  overflow-wrap: anywhere;
+}
+
+.settings-dialog .set-section .ext-list {
+  gap: 0;
+  margin: 0;
+}
+
+.settings-dialog .set-section .ext-row {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  min-height: 40px;
+  padding: 7px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+
+.settings-dialog .set-section .ext-row.is-control {
+  padding-inline: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+}
+
+.set-section-row-main {
+  display: grid;
+  grid-template-columns: minmax(7em, max-content) minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 10px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.settings-dialog .set-section :is(.ext-name, .ext-desc) {
+  min-width: 0;
+}
+
+.settings-dialog .set-section .ext-row :is(button, select, input) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@container (max-width: 460px) {
+  .set-section-row-main {
+    grid-template-columns: minmax(0, 1fr);
+    flex-basis: 180px;
+  }
+
+}
+
 .set-body .ext-row .ext-inline {
-  flex: 0 0 auto;
-  max-width: 190px;
+  flex: 0 1 auto;
+  max-width: min(190px, 100%);
   font: inherit;
   font-size: 11.5px;
   color: var(--dim);
@@ -519,7 +799,6 @@
   color: var(--text);
   background: var(--card);
   border-color: var(--accent, var(--line));
-  outline: none;
 }
 
 /*

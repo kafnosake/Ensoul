@@ -679,8 +679,7 @@ function ModelViewer({ url, ext, name }: { url: string; ext: string; name: strin
           const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
           const loader = new GLTFLoader();
           /**
-           * 挂 Draco 解码器 —— 不挂的话，压缩过的 glb 直接抛
-           * "No DRACOLoader instance provided"（实测那批 HD2D 道具全是压缩的）。
+           * 使用 Draco 解码器加载带 Draco 压缩的 GLB。
            *
            * 解码文件不从 dist 拿：界面是 file:// 页面，取不到站内的东西；
            * 它由预览服务喂（/draco/...，跟模型同一个源、同一套 CORS 头）。

@@ -1,0 +1,20 @@
+{
+  "Ebot 停用或重载，这一轮已取消并中断。": "Ebot was disabled or reloaded. This run was interrupted and canceled.",
+  "Ebot 命令未应用，请检查任务内容或操作。": "Ebot could not apply the command. Check the task or action.",
+  "Ebot 命令格式无效。": "Invalid Ebot command.",
+  "Ebot 在这一轮中断，完成结果未知。": "Ebot was interrupted during this run. Its outcome is unknown.",
+  "Ebot 已中断，当前回复停止。": "Ebot was interrupted. The current reply has stopped.",
+  "Ebot 状态保存失败，请重试。": "Could not save the Ebot state. Please try again.",
+  "「{t}」较早的一轮已归档。": "An earlier run of “{t}” was archived.",
+  "工作区已切换，请在当前工作区重新操作。": "A newer run already exists",
+  "当前已有更新的轮次": "Workspace changed. Repeat the action in the current workspace.",
+  "打不开任务面板。": "Could not open the task panel.",
+  "找不到这件 Ebot 任务。": "This Ebot task could not be found.",
+  "未知的 Ebot 操作。": "Unknown Ebot action.",
+  "自检尚未执行，Ebot 状态保存失败。": "The verification step did not start because the Ebot state could not be saved.",
+  "请输入有效的每天运行时间，格式为 HH:MM。": "Enter a daily run time in HH:MM format.",
+  "这一件没排进去，请检查任务内容。": "Could not schedule this task. Check its description.",
+  "这一轮已取消。": "This run was canceled.",
+  "这一轮超过 {m} 分钟，已请求停止。": "This run exceeded {m} minutes. A stop was requested.",
+  "这件任务已到结束时间或运行上限。": "This task has reached its end time or run limit."
+}

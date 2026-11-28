@@ -1,10 +1,7 @@
 /**
  * 纯 node 的 PNG 编解码 —— **兜底用**。
  *
- * 为什么留这么一份：主力走 sharp（本机有，质量高、格式全），但 sharp 是
- * devDependency，别人 clone 下来没装依赖时它就不在了。那时候至少让
- * 「裁一张、缩一张」这种最基本的活还能干 —— 代价是这条兜底路只认
- * 8bit 非隔行、RGB / RGBA 的 PNG，别的格式直说读不了，绝不假装成功。
+ * sharp 不可用时提供基础 PNG 处理。仅支持 8 位、非隔行的 RGB 或 RGBA 图像。
  */
 
 const zlib = require('zlib');

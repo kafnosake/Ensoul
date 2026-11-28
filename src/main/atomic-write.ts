@@ -46,31 +46,74 @@ function renameIntoPlace(temp: string, target: string): void {
   }
 }
 
-/**
- * 一步换掉 file 的内容。
- *
- * 先写同目录的随机后缀兄弟（wx 独占创建 —— 有人在这个名字上摆了符号链接也顶不回去），
- * 再用 rename 覆盖目标：同一个目录保证在同一个文件系统上，rename 才是原子的。
- * mode 跟着新 inode 走，所以把一份权限更宽的文件换窄，中间没有 chmod 的空档。
- */
-export function writeFileAtomicSync(
+interface AtomicWriteOptions {
+  mode?: number;
+  /** 需要保留上一份完整文件时，备份与目标应位于同一目录。 */
+  backup?: string;
+  flush?: boolean;
+  /**
+   * 提交前复核临时文件（大小对不对、内容能不能解析）。抛错就不 rename，旧文件一个字节不动。
+   * 只有同步版认这个钩子：异步那条路用不上它，传了也会被忽略。
+   */
+  check?: (temp: string) => void;
+}
+
+function tempFile(file: string): string {
+  return `${file}.${randomBytes(6).toString('hex')}.tmp`;
+}
+
+function discardTemp(file?: string): void {
+  if (!file) return;
+  try { fs.unlinkSync(file); } catch { /* 临时文件可能已改名或尚未创建 */ }
+}
+
+/** 写好同目录临时文件，再原子替换正式文件。备份不挪走当前主文件。 */
+export function writeFileAtomicSync(file: string, content: string | Buffer, options: AtomicWriteOptions = {}): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = tempFile(file);
+  const backupTemp = options.backup && tempFile(options.backup);
+  try {
+    fs.writeFileSync(temp, content, { flag: 'wx', encoding: 'utf8', mode: options.mode, flush: options.flush });
+    // 复核通过才提交：坏文件宁愿留在临时文件名上被 finally 清掉，也不能顶掉目标那份能用的
+    options.check?.(temp);
+    if (backupTemp && options.backup && fs.existsSync(file)) {
+      fs.copyFileSync(file, backupTemp, fs.constants.COPYFILE_EXCL);
+      renameIntoPlace(backupTemp, options.backup);
+    }
+    renameIntoPlace(temp, file);
+  } finally {
+    discardTemp(temp);
+    discardTemp(backupTemp);
+  }
+}
+
+/** 内容和备份异步准备。在检查写入资格后，同步改名提交，中间不让出事件循环。 */
+export async function writeFileAtomic(
   file: string,
   content: string,
-  options: { mode?: number } = {},
-): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  options: AtomicWriteOptions & { canCommit?: () => boolean } = {},
+): Promise<boolean> {
+  const temp = tempFile(file);
+  const backupTemp = options.backup && tempFile(options.backup);
   try {
-    if (options.mode === undefined) fs.writeFileSync(temp, content, { flag: 'wx', encoding: 'utf8' });
-    else fs.writeFileSync(temp, content, { flag: 'wx', encoding: 'utf8', mode: options.mode });
-    renameIntoPlace(temp, file);
-  } catch (e) {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch {
-      /* 临时文件没清掉，不改变这次失败的性质 */
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(temp, content, { flag: 'wx', encoding: 'utf8', mode: options.mode, flush: options.flush });
+    let hasBackup = false;
+    if (backupTemp && options.backup && fs.existsSync(file)) {
+      try {
+        await fs.promises.copyFile(file, backupTemp, fs.constants.COPYFILE_EXCL);
+        hasBackup = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
     }
-    throw e;
+    if (options.canCommit && !options.canCommit()) return false;
+    if (hasBackup && backupTemp && options.backup) fs.renameSync(backupTemp, options.backup);
+    fs.renameSync(temp, file);
+    return true;
+  } finally {
+    discardTemp(temp);
+    discardTemp(backupTemp);
   }
 }
 
@@ -102,8 +145,7 @@ const DEFAULT_LOCK_WAIT_MS = 3000;
  * 抢不到就指数退避重试，过了 deadline 抛错。
  *
  * **不清理别人的锁**：文件多老都不能证明它的主人已经停了，删掉会放进第二个写者，
- * 反而制造出这把锁本来要防的那种并发。孤儿锁由超时兜着 —— 调用方拿到超时错误自己决定怎么退
- * （providers 那边退成直接写：宁可冒着并发，也不能让用户丢配置）。
+ * 反而制造出这把锁本来要防的那种并发。等待超时会抛错，让调用方保留草稿并允许重试。
  */
 export function withFileLockSync<T>(
   file: string,

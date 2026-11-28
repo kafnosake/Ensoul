@@ -27,7 +27,19 @@ module.exports = {
   description: t('代码诊断：按项目类型跑对应的检查器（tsc / pyright / ruff / go vet / cargo），把错误按文件归好报回来'),
 
   setup(api) {
-    const workspace = api.workspace || '';
+    /*
+     * **要检查的是源码树，不是工作区**（口径见 plugins.ts 的 `codeRoot` 注释）：
+     * 工作区里根本没有 node_modules/typescript、也没有 tsconfig，
+     * 所以以前在"改 ensoul 自己"时这里一律返回
+     * 「这台机器上没找到可用的诊断器」—— 那句话本身没错，但它指的目录选错了。
+     * 源码树不在（打包版）时才退回工作区。
+     */
+    const workspace = (() => {
+      const code = typeof api.codeRoot === 'string' ? api.codeRoot : '';
+      if (code && fs.existsSync(path.join(code, 'tsconfig.json'))) return code;
+      const ws = typeof api.workspace === 'function' ? api.workspace() : (api.workspace || '');
+      return ws;
+    })();
 
     /** 项目里那份依赖在哪：优先本地 node_modules，不上网、不装 */
     const exists = (rel) => {
@@ -189,7 +201,7 @@ module.exports = {
       {
         name: 'type_check',
         level: 'read',
-        kits: ['dev', 'review'],
+        kits: ['dev'],
         description:
           t('对项目跑一次检查，把错误按文件归好报回来（带行号、错误码）。')
           + t('按项目类型自动挑检查器：TypeScript 走 tsc、Python 走 pyright/ruff、Go 走 go vet、Rust 走 cargo check。')

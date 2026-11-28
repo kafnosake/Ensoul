@@ -1,0 +1,125 @@
+.browser-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--panel);
+  color: var(--text);
+  container-type: inline-size;
+}
+
+.browser-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel-2);
+}
+
+.browser-toolbar button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 27px;
+  height: 27px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.browser-toolbar button:hover:not(:disabled) { background: var(--tint-c); color: var(--text); }
+.browser-toolbar button:disabled { opacity: .45; cursor: default; }
+.browser-toolbar button:focus-visible { outline: 1px solid var(--focus-line); }
+.browser-view-compact .browser-toolbar button { min-width: 24px; height: 24px; }
+
+.browser-address {
+  flex: 1;
+  min-width: 0;
+  height: 27px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.browser-address:focus { outline: 1px solid var(--focus-line); }
+
+.browser-zoom {
+  display: flex;
+  gap: 1px;
+  padding-inline: 3px;
+  border-inline: 1px solid var(--line-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 360px) {
+  .browser-zoom { display: none; }
+}
+
+.browser-status {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--dim);
+  font-size: 11px;
+}
+
+.browser-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.browser-guest {
+  display: inline-flex;
+  width: 100%;
+  height: 100%;
+  background: #fff;
+}
+
+.browser-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  background: var(--panel);
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.browser-error strong { color: var(--text); }
+
+.browser-progress {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: var(--accent);
+  transform-origin: left;
+  animation: browser-progress 1.25s ease-out infinite;
+  pointer-events: none;
+}
+
+@keyframes browser-progress {
+  0% { transform: scaleX(.08); }
+  85%, 100% { transform: scaleX(1); opacity: .25; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .browser-progress { animation: none; }
+}

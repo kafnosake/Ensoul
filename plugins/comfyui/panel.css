@@ -1,43 +1,153 @@
-/* ComfyUI 管理器 —— 脸在 plugins/comfyui/panel.tsx，类名以它为真源；变量走 base.css 那套 */
+/* ══════════════════════════════════════════════════════════════════════════
+   ComfyUI 管理器 —— 视觉层 v2「暗房台面」
+
+   为什么重做：上一版每个元素都是「边框 + 圆角 + 浅色底」的三件套 —— 标签是四个
+   围了框的页签、每行工作流是一张小卡片、按钮个个带框。堆起来就是"配色挺干净但
+   一眼看得出是拼出来的"那种界面。这一版把装饰全部撤掉，只留下三样东西：
+
+     1. 发丝线（--cm-rule）—— 所有的"分区"都靠一条 1px 的线，不靠色块；
+     2. 墨色字阶（--cm-ink / 2 / 3 / 4）—— 层次靠字重与明度，不靠彩底；
+     3. 一处强调色 —— 只出现在**当前动作**上：当前标签的底线、选中行的左竖条、
+        focus 的那条线、主按钮。别处一个都不许有。
+
+   数字一律等宽 + tabular-nums（时间戳、张数、大小对齐，扫一眼就有秩序感）。
+   圆角收成两档：3px（控件）/ 4px（卡片）。不做渐变、不做位移悬停、不做缩放。
+
+   ⚠ 这份文件里**结构性规则**（display / flex / overflow / height / min-height）
+     都带着踩坑注释，别为了好看去动它们 —— 会滚不动、会被裁半截的。
+   ══════════════════════════════════════════════════════════════════════════ */
 .cm-root {
+  /* 局部设计变量：全部以 .cm-root 为界，不碰核心那套（别的面板一个字都不动）。
+     颜色从 --text / --panel 派生，所以白天黑夜两套主题自动跟着走。 */
+  --cm-ink: var(--text);
+  --cm-ink-2: var(--text-2);
+  --cm-ink-3: var(--dim);
+  --cm-ink-4: var(--faint);
+  --cm-rule: color-mix(in srgb, var(--text) 13%, transparent);
+  --cm-rule-soft: color-mix(in srgb, var(--text) 8%, transparent);
+  --cm-hover: color-mix(in srgb, var(--text) 5%, transparent);
+  --cm-well: color-mix(in srgb, var(--text) 4%, var(--panel));
+  --cm-on: var(--accent);
+  /* 强调色的"文字版本"：从 accent 往墨色里掺一点，两套主题都读得清。
+     这里**刻意不走核心的 --accent-fg** —— 那支是固定的蓝，而这块面板的 accent
+     是青绿，两个混在一起正是旧界面"撞色"的来源。 */
+  --cm-on-fg: color-mix(in srgb, var(--accent) 82%, var(--text));
+  --cm-r: 3px;
+  --cm-r-lg: 4px;
+  --cm-t: 130ms cubic-bezier(0.2, 0.7, 0.2, 1);
+   /*
+    * ==这一版的重音在"字"和"留白"，不在装饰==
+    *
+    * 上一稿把克制做成了单薄：所有东西都在 11~13px、同一档灰、同一档字重，
+    * 扫过去没有一处能立住视线 —— 那是"干净"，不是"高级"。高级来自**轻重悬殊**：
+    * 大标题 20px 粗衬线配 10.5px 等宽计数，中间没有过渡档；标题纯墨，
+    * 旁注淡到 4 档；分隔全靠发丝线，留白靠 18/26/34 三级。下面这套
+    * 尺寸是**故意拉开**的，别为了"匀称"把它们调近。
+    */
+   --cm-fs-hero: 20px;     /* 栏目大标题（画册栏头） */
+   --cm-fs-title: 15px;    /* 页签 / 卡片标题 / 角色名 */
+   --cm-fs-body: 12.5px;   /* 正文 */
+   --cm-fs-note: 11px;     /* 旁注、按钮 */
+   --cm-fs-num: 10.5px;    /* 计数、大小、时间戳 */
+
+  /*
+   * 作品页沿用面板的明暗主题底色，用细线、间距和字号区分内容层级。
+   *
+   * 所以 `--cm-stage` 直接等于 `--panel`：两套主题下都跟着纸走，零偏差。
+   */
+  --cm-stage: var(--panel);
+  --cm-stage-2: var(--cm-well);
+  --cm-stage-line: var(--cm-rule);
+  --cm-stage-line-2: var(--cm-rule);
+  /* 标题使用衬线字体，控制项使用无衬线或等宽字体。 */
+  --cm-font-title: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", serif;
+
   display: flex;
   flex-direction: column;
   height: 100%;
   min-width: 320px;
   font-size: 13px;
-  color: var(--text);
+  color: var(--cm-ink);
 }
 
-/* ── 标签栏 ── */
+/* ── 标签栏 ──
+ * 不再是「围了框的页签」。就是一行字：名字 + 一枚小号计数，当前那个底下压一条
+ * 强调色短线。间隙撑开（22px），让人读得到"这是四个并列的页面"而不是四个按钮。
+ * 指示器压在栏底那条发丝线上（align-items:stretch），不是悬在文字底下。
+ */
+/*
+ * 标签栏：一行衬线大字 + 小号等宽计数。
+ * 高度 48（不是 40）—— 40 的时候四个页签跟下面那条工具栏挤在一起，
+ * 视线找不到"这一页叫什么"。留白本身就是层次。
+ */
 .cm-tabs {
   display: flex;
-  gap: 4px;
-  padding: 8px 10px 0;
+  gap: 14px;
+  padding: 0 18px;
+  height: 48px;
+  box-sizing: border-box;
   flex: none;
-  align-items: center;
+  align-items: stretch;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-bottom: 1px solid var(--cm-rule);
 }
 .cm-tab {
-  border: 1px solid transparent;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  border: 0;
+  /* ==必须显式写 border-radius==：核心那条 `button { border-radius: var(--r-sm) }`
+     会把 8px 的圆角漏到页签上（它是 `button` 元素），于是页签看起来像一颗
+     被切了角的色块。这里归零 —— 页签是字，不是块。 */
+  border-radius: 0;
   background: none;
-  color: var(--dim);
-  padding: 5px 14px;
-  border-radius: 7px 7px 0 0;
+  padding: 0;
+  color: var(--cm-ink-3);
+  font-size: var(--cm-fs-title);
+  font-family: var(--cm-font-title);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  line-height: 1.6;
   cursor: pointer;
-  font-size: 13px;
-  transition: color var(--ease), background var(--ease), border-color var(--ease);
+  transition: color var(--cm-t);
 }
-.cm-tab:hover { color: var(--text-2); }
-.cm-tab.is-on {
-  color: var(--accent);
-  border-color: var(--line);
-  border-bottom-color: transparent;
-  background: var(--accent-soft);
+/* 底线指示器：常驻但透明，只靠透明度切换 —— 不做位移、不做背景块 */
+.cm-tab::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--cm-on);
+  opacity: 0;
+  transition: opacity var(--cm-t);
 }
+.cm-tab:hover { color: var(--cm-ink-2); }
+/* 当前页：颜色到底 + 字重上到 600 —— 这是四个页签里唯一"重"的一处 */
+.cm-tab.is-on { color: var(--cm-ink); font-weight: 600; }
+.cm-tab.is-on::after { opacity: 1; }
+/* 计数：等宽、最淡的一档 —— 它是旁注，不是名字的一部分（字号差 4.5px，不许调近） */
+.cm-tab-n {
+  font-family: var(--font-code);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--cm-fs-num);
+  letter-spacing: 0.02em;
+  color: var(--cm-ink-4);
+  line-height: 1;
+  font-weight: 400;
+}
+.cm-tab.is-on .cm-tab-n { color: var(--cm-on-fg); }
 
-/* ── 顶部一闪而过的提示 ── */
+/* ── 顶部一闪而过的提示 ──
+ * 不再染成绿色。它是一句旁注，用最淡的一档字色；真出错（warn）才染暖色。
+ */
 .cm-tip {
-  font-size: 12px;
-  color: var(--ok);
+  font-size: 11.5px;
+  color: var(--cm-ink-4);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -46,94 +156,281 @@
 .cm-tip-warn { color: var(--warn); }
 
 /* ── 主体滚动区 ── */
-.cm-body { flex: 1; overflow: auto; padding: 8px 10px 14px; display: flex; flex-direction: column; min-height: 0; }
+/*
+ * 将 ComfyUI 面板的会话区限制在 46% 高度，为工作流与出图控件留出空间。
+ */
+.panel-surface:has(.cm-root) .chatdock:not(.is-full) { max-height: 46%; }
+
+.cm-body { flex: 1; overflow: auto; padding: 12px 18px 20px; display: flex; flex-direction: column; min-height: 0; }
+
+.cm-card-page { gap: 12px; }
+.cm-card-bar, .cm-draw-card-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cm-card-grid, .cm-card-input-grid { display: grid; gap: 10px; }
+.cm-card-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
+.cm-card-input-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); }
+.cm-card-item, .cm-card-fields, .cm-card-asset {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  margin: 0;
+  border: 1px solid var(--cm-rule);
+  border-radius: var(--cm-r-lg);
+}
+.cm-card-item h3 { margin: 0; font-size: var(--cm-fs-body); overflow-wrap: anywhere; }
+.cm-card-field { display: grid; gap: 4px; color: var(--cm-ink-2); }
+.cm-card-field input, .cm-card-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--cm-rule);
+  border-radius: var(--cm-r);
+  color: var(--cm-ink);
+  background: var(--cm-hover);
+  font: inherit;
+}
+.cm-card-field textarea { resize: vertical; }
+.cm-card-params summary { cursor: pointer; }
+.cm-card-params .cm-card-input-grid { margin-top: 8px; }
+.cm-card-summary {
+  color: var(--cm-ink-3);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cm-card-empty { padding: 24px 0; color: var(--cm-ink-4); }
 /* 工作流页：左边一列列表、右边一块画布（右栏空着等选中） */
-.cm-body.cm-split { flex-direction: row; overflow: hidden; gap: 10px; padding: 8px 10px 12px; }
-.cm-pane-left { flex: none; width: 268px; min-width: 210px; overflow: auto; display: flex; flex-direction: column; }
+.cm-body.cm-split { flex-direction: row; overflow: hidden; gap: 18px; padding: 12px 18px 16px; }
+.cm-pane-left { flex: none; width: 268px; min-width: 210px; overflow: auto; display: flex; flex-direction: column; padding-right: 16px; border-right: 1px solid var(--cm-rule-soft); }
 .cm-pane-right { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .cm-list { display: flex; flex-direction: column; }
 
-/* ── 通用条 ── */
-.cm-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.cm-title { font-weight: 600; font-size: 13px; }
-.cm-count { color: var(--faint); font-size: 12px; }
+/* ── 页头（工具栏）──
+ * 这是整块面板唯一"重"的一处：20px 衬线大标题 + 小号等宽计数，两者底部对齐、
+ * 紧挨着，中间不插任何东西；搜索框**只有一条下划线**（画方框会把页头切成
+ * 一块块小格子）；动作按钮推到右端。整条底下压一条发丝线收住。
+ */
+.cm-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.cm-title {
+  font-family: var(--cm-font-title);
+  font-weight: 600;
+  font-size: var(--cm-fs-hero);
+  letter-spacing: 0.03em;
+  line-height: 1.2;
+  color: var(--cm-ink);
+}
+.cm-count {
+  color: var(--cm-ink-4);
+  font-size: var(--cm-fs-num);
+  font-family: var(--font-code);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  /* 跟大标题的基线底部对齐（衬线字自带下沉空隙，纯 center 对齐会显得吊在半空） */
+  align-self: flex-end;
+  padding-bottom: 5px;
+}
+/* 左栏（268px）容不下 20px 的栏头字 —— 那里退回一档，但仍然是衬线 */
+.cm-pane-left .cm-title { font-size: var(--cm-fs-title); letter-spacing: 0.04em; }
 .cm-gap { flex: 1; }
-.cm-note { color: var(--faint); font-size: 12px; line-height: 1.6; padding: 4px 2px; }
-.cm-ok { color: var(--ok); font-size: 12px; }
-.cm-warn { color: var(--warn); font-size: 12px; }
+.cm-note { color: var(--cm-ink-4); font-size: var(--cm-fs-note); line-height: 1.7; padding: 3px 0; }
+.cm-ok { color: var(--ok); font-size: var(--cm-fs-note); }
+.cm-warn { color: var(--warn); font-size: var(--cm-fs-note); }
 .cm-cur { font-family: var(--font-code); font-weight: 600; }
 .cm-mono { font-family: var(--font-code); }
 
-/* 空状态：比普通 note 更醒目一点，给一句明确的下一步 */
+/* 空状态：一条虚线框就够了，不填底色 */
 .cm-empty {
-  border: 1px dashed var(--line);
-  border-radius: 8px;
-  padding: 14px 12px;
-  color: var(--dim);
-  font-size: 12px;
-  line-height: 1.7;
-  background: var(--tint-a);
-  margin-bottom: 6px;
+  border: 1px dashed var(--cm-rule);
+  border-radius: var(--cm-r-lg);
+  padding: 20px 16px;
+  color: var(--cm-ink-3);
+  font-size: var(--cm-fs-note);
+  line-height: 1.8;
+  margin-bottom: 10px;
 }
 
-/* ── 搜索框 ── */
-.cm-search { margin-bottom: 8px; }
+/* ── 搜索框 ──
+ * 页头里那一只（`.cm-wf-search`）**只画下划线**：一条 1px 的线，focus 时亮成
+ * 强调色。画方框的话，页头就变成「标题 + 方框 + 一排按钮」的格子阵 ——
+ * 画册的栏头上不会出现输入框的框。
+ * 工作流页左栏（268px）用它是因为单独一行搜索框会吃掉一整张卡片的高度。
+ */
+.cm-search { margin-bottom: 10px; }
+.cm-wf-search {
+  flex: 0 1 210px;
+  min-width: 0;
+  box-sizing: border-box;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--cm-rule);
+  border-radius: 0;
+  color: var(--cm-ink);
+  padding: 3px 2px;
+  font-size: var(--cm-fs-note);
+  font-family: inherit;
+  transition: border-color var(--cm-t);
+}
+/* 左栏只有 268px：搜索框不许抢满一行（否则标题和两个按钮被挤到第二行） */
+.cm-pane-left .cm-wf-search { flex: 1 1 80px; }
+.cm-wf-search::placeholder { color: var(--cm-ink-4); letter-spacing: 0.02em; }
+.cm-wf-search:focus { outline: none; border-bottom-color: var(--cm-on); }
+/* 标题条在这块左栏里要能换行（计数与两个小按钮会掉到第二行） */
+.cm-wf-top { margin-bottom: 10px; gap: 8px; row-gap: 6px; align-items: baseline; }
+.cm-wf-top .cm-title { flex: none; }
+.cm-wf-top .cm-count { flex: none; }
+/* 「作品」页的页头长相见下面 `.cm-works .cm-bar` 那条（这里不重复定义，免得打架） */
 .cm-search input {
   width: 100%;
   box-sizing: border-box;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
-  padding: 5px 9px;
-  font-size: 12px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--cm-rule);
+  border-radius: 0;
+  color: var(--cm-ink);
+  padding: 5px 2px;
+  font-size: var(--cm-fs-note);
   font-family: inherit;
+  transition: border-color var(--cm-t);
 }
-.cm-search input:focus { outline: none; border-color: var(--accent); }
+.cm-search input:focus { outline: none; border-bottom-color: var(--cm-on); }
 
-/* ── 按钮 ── */
+/* ── 按钮 ──
+ * 这一版**没有彩色按钮**。两种：
+ *   · 默认：纯文字，无框无底，只在悬停时泛一层极淡的墨 —— 一排工具按钮不再像
+ *     一排彩色药丸；
+ *   · .cm-primary：墨色实心（暗主题=近白底黑字，亮主题=黑底白字）。整块面板的
+ *     强调色只留给"当前是哪一页/哪一行"，按钮不该跟它抢。
+ */
 .cm-btn {
-  border: 1px solid var(--line);
-  background: var(--panel-2);
-  color: var(--text-2);
-  border-radius: 6px;
-  padding: 3px 10px;
-  font-size: 12px;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--cm-ink-3);
+  border-radius: var(--cm-r);
+  padding: 4px 10px;
+  font-size: var(--cm-fs-note);
+  font-family: inherit;
+  letter-spacing: 0.02em;
+  line-height: 1.7;
   cursor: pointer;
   white-space: nowrap;
-  transition: border-color var(--ease), color var(--ease), background var(--ease);
+  transition: color var(--cm-t), background var(--cm-t), border-color var(--cm-t), opacity var(--cm-t);
 }
-.cm-btn:hover { border-color: var(--accent); color: var(--accent); }
-.cm-btn.cm-primary { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-
-/* ── 列表卡片 ── */
-.cm-row {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin-bottom: 6px;
-  background: var(--panel-2);
-  position: relative;
-}
-.cm-row-main { display: flex; align-items: baseline; gap: 8px; padding-right: 22px; }
-.cm-row-name {
-  font-family: var(--font-code);
+.cm-btn:hover { color: var(--cm-ink); background: var(--cm-hover); }
+.cm-btn:disabled { opacity: 0.4; cursor: default; background: none; }
+.cm-btn.cm-primary {
+  background: var(--cm-ink);
+  border-color: transparent;
+  color: var(--panel);
   font-weight: 600;
-  font-size: 13px;
-  cursor: pointer;
-  word-break: break-all;
 }
-.cm-row-name:hover { color: var(--accent); }
-.cm-row-size { color: var(--faint); font-size: 11px; flex: none; }
-.cm-row-note { color: var(--dim); font-size: 12px; margin-top: 4px; line-height: 1.5; word-break: break-word; }
-.cm-row-note-muted { color: var(--faint); font-style: italic; }
+.cm-btn.cm-primary:hover { opacity: 0.86; background: var(--cm-ink); color: var(--panel); }
+/* 开关型按钮（只看收藏 / 多选 / 排序…）：开着的时候不是"一块黑"，而是
+   **强调色描边 + 强调色字**，跟主按钮分开 —— 一个筛选条件不该比"生成"更重。 */
+.cm-btn.is-on {
+  color: var(--cm-on-fg);
+  background: color-mix(in srgb, var(--cm-on) 8%, transparent);
+  border-color: color-mix(in srgb, var(--cm-on) 34%, transparent);
+}
+.cm-btn.is-on:hover {
+  color: var(--cm-on-fg);
+  background: color-mix(in srgb, var(--cm-on) 14%, transparent);
+}
+
+/* ── 列表行 ──
+ * 从"每行一张小卡片"改成"每行一条目录条目"：无框无底，靠一条极淡的分隔线
+ * 挨着，选中时左边压一条强调色竖条。105 份排下来像一份目录，不像 105 张卡片。
+ */
+.cm-row {
+  border: 0;
+  border-bottom: 1px solid var(--cm-rule-soft);
+  border-radius: 0;
+  padding: 7px 9px 7px 11px;
+  margin-bottom: 0;
+  background: none;
+  position: relative;
+  transition: background var(--cm-t);
+}
+/* 悬停/选中都不改边框 —— 改背景 + 一条左竖条，重量轻得多 */
+.cm-row-click:hover { background: var(--cm-hover); }
+.cm-row-click.is-sel { background: var(--cm-hover); }
+.cm-row-click.is-sel::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--cm-on);
+}
+/*
+ * 这一行**不许换行**，但名字要拿到伸展权 —— 左栏只有 268px，一行里要放
+ * 名字 + 大小 + 分组徽标，右端还要给三枚悬停动作留 62px 的空白。
+ * 从前两个动作是**行内**文字/图标按钮（占 40px+），把名字挤到 64px，
+ * 于是长名字被 `word-break: break-all` 断成"ac-atlas / -edit"两行，
+ * 整行从 34px 涨到 54px，105 份排下来第一屏只看得见一份半。
+ *
+ * v2 的解法：动作改成**绝对定位的浮层**（`.cm-row-acts2`，不进布局），
+ * 名字改成**单行 + 省略号**（`title` 里有全名），右端只留一段固定空白。
+ * 于是每一行都是 34px 上下，105 份像一份目录。
+ */
+.cm-row-main { display: flex; align-items: center; gap: 7px; padding-right: 62px; }
+/*
+ * 行内那三枚动作（收进常用 / ✨ 提炼 / 删除）是**绝对定位的浮层**：
+ * 进布局就会挤掉名字的宽度，而它们本来就只在悬停时显形 —— 不进布局最省事。
+ * 右端 62px 的空白是给它们留的，所以浮层不会压到名字。
+ */
+.cm-row-acts2 {
+  position: absolute;
+  right: 4px;
+  top: 5px;
+  display: flex;
+  gap: 1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--cm-t);
+}
+.cm-row:hover .cm-row-acts2,
+.cm-row.is-sel .cm-row-acts2 { opacity: 1; pointer-events: auto; }
+/* 图标按钮：20px 见方，语义在 title 上 */
+.cm-ico {
+  flex: none;
+  width: 20px; height: 20px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--cm-r);
+  background: none; color: var(--cm-ink-4);
+  font-size: 11px; line-height: 1; cursor: pointer; padding: 0;
+  transition: color var(--cm-t), background var(--cm-t);
+}
+.cm-ico:hover { color: var(--cm-ink); background: var(--cm-hover); }
+.cm-ico.cm-ico-danger:hover { color: var(--danger); }
+.cm-row-size {
+  color: var(--cm-ink-4);
+  font-size: 10.5px;
+  font-family: var(--font-code);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.cm-row-note { color: var(--cm-ink-4); font-size: 11px; margin-top: 3px; line-height: 1.55; word-break: break-word; }
+/*
+ * 「＋ 加描述」只在**悬停或选中**时出现。
+ *
+ * 为什么：一行卡片里真正要紧的是名字（105 份里认得出是哪份）。而那行占位提示
+ * 是空着的（本来就没有描述），常驻在那儿每条都白占一行 —— 卡片从 40px 变成 52px，
+ * 105 份下来就是多滚 1/4 屏。描述**有内容**的照样常驻（那是信息，不该藏）。
+ */
+.cm-row-addnote { display: none; }
+.cm-row:hover .cm-row-addnote,
+.cm-row.is-sel .cm-row-addnote { display: block; }
+.cm-row-note-muted { color: var(--cm-ink-4); font-style: italic; }
 .cm-row-acts { display: flex; gap: 5px; margin-top: 7px; flex-wrap: wrap; }
-/* 整行可点：点哪儿都进接线图（动作组与编辑框各自 stopPropagation） */
-.cm-row-click { cursor: pointer; transition: border-color var(--ease), background var(--ease); }
-.cm-row-click:hover { border-color: var(--accent); background: var(--accent-soft); }
-.cm-row-click.is-sel { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
-.cm-row-go { margin-left: auto; color: var(--faint); font-size: 11px; flex: none; }
-.cm-row-click:hover .cm-row-go { color: var(--accent); }
+/* 整行可点：点哪儿都进接线图（动作组与编辑框各自 stopPropagation）。
+   悬停/选中的长相见上面「列表行」那一块 —— 这里只管 cursor。 */
+.cm-row-click { cursor: pointer; }
+.cm-row-go { margin-left: auto; color: var(--cm-ink-4); font-size: 11px; flex: none; }
 
 /* ── 行内编辑 ── */
 .cm-edit { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
@@ -142,10 +439,10 @@
 .cm-edit input,
 .cm-edit textarea {
   flex: 1;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
+  background: var(--cm-well);
+  border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r);
+  color: var(--cm-ink);
   padding: 5px 8px;
   font-size: 12px;
   font-family: inherit;
@@ -153,41 +450,107 @@
   box-sizing: border-box;
 }
 .cm-edit input:focus,
-.cm-edit textarea:focus { outline: none; border-color: var(--accent); }
+.cm-edit textarea:focus { outline: none; border-color: var(--cm-on); }
 .cm-edit textarea { resize: vertical; min-height: 44px; line-height: 1.5; }
 
-/* ── 右栏空态：没选工作流时的那块提示 ── */
+/* ── 右栏空态：没选工作流时的那块提示 ──
+ * 不填底、不加粗框，只一条虚线 + 一行说明字，安静地占住那块地方。 */
 .cm-stage-empty {
   flex: 1;
   min-height: 380px;
-  border: 1px dashed var(--line);
-  border-radius: 10px;
+  border: 1px dashed var(--cm-rule-soft);
+  border-radius: var(--cm-r-lg);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 7px;
   text-align: center;
   padding: 20px;
-  background: var(--tint-a);
 }
-.cm-stage-empty-i { font-size: 34px; color: var(--faint); line-height: 1; }
-.cm-stage-empty-t { color: var(--dim); font-size: 13px; }
-.cm-stage-empty-s { color: var(--faint); font-size: 11px; }
+.cm-stage-empty-i { font-size: 22px; color: var(--cm-ink-4); line-height: 1; }
+.cm-stage-empty-t { color: var(--cm-ink-3); font-size: 12.5px; }
+.cm-stage-empty-s { color: var(--cm-ink-4); font-size: 11px; }
 
 /* ── 接线图（SVG 节点图） ── */
 .cm-wiring { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
 .cm-btn-xs { padding: 1px 8px; font-size: 11px; }
+
+/* ── 工作流管理：分组下拉 / 只看常用 / 分组徽标 ── */
+.cm-wf-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.cm-wf-tools select {
+  background: transparent;
+  border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r);
+  color: var(--cm-ink-2);
+  padding: 3px 7px;
+  font-size: 11.5px;
+  font-family: inherit;
+  max-width: 150px;
+}
+.cm-wf-tools select:focus { outline: none; border-color: var(--cm-on); }
+/* 工作流页筛选条（分组下拉 + 只看常用 + 计数）：和上面 .cm-wf-tools 同一套外观 */
+.cm-wf-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--cm-rule-soft);
+}
+.cm-wf-sel {
+  background: transparent;
+  border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r);
+  color: var(--cm-ink-2);
+  padding: 3px 7px;
+  font-size: 11.5px;
+  font-family: inherit;
+  max-width: 150px;
+}
+.cm-wf-sel:focus { outline: none; border-color: var(--cm-on); }
+.cm-wf-only {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--cm-ink-3);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.cm-wf-only input { margin: 0; accent-color: var(--cm-on); }
+/* 分组徽标：不再是彩色药丸 —— 一枚方角小标签，墨字 + 发丝框，像一本书的类目标记 */
+.cm-wf-group {
+  flex: none;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--cm-ink-3);
+  background: none;
+  border: 1px solid var(--cm-rule);
+  border-radius: 2px;
+  padding: 0 4px;
+  margin-left: 2px;
+  line-height: 1.6;
+  transition: opacity var(--cm-t);
+}
 .cm-sum { display: flex; flex-wrap: wrap; gap: 5px; }
 /* 画布：撑满剩余高度，深色底 + 细点阵，像 ComfyUI 原生的栅格 */
 .cm-graph {
   position: relative;
   flex: 1;
   min-height: 380px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  border: 1px solid var(--cm-rule);
+  border-radius: var(--cm-r-lg);
   background-color: var(--code-bg);
-  background-image: radial-gradient(color-mix(in srgb, var(--faint) 30%, transparent) 1px, transparent 1px);
+  background-image: radial-gradient(color-mix(in srgb, var(--cm-ink-4) 32%, transparent) 1px, transparent 1px);
   background-size: 18px 18px;
   overflow: hidden;
   cursor: grab;
@@ -195,70 +558,86 @@
 }
 .cm-graph:active { cursor: grabbing; }
 .cm-graph svg { display: block; }
-/* 连线：默认带一点点透明，高亮时实心发亮 */
+/* 连线：默认只是一条淡线，高亮时才亮起来（强调色只用在"你正看着的那条路"） */
 .cm-edge {
   fill: none;
-  stroke: color-mix(in srgb, var(--accent) 60%, var(--faint));
-  stroke-width: 1.6;
-  transition: opacity var(--ease), stroke var(--ease);
+  stroke: color-mix(in srgb, var(--cm-ink) 22%, transparent);
+  stroke-width: 1.4;
+  transition: opacity var(--cm-t), stroke var(--cm-t);
 }
-.cm-edge.is-on { stroke: var(--accent); stroke-width: 2.4; }
+.cm-edge.is-on { stroke: var(--cm-on); stroke-width: 2; }
 /* 节点盒子 */
 .cm-gnode { cursor: pointer; }
 .cm-gbox {
-  fill: var(--panel-2);
-  stroke: var(--line);
+  fill: var(--panel);
+  stroke: var(--cm-rule-soft);
   stroke-width: 1;
-  transition: stroke var(--ease);
+  transition: stroke var(--cm-t);
 }
-.cm-gbox.is-on { stroke: var(--accent); stroke-width: 2; }
-.cm-gid { font-family: var(--font-code); font-size: 10px; fill: rgba(255,255,255,0.82); }
-.cm-gcls { font-family: var(--font-code); font-size: 11px; font-weight: 600; fill: #fff; }
-.cm-gk { font-family: var(--font-code); font-size: 10px; fill: var(--faint); }
-.cm-gv { font-family: var(--font-code); font-size: 10px; fill: var(--text-2); }
-.cm-gv.is-ref { fill: var(--accent); }
+.cm-gbox.is-on { stroke: var(--cm-on); stroke-width: 1.6; }
+/* 图里的字**必须走变量**：从前写死 #fff / rgba(255,…)，白天主题的 --code-bg 是
+   浅色，那几行字就等于白底白字（一眼看去像接线图丢了标签）。 */
+.cm-gid { font-family: var(--font-code); font-size: 10px; fill: var(--cm-ink-4); }
+.cm-gcls { font-family: var(--font-code); font-size: 11px; font-weight: 600; fill: var(--cm-ink); }
+.cm-gk { font-family: var(--font-code); font-size: 10px; fill: var(--cm-ink-4); }
+.cm-gv { font-family: var(--font-code); font-size: 10px; fill: var(--cm-ink-2); }
+.cm-gv.is-ref { fill: var(--cm-on); }
 .cm-gv.is-ph { fill: var(--warn); font-weight: 600; }
-.cm-gmore { font-size: 10px; fill: var(--faint); }
-.cm-glabel { font-size: 10px; fill: var(--dim); }
+.cm-gmore { font-size: 10px; fill: var(--cm-ink-4); }
+.cm-glabel { font-size: 10px; fill: var(--cm-ink-3); }
 /* 右上角缩放条 / 左下角图例 */
-.cm-zoombar { position: absolute; top: 8px; right: 8px; display: flex; gap: 4px; }
-.cm-zoombar .cm-btn {
-  min-width: 26px;
-  text-align: center;
+.cm-zoombar {
+  position: absolute; top: 8px; right: 8px;
+  display: flex; gap: 2px;
+  padding: 2px;
+  border-radius: var(--cm-r);
   background: var(--pop-a);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--edge);
+  box-shadow: inset 0 0 0 1px var(--cm-rule-soft);
+}
+.cm-zoombar .cm-btn {
+  min-width: 24px;
+  justify-content: center;
+  margin: 0;
+  text-align: center;
+  font-size: 11px;
 }
 .cm-legend {
   position: absolute; left: 8px; bottom: 8px;
-  display: flex; flex-wrap: wrap; gap: 10px;
-  padding: 4px 8px;
-  border-radius: 8px;
+  display: flex; flex-wrap: wrap; gap: 12px;
+  padding: 4px 9px;
+  border-radius: var(--cm-r);
   background: var(--pop-a);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--edge);
+  box-shadow: inset 0 0 0 1px var(--cm-rule-soft);
 }
-.cm-legend-i { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--dim); }
-.cm-legend-i i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+.cm-legend-i { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--cm-ink-3); }
+.cm-legend-i i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 
 /* 占位符 / 关键值高亮 */
 .cm-slot {
-  background: rgba(226, 185, 61, 0.16);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
   color: var(--warn);
-  border-radius: 4px;
+  border-radius: 2px;
   padding: 0 4px;
   font-family: var(--font-code);
   font-size: 11px;
 }
 
-/* ── 小胶囊 ── */
+/* 分组徽标（样式见上面那条）—— 不再需要给浮层动作让位：`.cm-row-main` 右端已留出
+   62px 空白（三枚按钮正好落在那里），徽标永远在它的左边。 */
+
+/* ── 小标签 ──
+ * 从"彩色药丸"改成"方角墨标签"：一条发丝框 + 小字，读起来像技术注释，
+ * 不像一排 UI 徽章。
+ */
 .cm-chip {
-  border: 1px solid var(--line);
-  background: var(--panel-2);
-  color: var(--text-2);
-  border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 11px;
+  border: 1px solid var(--cm-rule-soft);
+  background: none;
+  color: var(--cm-ink-2);
+  border-radius: 2px;
+  padding: 1px 6px;
+  font-size: 10.5px;
   white-space: nowrap;
   display: inline-flex;
   align-items: baseline;
@@ -268,63 +647,676 @@
   text-overflow: ellipsis;
 }
 .cm-chip.cm-mono { font-family: var(--font-code); }
-.cm-chip-k b { color: var(--faint); font-weight: 600; }
+.cm-chip-k b { color: var(--cm-ink-4); font-weight: 600; }
 
 /* ── 行内编辑（点名字改 / 点描述改） ── */
 .cm-name-in {
-  font-family: var(--font-code); font-weight: 600; font-size: 13px;
-  flex: 1; min-width: 0; background: var(--panel);
-  border: 1px solid var(--accent); border-radius: 5px;
-  color: var(--text); padding: 2px 6px;
+  font-family: var(--font-code); font-weight: 500; font-size: 12px;
+  flex: 1; min-width: 0; background: var(--cm-well);
+  border: 1px solid var(--cm-on); border-radius: var(--cm-r);
+  color: var(--cm-ink); padding: 2px 6px;
 }
 .cm-name-in:focus { outline: none; }
-.cm-row-edit { cursor: text; border-radius: 5px; padding: 3px 5px; margin-top: 3px; }
-.cm-row-edit:hover { background: var(--accent-soft); }
-.cm-row-addnote { color: var(--faint); font-style: normal; opacity: 0.75; }
-.cm-row-addnote:hover { opacity: 1; color: var(--accent); }
+.cm-row-edit { cursor: text; border-radius: var(--cm-r); padding: 3px 5px; margin-top: 3px; }
+.cm-row-edit:hover { background: var(--cm-hover); }
+.cm-row-addnote { color: var(--cm-ink-4); font-style: normal; opacity: 0.8; }
+.cm-row-addnote:hover { opacity: 1; color: var(--cm-ink-2); }
 .cm-del {
-  position: absolute; top: 5px; right: 5px;
+  position: absolute; top: 4px; right: 4px;
   border: none; background: none;
-  color: var(--faint); cursor: pointer; font-size: 12px; line-height: 1;
-  border-radius: 5px; padding: 3px 6px; opacity: 0;
-  transition: opacity var(--ease), color var(--ease), background var(--ease);
+  color: var(--cm-ink-4); cursor: pointer; font-size: 11px; line-height: 1;
+  border-radius: var(--cm-r); padding: 3px 6px; opacity: 0;
+  transition: opacity var(--cm-t), color var(--cm-t), background var(--cm-t);
 }
 .cm-row:hover .cm-del, .cm-row.is-sel .cm-del { opacity: 1; }
-.cm-del:hover { color: var(--danger); background: var(--tint-c); }
+.cm-del:hover { color: var(--danger); background: var(--cm-hover); }
 .cm-confirm {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  margin-top: 7px; padding: 7px 9px;
-  border: 1px solid var(--danger); border-radius: 7px;
-  background: color-mix(in srgb, var(--danger) 8%, transparent);
-  font-size: 12px; color: var(--text-2);
+  margin-top: 8px; padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 50%, transparent);
+  border-radius: var(--cm-r);
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+  font-size: 11.5px; color: var(--cm-ink-2);
 }
-.cm-btn.cm-danger { border-color: var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
-.cm-btn.cm-danger:hover { border-color: var(--danger); color: #fff; background: var(--danger); }
+/* 危险动作走一支独立的色：只有它允许带色（撤销不了的事必须一眼认出来） */
+.cm-btn.cm-danger { color: var(--danger); }
+.cm-btn.cm-danger:hover {
+  color: #fff;
+  background: var(--danger);
+}
 
 /* ── 出图规则（左栏底部，常驻） ── */
-.cm-rules { flex: none; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line-soft); }
-.cm-params-head { display: flex; align-items: baseline; gap: 8px; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
-.cm-rules-empty { color: var(--faint); font-size: 11px; line-height: 1.6; margin-bottom: 6px; }
+.cm-rules { flex: none; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--cm-rule-soft); }
+.cm-params-head {
+  display: flex; align-items: baseline; gap: 8px;
+  font-family: var(--cm-font-title);
+  font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em;
+  color: var(--cm-ink-3); margin-bottom: 8px;
+}
+.cm-rules-empty { color: var(--cm-ink-4); font-size: 10.5px; line-height: 1.65; margin-bottom: 8px; }
 .cm-rule {
-  display: flex; align-items: baseline; gap: 7px;
-  padding: 4px 6px; border-radius: 6px; margin-bottom: 3px;
-  background: var(--panel-2); font-size: 12px;
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 3px 0; margin-bottom: 1px;
+  background: none; font-size: 11.5px;
+  border-bottom: 1px solid var(--cm-rule-soft);
 }
-.cm-rule-no { color: var(--accent); font-size: 11px; flex: none; font-weight: 600; }
-.cm-rule-tx { flex: 1; min-width: 0; color: var(--text-2); word-break: break-word; }
+.cm-rule-no {
+  color: var(--cm-ink-4); font-size: 10px; flex: none; font-weight: 600;
+  font-family: var(--font-code);
+  font-variant-numeric: tabular-nums;
+}
+.cm-rule-tx { flex: 1; min-width: 0; color: var(--cm-ink-2); word-break: break-word; }
 .cm-rule-x {
-  flex: none; border: none; background: none; color: var(--faint);
-  cursor: pointer; font-size: 11px; padding: 0 4px; border-radius: 4px;
+  flex: none; border: none; background: none; color: var(--cm-ink-4);
+  cursor: pointer; font-size: 10px; padding: 0 3px; border-radius: 2px;
+  opacity: 0; transition: opacity var(--cm-t), color var(--cm-t);
 }
-.cm-rule-x:hover { color: var(--danger); background: var(--tint-c); }
-.cm-rules-add { display: flex; gap: 5px; margin-top: 6px; }
+.cm-rule:hover .cm-rule-x { opacity: 1; }
+.cm-rule-x:hover { color: var(--danger); }
+.cm-rules-add { display: flex; gap: 5px; margin-top: 8px; }
 .cm-rules-add input {
-  flex: 1; min-width: 0; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 6px; color: var(--text); padding: 4px 8px; font-size: 12px; font-family: inherit;
+  flex: 1; min-width: 0; background: transparent; border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r); color: var(--cm-ink); padding: 4px 8px; font-size: 11.5px; font-family: inherit;
 }
-.cm-rules-add input:focus { outline: none; border-color: var(--accent); }
+.cm-rules-add input:focus { outline: none; border-color: var(--cm-on); }
+
+/* ══ 出图工作台（右栏上半，这块面板的主场） ══ */
+.cm-draw {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  flex: 1;
+  min-height: 0;
+}
+.cm-draw-form { flex: none; display: flex; flex-direction: column; gap: 7px; }
+/* 输入区：无框、只有一条底线（像一张稿纸）。焦点时底线亮成强调色。 */
+.cm-draw-prompt,
+.cm-draw-neg,
+.cm-draw-seed {
+  background: var(--cm-well);
+  border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r);
+  color: var(--cm-ink);
+  padding: 8px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  min-width: 0;
+  box-sizing: border-box;
+  resize: vertical;
+  transition: border-color var(--cm-t), background var(--cm-t);
+}
+.cm-draw-prompt::placeholder,
+.cm-draw-neg::placeholder,
+.cm-draw-seed::placeholder { color: var(--cm-ink-4); }
+.cm-draw-prompt:focus,
+.cm-draw-neg:focus,
+.cm-draw-seed:focus { outline: none; border-color: var(--cm-on); }
+.cm-draw-prompt { min-height: 46px; line-height: 1.55; max-height: 120px; }
+.cm-draw-row { display: flex; align-items: center; gap: 7px; }
+/* 负面词与 seed 同一行：负面词吃满剩下的宽度，seed 固定 140px（见 TSX 里那段注释） */
+.cm-draw-row .cm-draw-neg { flex: 1 1 auto; min-width: 0; }
+.cm-draw-seed { flex: none; width: 140px; }
+
+/*
+ * 舞台：图出来就铺满这块。
+ *
+ * 窄侧栏给预览舞台保留 96px 的最小高度。舞台的最小高度过大会超出
+ * `cm-body.cm-split` 并被裁剪。图片使用 contain，确保整张图都能预览。
+ */
+.cm-draw-stage {
+  flex: 1 1 auto;
+  min-height: 96px;
+  border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r-lg);
+  background: var(--code-bg);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cm-draw-hero { display: block; width: 100%; height: 100%; }
+.cm-draw-hero img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.cm-draw-blank { color: var(--cm-ink-4); font-size: 11.5px; letter-spacing: 0.02em; }
+.cm-draw-wait {
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  color: var(--cm-ink-3); font-size: 11.5px;
+}
+/* 跑图等待：不是一颗转圈的圆环 —— 一条从细到粗、来回扫的发丝线，安静得多 */
+.cm-draw-spin {
+  width: 64px; height: 1px;
+  background: var(--cm-rule);
+  position: relative;
+  overflow: hidden;
+}
+.cm-draw-spin::after {
+  content: '';
+  position: absolute;
+  top: 0; left: -40%;
+  width: 40%; height: 100%;
+  background: linear-gradient(90deg, transparent, var(--cm-on), transparent);
+  animation: cm-scan 1.3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+@keyframes cm-scan {
+  0% { left: -40%; }
+  100% { left: 100%; }
+}
+
+/* 最近几张：横着一排，点开看大图 */
+.cm-draw-strip { flex: none; display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+.cm-draw-thumb {
+  flex: none; width: 54px; height: 54px;
+  border: 1px solid var(--cm-rule-soft); border-radius: var(--cm-r); overflow: hidden;
+  transition: border-color var(--cm-t), opacity var(--cm-t);
+  opacity: 0.85;
+}
+.cm-draw-thumb:hover { border-color: var(--cm-on); opacity: 1; }
+.cm-draw-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* 接线图折叠区 */
+.cm-wiring-wrap { flex: none; }
+.cm-wiring-toggle {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--cm-rule-soft);
+  background: none;
+  color: var(--cm-ink-4);
+  border-radius: var(--cm-r);
+  padding: 5px 10px;
+  font-size: 11px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: color var(--cm-t), border-color var(--cm-t);
+}
+.cm-wiring-toggle:hover { border-color: var(--cm-rule); color: var(--cm-ink-2); }
+.cm-wiring-wrap.is-open .cm-wiring { max-height: 46vh; overflow: auto; }
 
 /* ── 模型页分组 ── */
 .cm-group { margin-top: 8px; }
-.cm-group-title { font-size: 12px; color: var(--dim); margin-bottom: 5px; letter-spacing: 0.04em; }
+.cm-group-title {
+  font-family: var(--cm-font-title);
+  font-size: 11.5px; color: var(--cm-ink-4); margin-bottom: 6px;
+  letter-spacing: 0.06em;
+}
 .cm-group-body { display: flex; flex-wrap: wrap; gap: 5px; }
+
+/* ── 作品页只是同一张纸上的**另一栏**，底色一个字都不动 ──
+ *
+ * 这一整节的存在意义只有一条：把作品页**排得更松**（页头 22/26、图距 16），
+ * 因为这一页的主体是图，留白就是呼吸。底色、字阶、按钮、边框全部和其他页
+ * 共用同一套 —— 一旦给这一页单独换底，整块面板就碎成补丁（那是走过的弯路）。
+ *
+ * `.cm-root.is-stage` 这个 class 仍然挂着（panel.tsx 里按 `tab === 'works'`），
+ * 但它现在**只用来调这一页的间距**，不再是"换皮开关"。
+ */
+.cm-root.is-stage .cm-tabs { height: 52px; }
+.cm-root.is-stage .cm-works { padding: 0; }
+
+/* ── 作品墙（画廊第一页）──
+ * ==这一块是全画的戏眼。==
+ *
+ * 白纸上直接摆图，靠三样东西让它"像个画廊"而不是"像文件夹预览"：
+ *   1. **图的边缘不描边** —— 缩略图上那圈 1px 描边是"商品列表"的做法；
+ *      白纸上图的边缘自己就立得住（图有明度，纸没有）。
+ *   2. **图与图之间用 16px**，不是 6px —— 小于 12px 的时候，眼睛会把相邻两张
+ *      读成一组，墙面就"糊成一片"。
+ *   3. **页头 22/26 的留白**，跟下面那条发丝线一起，把"这一页叫什么"和
+ *      "这一页有什么"分开。
+ */
+.cm-works {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+  background: transparent;
+}
+/* 页头：内边距 22/26 —— 这一页主体是图，留白就是呼吸 */
+.cm-works .cm-bar {
+  margin: 0;
+  padding: 22px 26px 16px;
+  align-items: baseline;
+  border-bottom: 1px solid var(--cm-rule-soft);
+  flex: none;
+}
+.cm-works .cm-empty {
+  margin: 22px 26px;
+}
+
+/* 面板按实际图片比例铺到当前最短的一栏，卡片都留在同一内层。 */
+.cm-wflow {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 20px 26px 26px;
+}
+.cm-work-grid {
+  position: relative;
+  flex: none;
+}
+.cm-works-more {
+  align-self: center;
+  flex: none;
+  margin-top: 16px;
+}
+.cm-work {
+  position: absolute;
+}
+/*
+ * ==暗房里的一张图：不描边、不圆角、不加底色。==
+ *
+ * 从前是 1px 描边 + 4px 圆角 + code-bg 底色 —— 这三样在暗底上全是噪音：
+ *  • 描边在近黑底上等于又画了一圈更黑的线，图被"框"住而不是"浮"着；
+ *  • 圆角把画面切掉四个角（图是作品，它不该被切）；
+ *  • 底色只在图片比容器窄时露出来，露出来那一条就变成一个补丁。
+ * 去掉之后图直接坐落在台面上，靠自己的明度立住 —— 这就是灯箱的效果。
+ *
+ * 悬停只做一件事：把一类**极亮的白线**叠在四周（inset 0 0 0 1px），
+ * 表示"这张可以点开"。不做放大、不做抬升、不做暗角。
+ */
+.cm-work-img {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  overflow: hidden;
+  background: transparent;
+  cursor: zoom-in;
+  line-height: 0;
+  transition: box-shadow var(--cm-t);
+}
+.cm-work-img:hover { box-shadow: inset 0 0 0 1px var(--cm-stage-line-2); }
+/* 选中（多选模式）：一圈强调色 —— 这是这一页唯一允许出现的彩色 */
+.cm-work-img.is-picked {
+  box-shadow: inset 0 0 0 2px var(--cm-on);
+}
+.cm-work-img img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+/* 图像编辑成品的角标：一行小字 + 极淡的底，压在图左上角（右边留给收藏/标记） */
+.cm-work-edit {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  max-width: 62%;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-family: var(--font-code);
+  font-size: 9.5px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.8);
+  background: rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  /* 来源角标只在悬停时显示。 */
+  opacity: 0;
+  transition: opacity var(--cm-t);
+}
+/*
+ * 收藏和删除按钮仅在图片悬停时显示，统一使用白色。
+ * 收藏状态通过填充图标表示。
+ */
+.cm-work-fav,
+.cm-work-del {
+  all: unset;
+  position: absolute;
+  top: 5px;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  color: #fff;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--cm-t), color var(--cm-t);
+  /* 没底就得靠描边立住：花图上白字会糊，这层影子是最后一道保险 */
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+.cm-work-fav { right: 5px; }
+.cm-work-del { right: 29px; }
+/* 收藏和删除操作只在悬停时显示。 */
+.cm-work-img:hover .cm-work-fav,
+.cm-work-img:hover .cm-work-del {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* 已收藏：白色、不染色，只把轮廓填实 —— 状态交给图形本身 */
+.cm-work-fav.is-on { color: #fff; }
+.cm-work-fav:hover { color: #fff; opacity: 1; }
+/*
+ * 删除是危险动作：悬停时也只染到淡红（--danger），不填底 ——
+ * 它跟另外两枚长在一起，一粒实心红块会把整张图的注意力都吸走。
+ */
+.cm-work-del:hover { color: var(--danger); opacity: 1; }
+/*
+ * 悬停：角标（改自 / 中文描述）与文件名一起淡进来。
+ * 都用 opacity + transition，不做 display 切换 —— 那样每次移动鼠标都会重排一次，
+ * 一面几百张图的墙会一卡一卡的。
+ */
+.cm-work-img:hover .cm-work-edit,
+.cm-work-img:hover .cm-work-desc,
+.cm-work-img:hover .cm-work-name-top,
+.cm-work-img:focus-within .cm-work-edit,
+.cm-work-img:focus-within .cm-work-desc,
+.cm-work-img:focus-within .cm-work-name-top {
+  opacity: 1;
+}
+/*
+ * 中文描述：图的下沿内侧、压一层很薄的黑底。
+ * 位置在文件名**上方**（文件名胶囊占底下 32px）—— 两个都只在悬停出现，
+ * 叠在一起就没法看了。
+ */
+.cm-work-desc {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 40px;
+  z-index: 2;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.94);
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--cm-t);
+}
+/*
+ * 文件名压在图片底部：装进一个**独立的半透明胶囊**，再给字加描边。
+ * 只靠一条横贯整幅的渐变不够 —— 遇到花图/亮图，字和背景的明度差太小，照样看不清。
+ * v2：去掉整条渐变黑带 + 四向描边（那套"文字描边"是很典型的低配做法），
+ * 改成一枚 3px 圆角的哑光胶囊，字只留一层柔影。整块比原来轻一半。
+ */
+.cm-work-name-top {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  z-index: 2;
+  margin: 0;
+  padding: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.94);
+  font-family: var(--font-code);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  /*
+   * 文件名也**只在该图上悬停时才出现**（跟「改自」角标、三枚按钮同一个口径）。
+   * 用户看墙面要的是图本身：每张图底下压一条黑条 + 一串时间戳文件名，
+   * 一眼扫过去全被这些字占满，墙就不像墙了。
+   */
+  opacity: 0;
+  transition: opacity var(--cm-t);
+}
+/* 胶囊本体：单独一层，跟文字分开写才好控制内边距 */
+.cm-work-name-top > span {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(4px);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+/* 收藏状态由悬停时的心形图标显示。 */
+
+/*
+ * 多选的勾：被选中的那张在左上角挂一枚小勾（右上角是三枚按钮的位置），
+ * 没选中的不画 —— 墙上不该常驻一排空框。
+ *
+ * 多选模式下「改自」角标要往右让一格（它跟这枚勾抢同一个左上角），
+ * 悬停时两个一起冒出来就叠成一团。
+ */
+.cm-work-img.is-selmode { cursor: pointer; }
+.cm-work-img.is-selmode .cm-work-edit { left: 30px; max-width: calc(62% - 24px); }
+.cm-work-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 3;
+  width: 17px;
+  height: 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.42);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+  transition: background var(--cm-t), box-shadow var(--cm-t);
+}
+.cm-work-check.is-on {
+  background: var(--cm-on);
+  box-shadow: inset 0 0 0 1px var(--cm-on);
+}
+/* 选中那圈内框见上面 `.cm-work-img.is-picked`（暗房里唯一允许的彩色） */
+
+/* ── 大图灯箱 ── */
+.cm-lb {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: rgba(6, 8, 11, 0.9);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 3vh 3vw;
+  cursor: zoom-out;
+}
+.cm-lb img {
+  max-width: 100%;
+  max-height: 82%;
+  object-fit: contain;
+  border-radius: 2px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+}
+/*
+ * 灯箱里的那句中文描述：压在大图下沿，一条，最多两行。
+ * 中心对齐、跟按钮条分开 —— 图很宽时它不该被挤到一边去。
+ */
+.cm-lb-desc {
+  margin-top: 12px;
+  max-width: min(760px, 92%);
+  padding: 6px 12px;
+  border-radius: var(--cm-r);
+  font-size: 12px;
+  line-height: 1.65;
+  color: rgba(255, 255, 255, 0.88);
+  background: rgba(16, 19, 24, 0.9);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  text-align: center;
+  cursor: default;
+}
+.cm-lb-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 5px 12px;
+  border-radius: var(--cm-r);
+  background: rgba(16, 19, 24, 0.92);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  cursor: default;
+  max-width: 92%;
+}
+.cm-lb-name {
+  font-family: var(--font-code);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.9);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 作品操作确认框 */
+/*
+ * 标记为风格卡片 —— 一块居中浮层。
+ *
+ * 遮罩是 .cm-lb（tsx 里外面那层），这里这块是**卡片本体**。
+ * 之前误把卡片写成了 position: fixed; inset: 0，结果它铺满整屏、
+ * 内容被 flex 横着排成一行（输入框飘到中间，看着没法用）。
+ * 卡片就该是：竖排、定宽、居中。
+ */
+.cm-mark-box {
+  width: min(420px, 92vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 18px;
+  border-radius: var(--cm-r-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow-lg), inset 0 0 0 1px var(--cm-rule);
+  cursor: default;
+}
+
+.cm-mark-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--cm-ink);
+  letter-spacing: 0.01em;
+  margin-bottom: 2px;
+}
+
+/* 预览图：按原比例显示，别裁 */
+.cm-mark-thumb {
+  width: 100%;
+  max-height: 200px;
+  object-fit: contain;
+  border-radius: var(--cm-r);
+  box-shadow: inset 0 0 0 1px var(--cm-rule-soft);
+  background: var(--code-bg);
+}
+
+.cm-mark-k {
+  font-size: 10.5px;
+  color: var(--cm-ink-4);
+  margin-top: 2px;
+}
+
+.cm-mark-box input,
+.cm-mark-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--cm-well);
+  border: 1px solid var(--cm-rule-soft);
+  border-radius: var(--cm-r);
+  color: var(--cm-ink);
+  font-size: 12px;
+  font-family: inherit;
+  padding: 7px 9px;
+}
+.cm-mark-box textarea { resize: vertical; min-height: 84px; line-height: 1.6; }
+.cm-mark-box input:focus,
+.cm-mark-box textarea:focus { outline: none; border-color: var(--cm-on); }
+
+.cm-mark-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+  /* 高度固定：状态字进出（"处理中…"）不许把按钮撑高一截。
+     踩过：flex 默认 align-items: stretch，那个多行 span 一出现就把整行拉高，
+     按钮跟着被拉伸，看着像突然胖了一圈。 */
+  min-height: 26px;
+}
+
+/* ── 保存过程中的状态字：改写要几秒，得让人看见"在处理" ── */
+.cm-mark-step {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--cm-ink-4);
+  /* 单行 + 省略号：它一换行就会把整行撑高（就是上面那条坑） */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  align-self: center;
+}
+.cm-mark-acts .cm-btn {
+  flex: none;
+  align-self: center;
+  line-height: 1.5;
+}
+/* 「这张图没有生成记录」这类一句话提示 —— 一行小字，不占版块 */
+.cm-mark-hint {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--cm-ink-4);
+  margin: -2px 0 2px;
+}
+.cm-mark-hint-warn {
+  color: var(--warn);
+}
+/* 用左侧细线区分图像编辑成品提示。 */
+.cm-mark-hint.cm-mark-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 0 3px 9px;
+  margin: 0 0 6px;
+  border-left: 1px solid var(--cm-rule);
+  color: var(--cm-ink-3);
+  font-size: 10.5px;
+}
+.cm-mark-hint.cm-mark-edit b {
+  color: var(--cm-ink-2);
+  font-weight: 600;
+}
+.cm-mark-edit-src {
+  font-family: var(--font-code);
+  font-size: 10px;
+  color: var(--cm-ink-4);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-mark-edit-note {
+  flex: 1 1 100%;
+  color: var(--cm-ink-4);
+  line-height: 1.55;
+}

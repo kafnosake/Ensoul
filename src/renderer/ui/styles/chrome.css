@@ -11,12 +11,21 @@
 .ctx-menu {
   position: fixed;
   z-index: 81;
-  min-width: 168px;
+  width: max-content;
+  min-width: min(168px, calc(100vw - 12px));
+  max-width: calc(100vw - 12px);
   padding: 5px;
   background: var(--pop);
   border: 1px solid var(--line);
   border-radius: 10px;
   box-shadow: var(--shadow), var(--edge); backdrop-filter: var(--glass-blur);
+}
+
+.ctx-menu,
+.art-menu {
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .ctx-menu button {
@@ -33,6 +42,51 @@
 
 .ctx-menu button:hover {
   background: var(--card);
+}
+
+/* 在等主进程回执的那一下：按了就别再让按第二遍（回执没到之前什么都不算了） */
+.ctx-menu button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ctx-menu button:disabled:hover {
+  background: transparent;
+}
+
+/*
+ * 菜单里就地报错那一行 + 「重试」。
+ *
+ * 为什么长在菜单里、不另开浮层：菜单一点就关（ctx-mask 收掉整块），
+ * 弹层/text toast 里的字用户根本来不及看，等于又静默了一回。
+ * 红了这一行、按钮还开着，用户当场就能再按一下。
+ */
+.ctx-menu-err {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 2px 4px;
+  padding: 5px 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid var(--danger);
+  border-radius: 7px;
+}
+
+.ctx-menu-err .ctx-menu-err-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.ctx-menu-err .ctx-menu-retry {
+  flex: none;
+  width: auto;
+  padding: 2px 8px;
+  color: var(--accent);
+  border-color: var(--line);
 }
 
 /* 收面板 / 选面板的那一条：下拉 + 输入 + 按钮 */
@@ -150,6 +204,9 @@
   left: 0;
   min-width: 280px;
   max-width: 440px;
+  max-height: calc(100vh - 46px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   background: var(--pop);
   border: 1px solid var(--line);
@@ -232,8 +289,16 @@
   border-radius: 7px;
 }
 
-.ws-pick-manual button:disabled {
-  opacity: 0.45;
+.ws-pick [aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ws-pick-feedback {
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
 }
 
 .ws-pick-add {
@@ -426,25 +491,37 @@
   font-size: 11.5px;
 }
 
-.cmpfav-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
+/* 下拉正开着 —— 跟「开着就点亮」同一个语言，不然看不出这一下点中了没有 */
+.cmpfav-more-btn.is-on,
+.cmpfav-more-btn:hover {
+  color: var(--text);
+  background: var(--card);
+  border-color: var(--line-hi);
 }
 
+/*
+ * 「»」下拉菜单。
+ *
+ * ==位置/尺寸由 AnchoredPopover 给（它 portal 到 body，带 position: fixed + left/top/width）==，
+ * 这里**只许管长相**：谁再往这儿写 position / top / left，都会在 `.cmpfav` 的
+ * `overflow: hidden` 里被裁成一条缝 —— 那就是"省略号点了没反应"的来历。
+ */
 .cmpfav-menu {
-  position: absolute;
-  top: 26px;
-  left: 0;
-  z-index: 41;
-  min-width: 180px;
-  max-height: 320px;
+  /* 竖排一列：条目是 inline-flex 的按钮（宽度 100%），不进 flex 列就会被排成一行一个换行 */
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* !important：AnchoredPopover 会把 `max-height: 窗口高 - 16` 写成内联样式当保险，
+     那是"别顶出屏幕"的兜底，不是这一栏该有的高度。收着的面板多到几十个时，
+     内联那一条会让菜单一路长下去，这里压回一屏内可滚的 320px。 */
+  max-height: 320px !important;
   overflow-y: auto;
   padding: 5px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--panel-2);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), var(--edge);
+  backdrop-filter: var(--glass-blur);
 }
 
 .cmpfav-menu-item {
@@ -494,4 +571,179 @@
 
 .floating-bar .win-buttons {
   margin-left: auto;
+}
+
+/* ============================================================================
+   产物右键菜单（ui/artifact-menu.tsx）
+   --------------------------------------------------------------------------
+   跟上面 .ctx-menu（标签右键）长得像，但不是同一件事：
+     · .ctx-menu 是**标签栏**的菜单（存成组件 / 关闭其他），一份就够；
+     · 这个挂在**任意产物**上（图、视频、模型、回复底部的文件），
+       条目按后缀现算（"复制图片"只对图出现、"复制文件内容"只对文本出现），
+       所以它自己一层 DOM、自己一份样式，不跟标签菜单共用规则。
+   面板里每一层都 overflow:hidden，所以它 portal 到 body；z-index 要压过
+   .imgview（1000000）—— 在查看器里右键那张大图时菜单得在上面。
+   ========================================================================== */
+
+.art-menu {
+  position: fixed;
+  z-index: 1000001;
+  width: max-content;
+  min-width: min(196px, calc(100vw - 12px));
+  max-width: min(300px, calc(100vw - 12px));
+  padding: 5px;
+  background: var(--pop);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow), var(--edge);
+  backdrop-filter: var(--glass-blur);
+  user-select: none;
+}
+
+/* 顶上那一行文件名：告诉用户"你现在动的是哪一个"，长了就省略 */
+.art-menu-title {
+  padding: 4px 9px 6px;
+  font-size: 11px;
+  color: var(--faint, var(--dim));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+
+.art-menu-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+
+.art-menu-item:hover:not(:disabled) {
+  background: var(--card);
+}
+
+.art-menu-item:disabled {
+  opacity: 0.45;
+}
+
+.art-menu-label {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 右边那行灰字（"用系统默认程序""不离开窗口"）—— 只做注解，不抢视线 */
+.art-menu-hint {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--faint, var(--dim));
+}
+
+.art-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+/* --------------------------------------------------------------------------
+   「另存为」的回执条（同一份 ui/artifact-menu.tsx 的 <ArtifactMenuHost /> 画出来）
+
+   跟菜单是两件事：菜单是**一次点击的临时物**，回执是**那次动作的结果** ——
+   菜单一关它得留在窗口里。所以单独一条样式，不跟 .art-menu 共用规则。
+
+   落点在窗口右下角（"下载完成"那一贯的位置），不挡内容；宽度自己封顶，
+   窗口拉窄也不会顶出去。四种结局只差颜色与按钮：成功一道绿，失败一道红。
+   颜色全走主题变量，不写死。
+   -------------------------------------------------------------------------- */
+
+.art-note {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  /* 比菜单（1000001）低一层：右键下一条时新菜单要压在它上面，不能互相插队 */
+  z-index: 1000000;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text);
+  background: var(--pop);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: var(--shadow), var(--edge);
+  backdrop-filter: var(--glass-blur);
+  user-select: none;
+}
+
+/* 成功：左沿一道绿 —— 跟失败一眼分得开，又不必整句刷红刷绿 */
+.art-note-ok {
+  border-left: 3px solid var(--ok);
+}
+
+/* 失败：左沿一道红 + 正文走 --danger —— 说的是"没成"，旁边还给「重试」 */
+.art-note-fail {
+  border-left: 3px solid var(--danger);
+  color: var(--danger, var(--text));
+}
+
+/* 回执正文：长路径要能省略；全文在 title 里，鼠标停上去就看得到 */
+.art-note-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 「在文件夹里显示」/「重试」：跟菜单项同一套观感，小一号 */
+.art-note-btn {
+  flex: none;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  color: var(--accent-fg);
+  background: var(--accent-soft);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.art-note-btn:hover {
+  border-color: var(--accent);
+}
+
+.art-note-retry {
+  color: var(--text);
+  background: var(--card);
+}
+
+.art-note-retry:hover {
+  border-color: var(--danger);
+}
+
+/* ✕：只表示"我看到了"，不附带第二个动作 */
+.art-note-x {
+  flex: none;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--faint, var(--dim));
+  background: transparent;
+  border: none;
+}
+
+.art-note-x:hover {
+  color: var(--text);
 }

@@ -1,0 +1,18 @@
+{
+  "正文已截断。": "Page text truncated.",
+  "要打开的网址": "URL to open",
+  "请输入有效的 HTTP 或 HTTPS 网址。": "Enter a valid HTTP or HTTPS URL.",
+  "内置浏览器，支持在右栏、面板或离屏会话中打开网页": "Open web pages in the sidebar, a panel, or an offscreen browser session",
+  "在工作台中浏览网页": "Browse the web in the workbench",
+  "已在右栏打开网页：": "Opened in the sidebar: ",
+  "已在浏览器面板打开网页：": "Opened in a browser panel: ",
+  "浏览器面板 ID：": "Browser panel ID: ",
+  "离屏打开失败：": "Failed to open the offscreen page: ",
+  "在内置浏览器打开 HTTP 或 HTTPS 网页。默认离屏并返回正文。用户要看时可挂到右栏，或按要求打开独立面板。": "Open an HTTP or HTTPS page in the built-in browser. By default, read the page offscreen. When requested, show it in the sidebar or a standalone panel.",
+  "独立浏览器面板的标题": "Title for a standalone browser panel",
+  "关闭当前面板的离屏网页": "Close the offscreen page for the current panel",
+  "当前会话没有可用的浏览器宿主。": "No browser host is available for this session.",
+  "已关闭离屏网页。": "Offscreen page closed.",
+  "当前面板没有离屏网页。": "This panel has no offscreen page.",
+  "当前面板无法显示右栏，已改用离屏。": "The sidebar is unavailable for this panel. Opened the page offscreen."
+}

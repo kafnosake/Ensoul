@@ -1,0 +1,147 @@
+/* ============================================================================
+   面板经验 —— 左边目录、右边正文的两栏账本
+
+   样式一律写具体选择器（`.pe-` 前缀）。全局 base.css 的 textarea / pre 样式
+   会渗进插件面板（踩过：便签里的白块输入框），所以这里每一处都自己定。
+   ========================================================================== */
+
+.pe-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  font-size: 13px;
+  color: var(--text-main, #e8ecf4);
+  background: var(--bg-main, #0b0f19);
+}
+
+.pe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  flex: none;
+  border-bottom: 1px solid var(--border-color, #1f2937);
+  background: var(--bg-surface, #111827);
+}
+
+.pe-count {
+  font-weight: 600;
+}
+
+.pe-dir {
+  font-size: 11px;
+  opacity: 0.55;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pe-split {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.pe-list {
+  flex: none;
+  width: 200px;
+  margin: 0;
+  padding: 6px 0;
+  list-style: none;
+  overflow-y: auto;
+  border-right: 1px solid var(--border-color, #1f2937);
+  background: color-mix(in srgb, var(--bg-surface, #111827) 60%, transparent);
+}
+
+.pe-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 12px;
+  cursor: pointer;
+  border-left: 2px solid transparent;
+}
+
+.pe-item:hover {
+  background: color-mix(in srgb, var(--accent, #5b8cff) 12%, transparent);
+}
+
+.pe-item.is-on {
+  border-left-color: var(--accent, #5b8cff);
+  background: color-mix(in srgb, var(--accent, #5b8cff) 18%, transparent);
+}
+
+.pe-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pe-item-meta {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.pe-body {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+}
+
+.pe-hint {
+  opacity: 0.6;
+  line-height: 1.7;
+}
+
+.pe-body-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-color, #1f2937);
+}
+
+.pe-body-head span {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.pe-sec {
+  margin-bottom: 16px;
+}
+
+.pe-sec h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.pe-sec pre {
+  margin: 0;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.65;
+  font-family: inherit;
+  background: var(--bg-surface, #111827);
+  border: 1px solid var(--border-color, #1f2937);
+}
+
+.pe-note {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+/* 窄栏（会话停到侧边时）—— 左边目录让位，只留正文 */
+.panel.chat-side-left .pe-list,
+.panel.chat-side-right .pe-list {
+  width: 132px;
+}

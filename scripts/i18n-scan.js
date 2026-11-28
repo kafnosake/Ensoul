@@ -1,14 +1,6 @@
 /**
- * 文案扫描 —— 把界面里**还没翻**的中文抠出来，交给翻译的人。
- *
- * 为什么要有它：让人直接改 226 个源码文件去套 t() 是灾难（CRLF、JSX、模板串，
- * 一个手滑就是白屏）。改成三步之后，「翻译」和「改代码」彻底分开：
- *
- *   1. node scripts/i18n-scan.js collect src/renderer -o out.json   抠出待翻条目
- *   2. 翻译的人在 out.json 里填 en 字段（**不碰代码**）
- *   3. node scripts/i18n-scan.js merge out.json                     并进词典
- *
- * 于是翻译的人填错词最多是某一句不对，不可能把界面搞崩；改代码的人也不必懂英文。
+ * 扫描代码中的中文文案并导出翻译候选项。填写 JSON 的 en 字段后，
+ * 按 docs/i18n.md 将译文添加到相应词典。
  *
  * 用法：
  *   node scripts/i18n-scan.js scan <目录...>        每个文件还剩多少条
@@ -93,7 +85,7 @@ function merge(file) {
   let s = fs.readFileSync(target, 'utf8');
   const anchor = '\n};\n\nconst DICT';
   const at = s.indexOf(anchor);
-  if (at < 0) throw new Error('找不到 EN 表收尾锚点，别乱动那个文件');
+  if (at < 0) throw new Error('找不到 EN 表的结束位置');
   const esc = (v) => v.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const pairs = [];
   const skipped = [];

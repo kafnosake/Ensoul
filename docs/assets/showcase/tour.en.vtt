@@ -1,0 +1,64 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:01.800
+The poster, conversation, and event checklist share one workspace.
+
+00:00:01.800 --> 00:00:05.600
+Dock a calendar inside the conversation.
+
+00:00:05.600 --> 00:00:08.000
+Detach the conversation into its own window.
+
+00:00:08.000 --> 00:00:10.600
+Choose a model for this panel.
+
+00:00:10.600 --> 00:00:13.200
+Open a file from the screening project.
+
+00:00:13.200 --> 00:00:16.000
+Inspect file access and confirm the execution mode.
+
+00:00:16.000 --> 00:00:19.600
+The playlist says 19:30. Correct it to 19:00 and run the check again.
+
+00:00:19.600 --> 00:00:25.000
+Turn the conversation into a shift table and save it as a component.
+
+00:00:25.000 --> 00:00:28.600
+Search for the venue and read the page in chat.
+
+00:00:28.600 --> 00:00:32.200
+Follow the program link in the built-in browser.
+
+00:00:32.200 --> 00:00:37.400
+Extract timestamped frames from the local opening reel.
+
+00:00:37.400 --> 00:00:40.600
+Open the ComfyUI workflow and inspect its node connections.
+
+00:00:40.600 --> 00:00:43.800
+Browse the artwork and open the Saturday poster.
+
+00:00:43.800 --> 00:00:47.200
+Inspect character and style cards. Apply a style to the workflow.
+
+00:00:47.200 --> 00:00:51.400
+Assign a sticky note to the floor manager. The receipt marks the original note.
+
+00:00:51.400 --> 00:00:53.600
+Open the procedure saved by this agent.
+
+00:00:53.600 --> 00:00:57.800
+Inspect the subagent’s progress and accept the result.
+
+00:00:57.800 --> 00:01:00.600
+Schedule a pre-show reminder with Ebot.
+
+00:01:00.600 --> 00:01:03.200
+Open the reminder’s run record.
+
+00:01:03.200 --> 00:01:05.200
+Inspect the plugins that provide panels and tools.
+
+00:01:05.200 --> 00:01:08.400
+Open a skill and read the instructions the model can load.

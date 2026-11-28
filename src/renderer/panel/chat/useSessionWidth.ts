@@ -4,6 +4,7 @@ import type { Panel } from '../../../shared/types';
 import { api } from '../../core/api';
 import { SESSION_GUTTER, SESSION_W, SESSION_W_MIN } from './constants';
 import { zoomScale, toPanelUnits } from '../../ui/zoom-space';
+import { freezeEmbeds } from '../../ui/freeze-embeds';
 
 /** 停靠侧面时这一栏的默认宽（跟贴底部的 SESSION_W 分开 —— 两种停法量纲不同） */
 export const SESSION_W_SIDE = 360;
@@ -72,6 +73,9 @@ export function useSessionWidth(panel: Panel) {
      */
     const k = zoomScale(bodyEl);
     document.body.classList.add('is-resizing');
+    // 拖这一列的时候面板主体跟着变宽：里面有内嵌网页的话，每帧都要它重新排一次版
+    // （见 ui/freeze-embeds.ts）。钉住它，松手再放。
+    const thaw = freezeEmbeds((bodyEl.closest('.panel-surface') as HTMLElement | null) ?? bodyEl);
 
     let w = panel.chatW ?? SESSION_W;
     let moved = false;
@@ -95,6 +99,7 @@ export function useSessionWidth(panel: Panel) {
       window.removeEventListener('pointerup', up);
       if (raf) cancelAnimationFrame(raf);
       raf = 0;
+      thaw();
       document.body.classList.remove('is-resizing');
       // 只点了一下、没拖：不动它，也不白写一次盘
       if (!moved) return;
@@ -135,6 +140,7 @@ export function useSessionWidth(panel: Panel) {
     // 那一层已经在 --chat-w-side 写入时被反补掉了，不该再算进来。
     const k = zoomScale(host);
     document.body.classList.add('is-resizing');
+    const thaw = freezeEmbeds(host as HTMLElement);
     // 没拖过就用默认宽（SESSION_W_SIDE）—— 跟 CSS 里那个数一致，免得一按就跳。
     let w = panel.chatWSide ?? SESSION_W_SIDE;
     let moved = false;
@@ -155,6 +161,7 @@ export function useSessionWidth(panel: Panel) {
       window.removeEventListener('pointerup', up);
       if (raf) cancelAnimationFrame(raf);
       raf = 0;
+      thaw();
       document.body.classList.remove('is-resizing');
       if (!moved) return;
       paintSide(w);

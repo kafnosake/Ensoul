@@ -171,6 +171,28 @@ const PITFALL_RULES = [
       '3. 重新调用 start_project 或 restart_project。'
     ],
     reference: 'skills/fix-build/SKILL.md §几种看起来像错误的情况'
+  },
+  {
+    id: 'CMD_ARROW_REDIRECT',
+    name: 'Windows cmd 把箭头函数的 `=>` 当成重定向，生成垃圾文件',
+    /*
+     * 判据要有两层：现象层（工作区里冒出名字古怪的文件）与直接层（有人把带 => 的命令贴过来问）。
+     * 同时匹配异常文件名和包含箭头函数的命令。
+     */
+    pattern: /(\$null|console\.log\(|=>.*重定向|重定向.*=>|垃圾文件|多出来.*文件|莫名其妙.*文件|map\(v\s*=>|filter\(.*=>)/i,
+    check(ctx) {
+      return ctx.query && this.pattern.test(ctx.query);
+    },
+    cause: 'Windows 上 run_command 通过 cmd.exe 执行命令。cmd.exe 会将未引用的箭头函数中的 `>` 解析为输出重定向，'
+      + '并用后面的文本作为文件名。核心的 windowsShellTrap 在执行前拦截包含 `=>` 且在引号外使用 `>` 的命令。',
+    solution: [
+      '先确认这些文件是不是垃圾：`dir /a /b` 看名字，`type 文件名` 看内容 —— 引擎日志之类有内容的别删；',
+      '确认是本次误建、且本来不存在的空文件才删（**删东西前先问用户**：这可能不是你的盘）；',
+      '重跑那条命令时把整段代码用**双引号**包起来：`node -e "…=>…"` —— 引号里的 `>` 归子进程自己管；',
+      '或者把代码落进 `.ensoul/tmp/x.js` 再 `node .ensoul/tmp/x.js` 跑；',
+      '要查是哪个面板干的：`node scripts/cache-audit-report.js` 看时间点，或用 grep 搜历史会话里那条命令。'
+    ],
+    reference: 'src/main/agent.ts §windowsShellTrap；scripts/test-shell-trap.js'
   }
 ];
 
@@ -283,6 +305,65 @@ function checkFileEol(filePath) {
   }
 }
 
+/**
+ * 语法校验：优先 `node --check`（只解析不执行，与真正的加载器同一套语法）。
+ * 返回错误描述字符串，没问题返回 null。
+ *
+ * 为什么不用 `new Function`：见 runHealthCheck 里那段注释 —— 它看到的是函数体，
+ * 语义和 CommonJS 模块不等价，还会顺带求值最外层表达式。
+ */
+function checkSyntax(file, source) {
+  try {
+    const r = spawnSync(process.execPath, ['--check', file], {
+      encoding: 'utf8', timeout: 8000, windowsHide: true,
+    });
+    if (r.error) throw r.error;
+    if (r.status === 0) return null;
+    // node --check 把错误写在 stderr，格式形如 /path/x.js:12\n<code>\n^^^\n\nSyntaxError: ...
+    const raw = String(r.stderr || r.stdout || '').trim();
+    const line = /:(\d+)\s*$/m.exec(raw.split('\n')[0] || '');
+    const msg = /(SyntaxError|ReferenceError|TypeError)?:?\s*(.*)$/m.exec(raw.split('\n').filter(Boolean).pop() || '');
+    return [line ? `第 ${line[1]} 行` : '', msg ? msg[2] : raw].filter(Boolean).join('：') || '语法错误';
+  } catch {
+    // 兜底：环境里拿不到 node 就退回老办法，至少别把这项检查整个丢掉
+    try {
+      new Function(`"use strict"; return (function() { ${source} });`);
+      return null;
+    } catch (e) {
+      return e.message;
+    }
+  }
+}
+
+/**
+ * 路由表 `need` 名字核对 —— 见 scripts/check-router-needs.js（那份能单独跑，判据在它那儿）。
+ *
+ * 这里**不重复实现**：直接 spawn 那个脚本，读它的退出码与输出。两边各写一份判据的话，
+ * 迟早一份先改了、另一份还在按老规矩点头。
+ */
+function checkRouterNeeds(ws) {
+  const script = path.join(ws, 'scripts', 'check-router-needs.js');
+  if (!fs.existsSync(script)) return null; // 不是 ensoul 的 checkout，这项不适用
+  const r = spawnSync(process.execPath, [script, '--tools'], {
+    cwd: ws, encoding: 'utf8', timeout: 30000, windowsHide: true,
+  });
+  if (r.error) return null;
+  const out = String(r.stdout || '') + String(r.stderr || '');
+  if (r.status === 0) {
+    const tail = out.trim().split('\n').filter(Boolean).pop() || '';
+    return { category: '提示词路由表', status: 'PASS', detail: tail.replace(/^✓\s*/, '') };
+  }
+  const bad = out.split('\n').filter((l) => l.trim().startsWith('✗')).slice(0, 4);
+  return {
+    category: '提示词路由表',
+    status: 'WARN',
+    detail: bad.length
+      ? `${bad.length} 行路由的 need 名字对不上任何工具（那一整行**永远不出现、也不报错**）：` + bad.join('; ')
+      : t('路由表核对没过，但没解析出具体哪一行'),
+    hint: '跑 `node scripts/check-router-needs.js --tools` 看完整清单',
+  };
+}
+
 /** 运行健康体检 */
 function runHealthCheck(workspaceRoot, api) {
   const ws = workspaceRoot || process.cwd();
@@ -362,16 +443,24 @@ function runHealthCheck(workspaceRoot, api) {
             pluginWarns.push(`plugins/${d.name} 缺少 index.js 入口`);
             continue;
           }
-          // 语法验证检查
-          try {
-            const code = fs.readFileSync(idx, 'utf8');
-            new Function(`"use strict"; return (function() { ${code} });`);
-            // 检查 module.exports 结构
-            if (!code.includes('module.exports')) {
-              pluginWarns.push(`plugins/${d.name}/index.js 未导出 module.exports`);
-            }
-          } catch (syntaxErr) {
-            pluginWarns.push(`plugins/${d.name}/index.js 存在语法错误: ${syntaxErr.message}`);
+          // 语法验证检查 —— **用 node --check，不用 new Function**
+          //
+          // `node --check` 按模块语法解析源码，且不会执行插件。
+          //   · `new Function` 看到的是一段**函数体**，顶层 `return` / `await` / `import`
+          //     的语义和真正按 CommonJS 模块加载时不一样，早退/提前解析都会报假错；
+          //   · 它对 `require` 解析、`module.exports` 之外的模块级错误无能为力；
+          //   · 最要命的是它会**照常求值一次最外层表达式**（挂载期副作用）。
+          // node --check 只解析、不执行，且与真正的加载器同一套语法版本。
+          // new Function 留作兜底：极少数环境里 process.execPath 不可用。
+          const code = fs.readFileSync(idx, 'utf8');
+          const syntaxErr = checkSyntax(idx, code);
+          if (syntaxErr) {
+            pluginWarns.push(`plugins/${d.name}/index.js 存在语法错误: ${syntaxErr}`);
+            continue;
+          }
+          // 检查 module.exports 结构
+          if (!code.includes('module.exports')) {
+            pluginWarns.push(`plugins/${d.name}/index.js 未导出 module.exports`);
           }
         }
       }
@@ -382,9 +471,27 @@ function runHealthCheck(workspaceRoot, api) {
   report.items.push({
     category: '插件健康度',
     status: pluginWarns.length === 0 ? 'PASS' : 'WARN',
-    detail: `已扫描 ${pluginCount} 个插件。${pluginWarns.length === 0 ? '全部语法校验通过' : '发现潜在隐患: ' + pluginWarns.slice(0, 3).join('; ')}`,
+    /*
+     * 以前只报前 3 条，其余静默丢掉 —— 体检报告说"有隐患"却不给全，
+     * 用户只能自己再手查一遍，等于这项检查白做。现在报总数 + 全部条目（有上限）。
+     */
+    detail: `已扫描 ${pluginCount} 个插件。${pluginWarns.length === 0
+      ? '全部语法校验通过'
+      : `发现 ${pluginWarns.length} 处隐患：` + pluginWarns.slice(0, 8).join('; ')
+        + (pluginWarns.length > 8 ? ` …还有 ${pluginWarns.length - 8} 处` : '')}`,
     hint: pluginWarns.length > 0 ? '请修正插件入口文件及 CommonJS 语法' : undefined
   });
+
+  /*
+   * 3b. 路由表的 need 名字是不是真的
+   *
+   * 为什么值得单列一项：`src/main/tool-router.ts` 的每一行带 `need: ['名字', …]`，
+   * 名字写错一个字母 → **那一整行永远不出现、而且不报错**。模型永远不知道这条路由存在，
+   * 人看提示词也看不出少了什么（少一行谁会注意到）。这是"静默失效"里最难查的一类。
+   * 判据本体在 scripts/check-router-needs.js —— 那里能被单独跑，也能被这里叫。
+   */
+  const routerItem = checkRouterNeeds(ws);
+  if (routerItem) report.items.push(routerItem);
 
   // 4. 状态文件合法性检查
   const stateDir = api.dataPath('.ensoul/state');
@@ -516,31 +623,51 @@ function searchDocs(keyword, workspaceRoot) {
   const kw = String(keyword || '').trim().toLowerCase();
   if (!kw) return '请提供搜索关键词';
 
-  const targets = [
-    'AGENTS.md',
-    'CLAUDE.md',
-    'docs/development.md',
-    'docs/runtime-hardening.md',
-    'docs/architecture-review.md',
-    'docs/file-write-safety.md',
-    'docs/reliable-tasks.md',
-    'docs/plugin-spec.md',
-    'skills/ensoul-map/SKILL.md',
-    'skills/fix-build/SKILL.md',
-    'skills/make-plugin/SKILL.md',
-    'skills/add-tool/SKILL.md',
-    'skills/prompt-protocol/SKILL.md'
-  ];
+  /*
+   * 现在的口径：根上的 *.md + docs/**\/*.md + skills/**\/SKILL.md + skills/**\/*.md。
+   * 仍然是**只读**、有上限（文件数与每文件行数都卡），大仓库也不会把这一调用拖死。
+   */
+  const MAX_FILES = 400;
+  const targets = [];
+  const pushMd = (dir, depth, exts) => {
+    if (targets.length >= MAX_FILES || depth < 0) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (targets.length >= MAX_FILES) return;
+      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        pushMd(full, depth - 1, exts);
+      } else if (e.isFile() && exts.some((x) => e.name.endsWith(x))) {
+        targets.push(path.relative(ws, full).replace(/\\/g, '/'));
+      }
+    }
+  };
+  // 根上的规范文档（AGENTS.md / README / CLAUDE.md …）
+  try {
+    for (const e of fs.readdirSync(ws, { withFileTypes: true })) {
+      if (e.isFile() && e.name.endsWith('.md')) targets.push(e.name);
+    }
+  } catch { /* 没有根目录就只剩下面两处 */ }
+  pushMd(path.join(ws, 'docs'), 2, ['.md']);
+  pushMd(path.join(ws, 'skills'), 3, ['.md']);
 
   const results = [];
+  /** 每个文件最多贡献几条 —— 否则一个反复出现的词会把别的文件全挤掉 */
+  const PER_FILE = 3;
   for (const rel of targets) {
+    if (results.length >= 12) break;
     const full = path.join(ws, rel);
-    if (!fs.existsSync(full)) continue;
     try {
       const text = fs.readFileSync(full, 'utf8');
       const lines = text.split('\n');
       let currentSection = path.basename(rel);
-      let matchBuffer = [];
+      let fromThisFile = 0;
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -558,18 +685,19 @@ function searchDocs(keyword, workspaceRoot) {
             line: i + 1,
             snippet
           });
+          fromThisFile += 1;
           if (results.length >= 12) break;
+          if (fromThisFile >= PER_FILE) break;
         }
       }
     } catch {}
-    if (results.length >= 12) break;
   }
 
   if (results.length === 0) {
-    return `在核心文档与技能中未找到包含「${keyword}」的内容。建议缩短关键词或改用 grep 全局搜索。`;
+    return `在核心文档与技能中未找到包含「${keyword}」的内容（扫了 ${targets.length} 份文档）。建议缩短关键词或改用 grep 全局搜索。`;
   }
 
-  let out = `## 文档精准检索结果（关键词: "${keyword}"，共 ${results.length} 处匹配）\n\n`;
+  let out = `## 文档精准检索结果（关键词: "${keyword}"，共 ${results.length} 处匹配 / 扫了 ${targets.length} 份文档）\n\n`;
   for (const r of results) {
     out += `### 📄 ${r.file} > ${r.section} (第 ${r.line} 行)\n` +
            `\`\`\`markdown\n${r.snippet}\n\`\`\`\n\n`;
@@ -590,13 +718,20 @@ module.exports = {
   },
 
   setup(api) {
-    const ws = typeof api.workspace === 'function' ? api.workspace() : (api.workspace || process.cwd());
+    /*
+     * 构建检查优先使用宿主源码树。打包版没有源码路径时使用当前工作区。
+     */
+    const ws = (() => {
+      const code = typeof api.codeRoot === 'string' ? api.codeRoot : '';
+      if (code && fs.existsSync(path.join(code, 'src'))) return code;
+      return typeof api.workspace === 'function' ? api.workspace() : (api.workspace || process.cwd());
+    })();
 
     // 工具 1：智能根因排查与定位
     api.addTool({
       name: 'doctor_diagnose',
       level: 'read',
-      kits: ['dev', 'troubleshoot'],
+      kits: ['dev'],
       description: t('智能分析项目中的报错信息、异常现象或函数符号。自动匹配已知暗坑（CRLF行尾/产物时效/契约同步/穿透/串味等）、定位架构唯一真源与修改落点，并输出诊断与修复建议。'),
       parameters: {
         type: 'object',
@@ -658,7 +793,7 @@ module.exports = {
     api.addTool({
       name: 'doctor_healthcheck',
       level: 'read',
-      kits: ['dev', 'troubleshoot'],
+      kits: ['dev'],
       description: t('一键执行项目与运行时全景健康体检。涵盖构建产物时效、核心代码行尾(CRLF/LF)检查、插件健康度与语法校验、状态持久化JSON完整性及最近日志异常。'),
       parameters: { type: 'object', properties: {} }
     }, () => {
@@ -678,7 +813,7 @@ module.exports = {
     api.addTool({
       name: 'doctor_search_docs',
       level: 'read',
-      kits: ['dev', 'troubleshoot'],
+      kits: ['dev'],
       description: t('在项目的核心文档(docs/)与技能(skills/)中进行切片级精准关键词检索，快速提取相关架构说明与规范，免去翻找全篇文档。'),
       parameters: {
         type: 'object',

@@ -1,0 +1,126 @@
+/* side-term.css —— 右栏那一页「终端」（组件在 src/renderer/panel/SideTerminal.tsx）
+
+   ── 这一块画的是**真终端** ────────────────────────────────────────────
+   主进程用 node-pty 挂载 PTY（Windows 上使用 ConPTY），由 xterm 渲染字节流。
+     · 给 xterm 一块**有确定尺寸**的容器（它靠量像素算列宽，容器塌了就画不出东西）
+     · 顶栏（这一页跑的是什么壳、在哪个目录）
+     · 底边对齐：跟抽屉里别的页一个底
+
+   ==不许给 xterm 内部加 padding==：它的光标位置按字符格算，内部留白会吃掉最后一列
+   （表现是右边永远差半个字）。留白加在容器上，它自己量得进去。 */
+
+.term-page {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  cursor: text;
+}
+
+/* 顶栏：这一页跑的是什么 shell、在哪个目录 —— 一眼看出命令在哪执行 */
+.term-bar {
+  flex: none;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel-2);
+  color: var(--faint);
+  font-size: 11px;
+  cursor: default;
+}
+
+/* 目录是**末尾那截**最有用（当前目录名）：从左边截，留尾部 */
+.term-bar-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.term-restart {
+  flex: none;
+  height: 18px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.term-restart:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.term-restart:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 起不来时的那一句 —— ==不许默默失败==：空白只会让人以为"点了没反应" */
+.term-err {
+  flex: none;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--danger, #d64545) 12%, transparent);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+/*
+ * 进程结束之后那条说明（不是错误，是"这一页现在不能用"）。
+ *
+ * 跟 .term-err 的分界：错误是红的（起不来）、结束是灰的（它干完了）。
+ * 摆成一条不挡滚屏的细条，滚屏还在它下面能翻、能选、能复制。
+ */
+.term-dead {
+  flex: none;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--bg-soft, rgba(128, 128, 128, 0.08));
+  color: var(--dim);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 这一页已经结束：光标别再闪得像还能打字（xterm 自己管光标，这里只压一点不透明度） */
+.term-page[data-alive='false'] .term-host {
+  opacity: 0.85;
+}
+
+/*
+ * xterm 的容器：**必须 flex:1 + min-height:0**，不然它在纵向 flex 里会按内容撑高，
+ * 把底下的东西顶出去（跟 .chatdock 那条血债同一个道理）。
+ * 那点内边距是给字符格留的呼吸缝 —— xterm 量的是容器的 clientWidth，
+ * 这点 padding 它算得进去，所以不算"内部留白"。
+ */
+.term-host {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 6px 2px;
+  background: var(--panel);
+}
+
+/* xterm 的滚动条跟整个界面的细条保持一致（它自己默认那条太粗） */
+.term-host .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+}
+
+.term-host .xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--line-soft);
+  border-radius: 4px;
+}

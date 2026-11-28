@@ -46,8 +46,8 @@ module.exports = {
 };
 ```
 
-- `body` 只认 `messages | code | table | form | web`，非法值**静默当没有**。
-- `kind` 不许撞 `BUILTIN_KINDS`（chat / files / editor / table / form / web）：
+- `body` 只认 `messages | code | table | form`，非法值**静默当没有**。
+- `kind` 不许撞 `BUILTIN_KINDS`（chat / files / editor / table / form）：
   撞了内置赢，声明被忽略，**不报错**。
 - 只声明没脸装不上（控制台一条 warn）；工作区插件（`.ensoul/plugins`）
   的脸是构建期 glob 定死的，**根本带不了脸** —— 要界面就放软件自带的 `plugins/`。
@@ -116,8 +116,7 @@ module.exports = {
    - **矩形里透明的地方不吃鼠标。** 挂件是个矩形，可它看起来只有中间那点东西 ——
      透明处要是不漏给底下的面板，它就是一块**透明的盖子**，底下明明看得见却点不到。
 
-   ==`pointer-events` 是继承的：壳一关，里面**全部**跟着关。== 所以第二半必须你自己写，
-   核心猜不出挂件的形状（圆的表盘？一只鲸鱼娘？只有你知道）：
+   `pointer-events` 会继承到子元素。组件为可交互区域显式设置 `pointer-events: auto`：
 
    ```css
    /* 实心的那几块把鼠标要回来；停靠时这几行等于没写（auto 本来就是默认） */

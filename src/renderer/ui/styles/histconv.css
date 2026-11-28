@@ -1,6 +1,6 @@
 /* histconv.css —— 会话区**左边界**上的「历史会话」小栏（跟右边缘那条便签刻度同一族）
    数据来自 .ensoul/state/histconv/<面板 id>.json（plugins/histconv 写的），界面只负责显示。
-   界面上的动作（跳转 / 改名 / 换标题 / 排序 / 删除）写 histconv.cmd.json 递回插件。
+   界面上的动作（跳转 / 改名 / 换标题 / 排序 / 删除）逐条写入 histconv-inbox。
 
    它是**会话区自己的东西**：贴着消息列的左边缘住在那道留白里，垂直居中，
    **没有边框、没有圆角、没有投影** —— 就是一列裸文字，不是浮窗。
@@ -50,7 +50,7 @@
   z-index: 7;
   display: flex;
   flex-direction: column;
-  /* **垂直居中**——用户点名的：不要从顶上铺下来，居在列的中间 */
+  /* 历史栏条目沿列高居中排列。 */
   justify-content: center;
   min-height: 0;
   /* 裸的：没有边框、圆角、底、投影。它跟便签刻度一样，是会话区自己的一部分 */
@@ -79,6 +79,98 @@
   max-height: 72vh;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* 收起时把入口放在首个分组标题的空白处，不加一行。 */
+.hist-find {
+  position: relative;
+  height: 0;
+  z-index: 1;
+}
+
+.hist-find.is-open {
+  position: sticky;
+  top: 0;
+  display: flex;
+  gap: 3px;
+  height: auto;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--panel-2);
+}
+
+.hist-find-toggle {
+  display: grid;
+  place-items: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 23px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.hist-find:not(.is-open) .hist-find-toggle {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.chatdock.is-side-left .hist-find:not(.is-open) .hist-find-toggle,
+.chatdock.is-side-right .hist-find:not(.is-open) .hist-find-toggle {
+  left: auto;
+  right: 0;
+}
+
+.hist-find-toggle svg {
+  width: 13px;
+  height: 13px;
+}
+
+.hist-find-toggle:hover {
+  background: var(--tint-b);
+  color: var(--text);
+}
+
+.hist-find-toggle:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hist-find-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 5px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+}
+
+.hist-find-input:focus,
+.hist-find-toggle:focus-visible {
+  outline: 1px solid var(--focus-line);
+  outline-offset: -1px;
+}
+
+.hist-row.hist-result {
+  width: 100%;
+  border: 0;
+  background: none;
+  font-family: inherit;
+  text-align: inherit;
+  scroll-margin-top: 28px;
+}
+
+.hist-row.hist-result:hover,
+.hist-row.hist-result[aria-selected="true"] {
+  background: var(--tint-b);
+  color: var(--text);
 }
 
 /* 分组标题：今天 / 昨天 / 7 天内 / 更早。右对齐，跟标题同一列 */
@@ -269,12 +361,8 @@
   cursor: default;
 }
 
-/* 停靠侧面（面板横排）时，这一栏**自己占一栏**，不再盖在消息上。
-   原来它是绝对定位的浮层 —— 侧面本来就只有一条窄栏，再糊上一层历史列表，
-   正文就被压住了（用户原话："挡视线"）。现在它就是 .dock-body 里的一个
-   flex 兄弟：历史栏在一侧、消息列在另一侧，谁也不压谁。
-   宽度由 HistRail 按栏宽算出来（见那边侧栏那段）—— 这是**用户点开的**，
-   不想看就点头栏那颗 ☰ 收掉。 */
+/* 侧停靠时，历史栏与消息列是 .dock-body 中并排的 flex 项，避免遮挡正文。
+   HistRail 按栏宽计算历史栏尺寸，通过头栏切换显隐。 */
 .chatdock.is-side-left .hist-rail,
 .chatdock.is-side-right .hist-rail {
   position: static;
@@ -320,3 +408,401 @@
   text-align: left;
 }
 
+/* ------------------------------------------------------------ 定时任务卡片 */
+/*
+ * 摆在**会话历史的下方**、同一条竖向流里（用户的摆法：历史在上、任务在下）。
+ * 数据来自 plugins/schedule 的白板 state（.ensoul/state/whiteboard.json）——
+ * 每块上带 panelId，只画**这块会话自己的**那几条。
+ *
+ * 一条都没有时整块不渲染（SchedCards 直接返回 null），所以这里不用写"空态"：
+ * 没有定时任务的面板，会话区左边除了历史一个字都不会多出来。
+ */
+.sched-cards {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  /* 跟历史列表隔一道，别挤在一起 */
+  margin-top: 10px;
+  /* 历史很长时先让它滚，任务卡始终看得见 —— 但最多占到这个高度就自己滚 */
+  max-height: 42vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 小标题：一个淡橘黄的点 + 「定时任务」+ 计数 —— 跟侧栏那层底色是同一个色系，
+   两处对得上，用户一眼就知道说的是同一件事 */
+.sched-cards-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 2px 4px 0;
+  font-size: 10px;
+  letter-spacing: 0.4px;
+  color: color-mix(in srgb, #f59e0b 72%, var(--dim));
+}
+
+.sched-cards-head::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: #f59e0b;
+  opacity: 0.85;
+}
+
+.sched-cards-n {
+  padding: 0 4px;
+  border-radius: 99px;
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  color: color-mix(in srgb, #f59e0b 85%, var(--text));
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+/* 一张任务卡：**圆角卡片**，淡橘黄描边 + 极淡底。
+   卡上三行：那句原话 / 什么时候 → 做什么 / 还剩多久。 */
+.sched-card {
+  padding: 6px 9px 7px;
+  border: 1px solid color-mix(in srgb, #f59e0b 26%, var(--line-soft));
+  border-radius: 9px;
+  background: color-mix(in srgb, #f59e0b 7%, var(--card));
+  color: var(--text);
+  cursor: default;
+  transition: border-color 0.12s, background 0.12s;
+  /* 那两颗小按钮要压在卡片右上角 */
+  position: relative;
+}
+
+.sched-card:hover {
+  border-color: color-mix(in srgb, #f59e0b 44%, var(--line-soft));
+  background: color-mix(in srgb, #f59e0b 11%, var(--card));
+}
+
+/* 第一行：那句原话 + 改 / 删两颗小按钮（同一行，按钮让标题自己缩） */
+.sched-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.sched-card-head .sched-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 任务描述最多两行，超出后省略。 */
+.sched-card-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* 第二行：什么时候 → 做什么。箭头很淡，两头的字才是重点 */
+.sched-card-line {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--dim);
+}
+
+.sched-card-when {
+  flex: 0 0 auto;
+  color: color-mix(in srgb, #f59e0b 78%, var(--dim));
+  font-weight: 500;
+}
+
+.sched-card-arrow {
+  flex: 0 0 auto;
+  color: var(--tint-f);
+}
+
+.sched-card-what {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 第三行：还剩多久 + 跑过几次 */
+.sched-card-foot {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 10px;
+  color: var(--tint-f);
+}
+
+.sched-card-left {
+  color: color-mix(in srgb, #f59e0b 70%, var(--tint-f));
+}
+
+.sched-card-runs {
+  margin-left: auto;
+}
+
+/* ------------------------------------------------------------ 改 / 删 */
+
+/* 两颗小按钮：压在卡片右上角，**平常就在**（不再等悬停）。
+   原来是悬停才浮出，结果在这条窄轨道里指针一擦就没了 —— 用户找不到入口。
+   现在是常驻的小字，颜色压得很淡，读卡时不抢眼；指上去才亮。 */
+.sched-card-acts {
+  flex: none;
+  display: flex;
+  gap: 2px;
+  margin-top: -1px;
+}
+
+.sched-act {
+  /* 点得准比好看要紧：11px 的字 + 6px 内边距 = 差不多 18×18 的方块。
+     以前只有 3px 内边距，在这条窄轨道里根本戳不中。 */
+  min-width: 18px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  /* 常驻但要淡：不给底色，免得卡面上糊出两块小方块 */
+  background: none;
+  color: color-mix(in srgb, var(--tint-f) 70%, transparent);
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: center;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+
+.sched-act:hover {
+  color: var(--text);
+  background: var(--tint-c);
+}
+
+/* 「确定删？」那一下：红底白字，跟别的地方删东西一个样子 */
+.sched-act.is-sure {
+  background: rgba(229, 100, 95, 0.9);
+  color: #fff;
+  font-weight: 600;
+}
+
+.sched-act:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 编辑态：卡片就地翻成一叠小表单。这时不再悬停才显按钮（它本来就没有） */
+.sched-card.is-editing {
+  background: color-mix(in srgb, #f59e0b 10%, var(--card));
+  border-color: color-mix(in srgb, #f59e0b 48%, var(--line-soft));
+}
+
+.sched-card.is-editing .sched-card-title {
+  display: block;
+  overflow: visible;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: color-mix(in srgb, #f59e0b 72%, var(--dim));
+  letter-spacing: 0.3px;
+}
+
+/* 一行一条：左边中文标签，右边控件 */
+.sched-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+
+.sched-edit-row > span:first-child {
+  flex: 0 0 auto;
+  min-width: 34px;
+  color: var(--tint-f);
+}
+
+/* 命令那种要多行的：标签上、框在下 */
+.sched-edit-row.is-col {
+  align-items: stretch;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sched-edit-in {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 5px;
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.sched-edit-in:focus {
+  outline: none;
+  border-color: color-mix(in srgb, #f59e0b 55%, var(--line));
+}
+
+.sched-edit-area {
+  resize: vertical;
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.sched-edit-grow {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sched-edit-grow .sched-edit-in {
+  flex: 0 0 52px;
+}
+
+.sched-edit-grow em {
+  font-style: normal;
+  color: var(--tint-f);
+}
+
+/* 周几那七个字母 */
+.sched-edit-days {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sched-day {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 1px 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--tint-f);
+  font-size: 9.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.sched-day.on {
+  border-color: color-mix(in srgb, #f59e0b 55%, var(--line));
+  background: color-mix(in srgb, #f59e0b 20%, var(--card));
+  color: var(--text);
+}
+
+.sched-edit-actions {
+  display: flex;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.sched-btn {
+  flex: 1 1 0;
+  padding: 3px 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--dim);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.sched-btn:hover {
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.sched-btn.is-primary {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--line));
+  background: color-mix(in srgb, #f59e0b 22%, var(--card));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sched-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* ── 白板从外面改过这一条：跟进来的 / 撞车的 / 被拦下的，三种都得看得见 ──────
+   卡片只有 176px 宽，所以这几条一律小字、短句收住。颜色分轻重：
+   跟进来的是「知道了」级别（淡橘）；冲突是「你得动手」级别（偏红）；
+   被拦下的是「这次没保存」级别（偏红但更淡 —— 它不是错，是等一个选择）。 */
+.sched-merge {
+  margin-top: 4px;
+  padding: 3px 6px;
+  border: 1px solid color-mix(in srgb, #f59e0b 30%, var(--line-soft));
+  border-radius: 6px;
+  background: color-mix(in srgb, #f59e0b 10%, var(--card));
+  color: color-mix(in srgb, #f59e0b 70%, var(--text));
+  font-size: 9.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.sched-merge.is-conflict {
+  border-color: color-mix(in srgb, #ef4444 40%, var(--line-soft));
+  background: color-mix(in srgb, #ef4444 9%, var(--card));
+  color: var(--text);
+}
+
+.sched-merge-head {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+/* 一行一个冲突：哪一项 / 两边各是什么 / 两颗按钮 —— 栏窄时自动折行也认得出 */
+.sched-merge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 4px;
+  margin-top: 2px;
+}
+
+.sched-merge-which {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.sched-merge-vals {
+  flex: 1 1 60px;
+  min-width: 0;
+  color: var(--dim);
+  font-size: 9px;
+}
+
+.sched-merge.is-warn {
+  border-color: color-mix(in srgb, #ef4444 34%, var(--line-soft));
+  background: color-mix(in srgb, #ef4444 7%, var(--card));
+  color: color-mix(in srgb, #ef4444 60%, var(--text));
+}
+
+/* 冲突那两颗按钮：小、扁、别抢上面「保存」的注意力 */
+.sched-btn.is-mini {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  font-size: 9px;
+  line-height: 1.7;
+}
+
+/* 侧栏里这张卡也照旧，只是跟着栏宽缩（栏窄了字自己省） */
+.chatdock.is-side-left .sched-cards,
+.chatdock.is-side-right .sched-cards {
+  margin-top: 8px;
+  padding: 0 2px;
+  max-height: 30vh;
+}

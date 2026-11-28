@@ -1,0 +1,20 @@
+{
+  "这个页面没有可读正文。": "This page has no readable text.",
+  "自定义搜索网址": "Custom search URL",
+  "留空使用必应和 DuckDuckGo。也可填写包含 {query} 的公网 HTTPS 网址，用 {count} 表示条数。配置后仅向该服务发送搜索。": "Leave blank to use Bing and DuckDuckGo. To use a specific service, enter a public HTTPS URL containing {query} and optionally {count}. Searches will then go only to that service.",
+  "读取已知公网网址的正文。支持 HTML、纯文本和 JSON。": "Read the text at a known public URL. Supports HTML, plain text, and JSON.",
+  "完整的 HTTP 或 HTTPS 网址": "Full HTTP or HTTPS URL",
+  "正文字符上限，默认 12000，最多 60000": "Maximum text length in characters. Defaults to 12000, up to 60000.",
+  "请输入完整的 HTTP 或 HTTPS 网址。": "Enter a full HTTP or HTTPS URL.",
+  "该网址的响应格式暂不支持读取正文。": "This response format is unsupported for text extraction.",
+  "字符": "characters",
+  "正文已截断，可调大 max_chars 重试。": "Text truncated. Increase max_chars to read more.",
+  "抓取失败：": "Fetch failed: ",
+  "搜公开网页，返回标题、链接和摘要。默认不需要密钥。": "Search public web pages and return titles, links, and snippets. No key is required by default.",
+  "自定义搜索需要包含 {query} 的公网 HTTPS 网址。": "The custom search URL must be a public HTTPS URL containing {query}.",
+  "已取消网页搜索。": "Web search canceled.",
+  "：没有可用的搜索结果": ": no usable search results",
+  "搜索未取得结果。": "Search returned no results.",
+  "联网：抓网页/接口正文（web_fetch）、搜关键词（web_search）": "Fetch public pages or API responses with web_fetch and search by keyword with web_search.",
+  "web_search 需要 query。": "web_search requires a query."
+}

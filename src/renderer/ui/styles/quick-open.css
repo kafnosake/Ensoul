@@ -1,0 +1,54 @@
+.quick-open-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 420;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: clamp(12px, 10dvh, 84px) 12px 12px;
+  background: var(--mask);
+  -webkit-app-region: no-drag;
+}
+
+.quick-open-dialog {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(600px, 100%);
+  max-height: min(70dvh, 480px);
+  padding: 8px 12px 5px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+
+.quick-open-dialog:focus {
+  outline: none;
+}
+
+.quick-open-heading {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-bottom: 5px;
+  padding-left: 3px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.quick-open-dialog .ft-filter {
+  box-sizing: border-box;
+  height: 33px;
+  font-size: 13px;
+}
+
+.quick-open-dialog .ft-list {
+  overscroll-behavior: contain;
+}

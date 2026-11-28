@@ -76,9 +76,18 @@ const WAIT_TTL = 24 * 3600 * 1000;
 const ORPHAN_GRACE = 90 * 1000;
 /** 收件箱最多留几条记录 */
 const INBOX_MAX = 60;
+/**
+ * 一个员工的私人经验本最多存几条。
+ *
+ * 为什么封顶：经验是**给经理挑人用的索引**，不是档案室。一个人攒到四十条时，
+ * 他自己早就不会一条条看了，检索出来的也全是"最近做过的那些"。旧的自然淘汰。
+ */
+const EXP_MAX = 40;
 
 let cmdTimer = null;
 let boardTimer = null;
+/** 上一次收拾地下工位的时刻（见 reapSpawns；五分钟一次就够，别每跳都扫） */
+let lastReap = 0;
 
 // ─────────────────────────────────────────────────── 员工卡（一人一个文件）
 
@@ -150,9 +159,8 @@ function dropAvatars(api, id) {
 /**
  * 卡上的头像字段 → 界面能直接喂 `<img src>` 的地址。
  *
- * **快照里只准出现这个函数的结果** —— base64 一个字节都不许进 dispatch.board.json /
- * eschat.json（那正是这次事故的根子）。file:// 在这个应用里能直接显示，跟对话里发图
- * 是同一条路（见 src/renderer/panel/chat/format.ts 的 shotUrl）。
+ * 快照只保存可供界面直接加载的地址，避免将 base64 图像写入 dispatch.board.json
+ * 或 eschat.json。本地头像沿用对话图片使用的 file:// 地址。
  */
 function avaUrl(api, v) {
   const s = String(v || '').trim();
@@ -207,15 +215,10 @@ const KITS = {
    */
   base: ['dispatch', 'read_file', 'list_dir', 'read_logs', 'restart_project', 'use_skill', 'learn'],
   /** 美术出图：写提示词 + 调 ComfyUI + 发图 / 交付 */
-  art: ['comfyui_status', 'comfyui_models', 'comfyui_workflow', 'comfyui_run', 'comfyui_launch', 'send_image',
+  art: ['comfyui_status', 'comfyui_models', 'comfyui_workflow', 'comfyui_character_card', 'comfyui_run', 'send_image', 'video_probe', 'video_frame', 'video_frames',
     'read_file', 'write_file', 'use_skill', 'learn', 'deliver_result'],
-  /** 像素画师：像素画布那一套工具，**不含 comfyui** —— 出图不归它 */
-  pixel: ['pixel_init', 'pixel_batch', 'pixel_matrix', 'pixel_read', 'pixel_export', 'pixel_import', 'send_image',
-    'read_file', 'write_file', 'use_skill', 'learn', 'deliver_result'],
-  /** 无限画布：读 / 改画布，**不含 comfyui 与像素工具** */
-  canvas: ['canvas_read', 'canvas_edit', 'read_file', 'write_file', 'use_skill', 'learn', 'deliver_result'],
-  /** 文案：读写稿子 + 查资料（含网页与历史会话检索） */
-  copy: ['read_file', 'write_file', 'edit', 'search', 'web_search', 'web_fetch', 'history_search', 'history_read',
+  /** 文案：读写稿子 + 查资料（网页、历史做法与会话） */
+  copy: ['read_file', 'write_file', 'edit', 'search', 'web_search', 'web_fetch', 'recipe_search', 'history_search', 'history_read',
     'use_skill', 'learn', 'deliver_result'],
   /** 核心写码：改代码 + 跑构建 + git 状态 —— 长任务与发布另有 ops / release */
   dev: ['read_file', 'write_file', 'edit', 'search', 'list_dir', 'read_logs',
@@ -226,7 +229,7 @@ const KITS = {
     'list_backups', 'restore_backup', 'use_skill', 'learn', 'deliver_result'],
   /** 待办 / 调度：任务清单与定时提醒 */
   planner: ['todo_write', 'todo_read', 'whiteboard_list', 'whiteboard_node', 'use_skill', 'learn', 'deliver_result'],
-  /** 界面 / 模板：看布局、改组件、存开模板、开浏览器、调插件参数 */
+  /** 界面 / 模板：看布局、改组件、存开模板、调插件参数 */
   ui: ['describe_layout', 'component_declare', 'component_clone', 'component_remove',
     'template_save', 'template_open', 'template_list', 'browser_open', 'plugin_params',
     'read_file', 'edit', 'use_skill', 'learn', 'deliver_result'],
@@ -234,7 +237,7 @@ const KITS = {
   exec: ['read_file', 'write_file', 'edit', 'search', 'list_dir', 'run_command', 'dispatch',
     'todo_write', 'todo_read', 'use_skill', 'learn', 'deliver_result'],
   /** 发布门：能读 diff、能跑 git，但**不给写码那一串** —— 它是审查，不是开发 */
-  release: ['git_status', 'git_ignore', 'packager_status', 'packager_toggle', 'packager_sync', 'read_file', 'list_dir', 'search', 'edit', 'run_command',
+  release: ['git_status', 'git_ignore', 'read_file', 'list_dir', 'search', 'edit', 'run_command',
     'history_search', 'dispatch', 'use_skill', 'learn', 'deliver_result'],
   /**
    * 全量：一个都不裁。'*' 是给核心看的通配 —— 见到它就原样放行，
@@ -254,13 +257,11 @@ const KITS = {
 const KIT_INFO = {
   base: { label: t('基本功能'), when: t('全员底子：派单、读工作区、重启请求、查技能（经理的默认）') },
   art: { label: t('美术出图'), when: t('写提示词、调 ComfyUI、把图交回去') },
-  pixel: { label: t('像素画师'), when: t('像素画布上画、批量刷、导图 —— 不出图、不碰 ComfyUI') },
-  canvas: { label: t('无限画布'), when: t('读画布、改画布节点与连线') },
   copy: { label: t('文案写作'), when: t('读写稿子、查资料（网页 + 历史会话）') },
   dev: { label: t('核心写码'), when: t('改代码、跑构建、看 git 状态') },
   ops: { label: t('运维 / 长任务'), when: t('开后台任务、读日志、备份回滚') },
   planner: { label: t('待办 / 调度'), when: t('任务清单与定时提醒') },
-  ui: { label: t('界面 / 模板'), when: t('看布局、改组件、存开模板、开浏览器、调插件参数') },
+  ui: { label: t('界面 / 模板'), when: t('看布局、改组件、存开模板、调插件参数') },
   exec: { label: t('执行 / 轻量动手'), when: t('跑命令、改文件，顺带判断该不该转派') },
   release: { label: t('发布 / 开源'), when: t('审 diff、跑 git —— 看得见工作区，但不写码') },
   all: { label: t('全量（一个都不裁）'), when: t('天生全能型 —— 什么都能干，只是习惯把活发包给别人') },
@@ -279,122 +280,25 @@ function seedKits() {
   return out;
 }
 
-/** 每个组都会发的那几个通用工具 —— 归哪组由 KITS 写死，不靠名字里的下划线猜 */
-const SHARED_TOOLS = new Set([
-  'list_dir', 'read_file', 'write_file', 'edit', 'search', 'read_logs', 'run_command',
-  'use_skill', 'learn', 'deliver_result', 'send_image', 'dispatch',
-  'todo_write', 'todo_read', 'history_search', 'history_read',
-]);
-
-/**
- * 根据工具名或描述特征智能推断其所属的套件组（防止插件未声明 kits 导致新工具被漏掉）。
- *
- * 分组跟 dispatch 的 KITS 对齐 —— **像素 / 画布 / 运维 / 规划各归各的组**，
- * 不再一律塞进 art / dev：否则勾「美术」会顺带带上画布工具，勾「画布」又拿到出图。
- * 认不出来的一律兜进 dev（新插件的工具至少不会漏给开发）。
- *
- * 与 src/main/agent.ts 里的同名函数逻辑一字不差 —— 改一处就得改另一处。
- */
-function inferKitsForTool(name, desc) {
-  const n = String(name || '').toLowerCase();
-  const d = String(desc || '').toLowerCase();
-  const kits = new Set();
-
-  // 1. 美术出图：ComfyUI 那一套 + 发图
-  if (n.startsWith('comfyui_') || n === 'send_image' || d.includes('comfyui') || d.includes(t('出图'))) kits.add('art');
-
-  // 2. 像素画师 / 无限画布：各归各的组，别再混进美术
-  if (n.startsWith('pixel_')) kits.add('pixel');
-  if (n.startsWith('canvas_')) kits.add('canvas');
-
-  // 3. 运维 / 长任务：后台任务 + 备份回滚
-  if (n.startsWith('job_') || n.includes('backup') || n.startsWith('restore_')) kits.add('ops');
-
-  // 4. 待办 / 调度
-  if (n.startsWith('todo_') || n.startsWith('whiteboard_')) kits.add('planner');
-
-  // 5. 界面 / 模板：看布局、改组件、存开模板、开浏览器、调插件参数
-  if (
-    n.startsWith('component_') ||
-    n.startsWith('template_') ||
-    n === 'describe_layout' ||
-    n === 'browser_open' ||
-    n === 'plugin_params'
-  ) {
-    kits.add('ui');
-  }
-
-  // 6. 版本控制与发布
-  if (n.startsWith('git_') || n.includes('diff') || n.includes('release') || d.includes('git') || d.includes(t('发布'))) {
-    kits.add('dev');
-    kits.add('release');
-  }
-  if (n.startsWith('packager_') || d.includes(t('打包'))) kits.add('release');
-
-  // 7. 文案与信息检索（网页、历史会话）
-  if (
-    n.startsWith('web_') ||
-    n.startsWith('history_') ||
-    n.includes('fetch') ||
-    n.includes('crawl') ||
-    d.includes(t('查资料')) ||
-    d.includes(t('网页'))
-  ) {
-    kits.add('copy');
-  }
-
-  // 8. 构建 / 运行工程
-  if (
-    n.startsWith('project_') ||
-    n.startsWith('build_') ||
-    n.startsWith('start_') ||
-    n.startsWith('stop_') ||
-    n.startsWith('restart_')
-  ) {
-    kits.add('dev');
-  }
-
-  // 9. 兜底：新插件的工具至少别漏给开发组。通用工具（SHARED_TOOLS）不参与推断 ——
-  // 靠名字里的下划线猜，只会把 dev 蹭给所有人。
-  if (!kits.size && !SHARED_TOOLS.has(n) && (n.includes('_') || d.length > 0)) kits.add('dev');
-
-  return Array.from(kits);
-}
-
-/**
- * 动态扩容：用已加载的插件工具对套件组表进行实时丰富
- */
-function expandKitsWithPlugins(baseMap, api) {
-  const map = {};
-  for (const k of Object.keys(baseMap || {})) {
-    map[k] = { ...baseMap[k], tools: (baseMap[k].tools || []).slice() };
-  }
-  if (!api || typeof api.allPluginTools !== 'function') return map;
-  try {
-    const specs = api.allPluginTools();
-    if (!Array.isArray(specs)) return map;
-    for (const spec of specs) {
-      if (!spec || !spec.name) continue;
-      const explicit = Array.isArray(spec.kits) ? spec.kits : [];
-      const inferred = inferKitsForTool(spec.name, spec.description);
-      const targetKits = new Set([...explicit, ...inferred]);
-
-      for (const tKit of targetKits) {
-        if (!map[tKit]) {
-          map[tKit] = {
-            key: tKit,
-            label: t('扩容·') + tKit,
-            when: t('由插件动态声明的新套件组'),
-            tools: [],
-          };
-        }
-        if (!map[tKit].tools.includes(spec.name) && !map[tKit].tools.includes('*')) {
-          map[tKit].tools.push(spec.name);
-        }
+function loadKits(api) {
+  const rules = loadKitRules(api);
+  const map = Object.create(null);
+  for (const row of Object.values(rules)) map[row.key] = { ...row, tools: row.tools.slice() };
+  const resolved = api.resolveToolKits?.(Object.values(rules));
+  if (Array.isArray(resolved)) {
+    for (const row of Object.values(map)) {
+      if (row.key !== 'all') row.tools = [];
+    }
+    for (const row of resolved) map[row.key] = row;
+  } else {
+    // Already running hosts acquire the new registry API on their next restart.
+    for (const spec of api.allPluginTools?.() || []) {
+      if (spec.hidden) continue;
+      for (const key of spec.kits || []) {
+        const row = map[key] ||= { key, label: key, tools: [] };
+        if (!row.tools.includes(spec.name)) row.tools.push(spec.name);
       }
     }
-  } catch {
-    /* 忽略读取失败 */
   }
   return map;
 }
@@ -408,8 +312,8 @@ function expandKitsWithPlugins(baseMap, api) {
  *   文件坏了 / 空的 / 一条都不合法 → 用种子，**但不覆盖用户那份**（他可能正在改）；
  *   一切正常 → 以文件为准。
  */
-let kitsCache = { sig: null, map: null };
-function loadKits(api) {
+let kitsCache = { path: null, sig: null, map: null };
+function loadKitRules(api) {
   const p = api.dataPath(KITS_FILE);
   let sig = 'none';
   try {
@@ -418,7 +322,7 @@ function loadKits(api) {
   } catch {
     sig = 'none';
   }
-  if (kitsCache.sig === sig && kitsCache.map) return expandKitsWithPlugins(kitsCache.map, api);
+  if (kitsCache.path === p && kitsCache.sig === sig && kitsCache.map) return kitsCache.map;
 
   let map = seedKits();
   if (sig === 'none') {
@@ -446,7 +350,7 @@ function loadKits(api) {
     try {
       const j = JSON.parse(fs.readFileSync(p, 'utf8'));
       const list = Array.isArray(j && j.kits) ? j.kits : [];
-      const built = {};
+      const built = Object.create(null);
       for (const k of list) {
         const key = String((k && k.key) || '').trim();
         if (!key || !Array.isArray(k && k.tools)) continue;
@@ -454,6 +358,7 @@ function loadKits(api) {
           key,
           label: String((k && k.label) || key),
           when: String((k && k.when) || ''),
+          type: String(k.type || '').trim() || undefined,
           tools: k.tools.map((t) => String(t).trim()).filter(Boolean),
         };
       }
@@ -462,39 +367,36 @@ function loadKits(api) {
       /* 坏了就用种子 —— 一个配置文件不该让整个编制开不了工 */
     }
   }
-  kitsCache = { sig, map };
-  return expandKitsWithPlugins(map, api); // dynamic expansion
+  kitsCache = { path: p, sig, map };
   return map;
 }
 
-/** 面板要的套件组清单（key + 人话名 + 场景 + 工具名单） */
-function kitOptions(api) {
-  return Object.values(loadKits(api));
-}
 
 /**
  * 卡上没写 kit 时，按岗位推一个。
  *
  * **顺序即规则，别调**：
- *   1. 开源组经理是唯一例外 —— 它自己审 diff、自己跑 git，不是纯路由；
- *   2. 其余经理一律 base —— 挑人、转发原话、回执，就是它的全部工作。
- *      部门技能（文案稿、美术图）是**他手下的人**干的活，不能因为"他在文案组"
- *      就把写稿的工具配给他（那样他既费 token，又更容易自己上手越界）。
- *   3. 剩下的按部门给成员的活。
+ *   1. 识别为开源岗位时使用 release 套件，包括经理。
+ *   2. 其他经理使用 base 套件处理指派、转发和回执。
+ *   3. 其余员工按部门与岗位职责推断套件。
  */
 function defaultKit(card) {
   const dept = String((card && card.dept) || '');
   const isMgr = String((card && card.role) || '') === 'manager';
   if (dept.includes(t('开源'))) return 'release';
   if (isMgr) return 'base';
-  if (dept.includes(t('像素'))) return 'pixel';
-  if (dept.includes(t('画布'))) return 'canvas';
+  if (dept.includes(t('像素'))) return 'art';
   if (dept.includes(t('美术'))) return 'art';
   if (dept.includes(t('运维'))) return 'ops';
-  // 「策划」是本工作室的实际部门名，「规划」是岗位通称 —— 两个都认
+  // 同时识别「策划」和「规划」这两个常见岗位名称。
   if (dept.includes(t('规划')) || dept.includes(t('策划'))) return 'planner';
   if (dept.includes(t('文案'))) return 'copy';
   if (dept.includes(t('开发'))) return 'dev';
+  if (/^通用(?: \d+)?$/.test(dept)) {
+    const duty = String(card.intro || card.name || '');
+    if (/缩略图|生图|出图|图像处理|修图|生成图片|生成插画|美术设计|图片编辑/i.test(duty)) return 'art';
+    if (/校对|撰稿|文案|摘要|翻译/.test(duty)) return 'copy';
+  }
   return 'exec';
 }
 
@@ -509,7 +411,6 @@ function kitList(card) {
     ? card.kits.map((k) => String(k).trim()).filter(Boolean)
     : [];
   // 没勾的人：base 是底子，再叠一个岗位组 —— 基本功能本就该人人有。
-  // （旧写法 [defaultKit(card)] 会让回退的人漏掉 base：开发组成员只拿到 dev，没有 dispatch。）
   const byPost = defaultKit(card);
   return own.length ? own : (byPost === 'base' ? ['base'] : ['base', byPost]);
 }
@@ -524,40 +425,28 @@ function kitList(card) {
  *
  * 套件 key 也写入清单；组被删掉或工具改名时，核心按剩余匹配发放，不扩大授权。
  */
-function toolsOf(api, card) {
-  const defs = loadKits(api);
+function toolsOf(api, card, defs = loadKits(api)) {
   const picked = kitList(card);
-  const out = [];
-  const seen = new Set();
-  const pickedSet = new Set(picked);
-  if (pickedSet.has('all')) return ['*'];
-  for (const key of Object.keys(defs)) {
-    if (!pickedSet.has(key)) continue;
-    for (const t of defs[key].tools) {
-      if (seen.has(t)) continue;
-      seen.add(t);
-      out.push(t);
-    }
-  }
-  if (api && typeof api.allPluginTools === 'function') {
-    try {
-      const allSpecs = api.allPluginTools();
-      if (Array.isArray(allSpecs)) {
-        for (const spec of allSpecs) {
-          if (!spec || !spec.name || seen.has(spec.name)) continue;
-          const specKits = new Set([...(Array.isArray(spec.kits) ? spec.kits : []), ...inferKitsForTool(spec.name, spec.description)]);
-          if (Array.from(specKits).some((k) => pickedSet.has(k))) {
-            seen.add(spec.name);
-            out.push(spec.name);
-          }
-        }
-      }
-    } catch {
-      /* 忽略读取失败 */ } } for (const k of picked) { if (!seen.has(k)) { seen.add(k); out.push(k); } } if (false) { {
-    }
-  }
+  if (picked.includes('all')) return ['*'];
+  const out = [...new Set([...picked.flatMap(key => defs[key]?.tools || []), ...picked])];
   if (out.includes('dispatch') || out.includes('subagent_run')) {
     for (const name of ['task_status', 'task_cancel']) if (!out.includes(name)) out.push(name);
+  }
+  if ((out.includes('dispatch') || out.includes('deliver_result')) && !out.includes('dispatch_inbox')) {
+    out.push('dispatch_inbox');
+  }
+  /**
+   * 每个员工**必备**的两样东西 —— 由这里兜住，不靠套件组表配得对不对：
+   *
+   *   · `remember` / `recall`：每个员工都需要读写自己的经验记录，
+   *     因此两个工具始终可用，不依赖可编辑的调度套件配置。
+   *   · `subagent_run`：员工的主战场已转移到子代理 —— 他得能把自己手上的一件活
+   *     拆成几件并发做（**经理不给**，他的活是挑人 + 转发，给了只会让他自己埋头干）。
+   */
+  for (const name of ['remember', 'recall']) if (!out.includes(name)) out.push(name);
+  if (String(card && card.role) !== 'manager' && !out.includes('subagent_run')) out.push('subagent_run');
+  if (out.length > 40) {
+    for (const name of ['tool_catalog', 'tool_find']) if (!out.includes(name)) out.push(name);
   }
   return out;
 }
@@ -602,8 +491,8 @@ function normCard(raw, fallbackId) {
     history: Array.isArray(c.history)
       ? c.history.slice(-HIST_MAX).map((h) => ({
           at: Number((h && h.at) || 0),
-          task: String((h && h.task) || '').slice(0, 200),
-          note: String((h && h.note) || '').slice(0, 300),
+          task: String((h && h.task) || ''),
+          note: String((h && h.note) || ''),
         }))
       : [],
     /**
@@ -616,12 +505,198 @@ function normCard(raw, fallbackId) {
           .slice(-LEARN_MAX)
           .map((l) => ({
             name: String((l && l.name) || '').trim().slice(0, 80),
-            how: String((l && l.how) || '').slice(0, 500),
+            how: String((l && l.how) || ''),
             at: Number((l && l.at) || 0),
           }))
           .filter((l) => l.name)
       : [],
   };
+}
+
+/**
+ * 技能根（工作区）—— 核心 skills.ts 扫的第一个根。
+ * 写进这里当轮就能 use_skill 取到，换面板、换会话也还在。
+ */
+const SKILLS = '.ensoul/skills';
+const skillsDir = (api) => api.dataPath(SKILLS);
+
+/** 目录名：只挡路径非法字符，中文原样留着（NTFS/APFS 都好好的，人看着也好找） */
+function slugOf(name) {
+  return String(name || '')
+    .trim()
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '-')
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '')
+    .slice(0, 60);
+}
+
+/** 读一份 SKILL.md 的 name（只认 frontmatter 里那一行；读不到就返回空串） */
+function skillNameOf(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    if (!m) return '';
+    for (const line of m[1].split(/\r?\n/)) {
+      const i = line.indexOf(':');
+      if (i > 0 && line.slice(0, i).trim() === 'name') {
+        return line.slice(i + 1).trim().replace(/^["']|["']$/g, '');
+      }
+    }
+  } catch {
+    /* 读不出来就当没这个名字 */
+  }
+  return '';
+}
+
+/**
+ * 把一条工作流写成**真技能**：<工作区>/.ensoul/skills/<目录>/SKILL.md
+ *
+ * 为什么要落成 SKILL.md、而不是只在角色卡里记一行：
+ *   卡里的 learned 只保存名字和一段 how。技能清单和 use_skill 读取技能根目录下的
+ *   SKILL.md，落盘后其他面板和会话才能使用该技能。
+ *
+ * 同名覆盖：认 frontmatter 的 name，不认目录名 —— 目录可能是 -2、-3，
+ * 技能还是那一个。
+ */
+function writeSkill(api, want) {
+  const name = String((want && want.name) || '').trim().slice(0, 80);
+  if (!name) return null;
+  const how = String((want && want.how) || '').trim();
+  const when = String((want && want.when) || '').trim();
+  const firstLine = (String(how).split(/\r?\n/).find((l) => l.trim()) || '').trim();
+  const desc = String((want && want.description) || '').trim() || firstLine || name;
+  const root = skillsDir(api);
+
+  // 同名先找（认 frontmatter）
+  let dir = '';
+  try {
+    for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      const file = path.join(root, e.name, 'SKILL.md');
+      if (skillNameOf(file) === name) { dir = path.join(root, e.name); break; }
+    }
+  } catch {
+    /* 目录还不存在：下面会建 */
+  }
+  if (!dir) {
+    const slug = slugOf(name) || `skill-${createHash('sha256').update(name).digest('hex').slice(0, 8)}`;
+    const base = path.join(root, slug);
+    dir = base;
+    let n = 2;
+    while (fs.existsSync(path.join(dir, 'SKILL.md'))) { dir = `${base}-${n}`; n += 1; }
+  }
+
+  // 一起带上的脚本：拷进 scripts/，技能里只写相对路径 —— 技能目录要能整个搬走
+  const copied = [];
+  const missing = [];
+  const files = Array.isArray(want && want.files) ? want.files.map(String).filter(Boolean) : [];
+  if (files.length) {
+    const scriptsDir = path.join(dir, 'scripts');
+    for (const raw of files) {
+      const abs = path.isAbsolute(raw) ? raw : path.join(api.workspace || '.', raw);
+      try {
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) { missing.push(raw); continue; }
+        fs.mkdirSync(scriptsDir, { recursive: true });
+        const base = path.basename(abs);
+        fs.copyFileSync(abs, path.join(scriptsDir, base));
+        if (!copied.includes(base)) copied.push(base);
+      } catch {
+        missing.push(raw);
+      }
+    }
+  }
+
+  const lines = [
+    '---',
+    `name: ${name}`,
+    `description: ${desc.slice(0, 300).replace(/\r?\n/g, ' ')}`,
+    ...(when ? [`whenToUse: ${when.slice(0, 200).replace(/\r?\n/g, ' ')}`] : []),
+    '---',
+    '',
+    how || '（步骤还没写 —— 下次跑通之后补上）',
+  ];
+  if (copied.length) {
+    lines.push('', '## 一起带上的脚本', ...copied.map((c) => `- scripts/${c}`));
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), lines.join('\n') + '\n', 'utf8');
+  return { name, dir, file: path.join(dir, 'SKILL.md'), copied, missing };
+}
+
+/**
+ * 技能库的根 —— 核心扫的就是这根（见 src/main/skills.ts 的 skillRoots，rank 10）。
+ *
+ * 为什么写到这里而不是卡里：**卡里的 learned 不是技能**。核心的技能清单只认
+ * `<根>/<名>/SKILL.md`（或根上的 `<名>.md`），它一个字节都不读角色卡 ——
+ * 所以从前“存成技能”实际只存了一条流水账：use_skill 取不到、清单里不出现、
+ * 换块面板就看不见。写到这根下面，下一轮它就在清单里了（scanSkills 每次现扫盘）。
+ */
+const SKILLS_REL = '.ensoul/skills';
+
+/** 工作流名 → 目录名。只留安全字符，不空、不撞号（同一个名覆盖同一份，幂等） */
+function skillSlug(name) {
+  const raw = String(name || '').trim();
+  const ascii = raw
+    .replace(/[^\w\u4e00-\u9fa5-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return ascii || `skill-${Date.now().toString(36)}`;
+}
+
+/** frontmatter 里的值不能带换行（一行一个键），折成一行 */
+const oneLine = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+
+/**
+ * 把一份工作流写成技能：`.ensoul/skills/<slug>/SKILL.md`。
+ *
+ * 写成`目录 + SKILL.md`而不是根上的扁平 `.md`：这样能把脚本、示例一起摆进同一个
+ * 目录（`scripts/`），而“这个技能带着能直接跑的东西”正是复用的关键 ——
+ * 只写一段文字说明的话，下一个人还是得从头再写一遍。
+ *
+ * 返回 { file, dir }；写不进去就该报错给模型（它得知道没写上），不静默。
+ */
+function writeSkillFile(api, name, how, files) {
+  const root = path.join(api.workspace || '.', SKILLS_REL);
+  const slug = skillSlug(name);
+  const dir = path.join(root, slug);
+  fs.mkdirSync(dir, { recursive: true });
+  // 带上的脚本 / 示例：拷进 scripts/，正文里给出相对路径与跑法
+  const copied = [];
+  for (const f of (Array.isArray(files) ? files : []).slice(0, 8)) {
+    const rel = String(f || '').trim();
+    if (!rel) continue;
+    const abs = path.isAbsolute(rel) ? rel : path.join(api.workspace || '.', rel);
+    try {
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const to = path.join(dir, 'scripts', path.basename(abs));
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(abs, to);
+      copied.push({ from: rel, at: `scripts/${path.basename(abs)}` });
+    } catch {
+      /* 拷不动就跳过 —— 技能本体还是要写 */
+    }
+  }
+  const body = String(how || '').trim();
+  const when = oneLine(body.split(/\r?\n/)[0], 120) || '需要复用这条工作流时';
+  const desc = oneLine(body, 240) || String(name || '').trim();
+  const lines = [
+    '---',
+    `name: ${slug}`,
+    `description: ${desc}`,
+    `whenToUse: ${when}`,
+    '---',
+    '',
+    `# ${String(name || slug).trim()}`,
+    '',
+    body || '（没写步骤要点 —— 下次重新跑一遍并把它补全）',
+  ];
+  if (copied.length) {
+    lines.push('', '## 随带脚本', '', '下面这些已经拷进本技能目录，直接用就行，不要重新写一份：');
+    for (const c of copied) lines.push(`- \`${c.at}\` ← 原 \`${c.from}\``);
+  }
+  const file = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(file, lines.join('\n'), 'utf8');
+  return { file, dir, copied };
 }
 
 function readCard(api, id) {
@@ -671,6 +746,180 @@ function dropCard(api, id) {
   dropAvatars(api, id);
 }
 
+// ─────────────────────────────── 员工"地下开工"登记表（谁开的那一块是谁在干）
+//
+// 派单改成"一次一开"之后，一个员工同时可以有好几枚在跑，而每一枚都是一块**隐藏的
+// 派生面板**（derivedFrom = 派单它的那块面板，关掉不留档）。这些面板的标题是"人名 · 任务名"，
+// 靠标题认人一旦同时开两枚就认岔 —— 所以**另立一张登记表**：panelId → 是谁。
+//
+// 它也是 remember / recall 认人的第二条路：子代理那块面板上 ctx.panelId 是**它自己**，
+// 卡上的 panel 字段（常驻工作面的 id）跟它毫无关系。不查这张表，员工在自己分身的
+// 面板上连"我是谁"都答不上来（经验会记到一个没有名字的人头上）。
+// 同样的道理适用于 harvestSettled：认承办人时先查这张表，再退回令牌 / 标题。
+
+const SPAWNS_FILE = '.ensoul/state/dispatch.spawns.json';
+const SPAWN_MAX = 800;
+
+/**
+ * 开工登记表的读缓存。
+ *
+ * 为什么要有：`whoOfPanel` 每轮每块面板都会被问好几次（认经理、认令牌持有人、收工记账），
+ * 每次都 JSON.parse 一遍就是白花 —— 这张表只在"又开出一枚工位"时才变，
+ * 而它一变 mtime/size 必然变。所以按 (mtime,size) 缓存，跟 kitsCache 同一把尺子。
+ */
+let spawnsCache = { sig: '', map: null };
+
+function readSpawns(api) {
+  const file = api.dataPath(SPAWNS_FILE);
+  let sig = 'none';
+  try {
+    const st = fs.statSync(file);
+    sig = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return {};
+  }
+  if (spawnsCache.sig === sig && spawnsCache.map) return spawnsCache.map;
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const map = j && typeof j === 'object' && j.panels && typeof j.panels === 'object' ? j.panels : {};
+    spawnsCache = { sig, map };
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function writeSpawns(api, panels) {
+  const keys = Object.keys(panels);
+  const keep = {};
+  for (const k of keys.slice(-SPAWN_MAX)) keep[k] = panels[k];
+  try {
+    const file = api.dataPath(SPAWNS_FILE);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ panels: keep }, null, 2), 'utf8');
+    // 缓存这次写之后必然对不上 —— 直接作废，下一读现读盘
+    spawnsCache = { sig: '', map: null };
+  } catch (e) {
+    api.log(`[dispatch] 开工登记表写不进去：${String((e && e.message) || e)}`);
+  }
+}
+
+function noteSpawn(api, panelId, card, taskId) {
+  const pid = String(panelId || '');
+  if (!pid || !card) return;
+  // 复用手里的那份：**别在这种每轮都会调的地方重读一遍盘**
+  const all = readSpawns(api);
+  const prev = all[pid] || {};
+  all[pid] = { ...prev, empId: card.id, name: card.name, taskId: String(taskId || prev.taskId || ''), at: Date.now() };
+  writeSpawns(api, all);
+}
+
+/**
+ * 收拾用完的地下工位。
+ *
+ * 派单改成一枚一次之后，每件活都会留下一块隐藏面板（`open` 在表里、不进布局）。
+ * 不收拾的话，一个人干十件活就在 workspace.json 里攒十块 —— 一两百轮之后
+ * 那个文件会大得拖慢每次启动的全量读写。
+ *
+ * 规矩：**只收已经收工且放了够久的**（SETTLE_KEEP 之内留着，用户想看还能从
+ * 任务列表里点开）；还在跑的一律不碰 —— 关掉一块正在跑的面板就是把活掐了。
+ * 派生面板关掉**不留档**（shared/types 的 isDerivedPanel），所以这一步不会产生归档垃圾。
+ */
+const SETTLE_KEEP = 30 * 60 * 1000;
+
+/** 临时子代理的清理由显式生命周期事件负责。 */
+const REAP_SPAWNS = false;
+
+function reapSpawns(api, tasks) {
+  if (!REAP_SPAWNS) return;
+  const spawns = readSpawns(api);
+  const inbox = readInbox(api);
+  const now = Date.now();
+  const keep = {};
+  let closed = 0;
+  for (const [pid, rec] of Object.entries(spawns)) {
+    const live = (api.panels() || []).some((p) => String(p.id) === pid);
+    if (!live) continue; // 已经被用户关掉了：登记表里那条留着，只是不再收它
+    const task = rec && rec.taskId ? tasks.find((x) => x.id === rec.taskId) : null;
+    const settled = task && ['completed', 'failed', 'cancelled', 'interrupted'].includes(task.status);
+    const ended = Number((task && (task.endedAt || task.updatedAt)) || 0);
+    if (!settled || !ended || now - ended < SETTLE_KEEP) { keep[pid] = rec; continue; }
+    /**
+     * **手上还压着没交的令牌就别收**。
+     *
+     * 令牌交付、打回重做都按 holder 面板认人（deliver_result / rejectTicket 都提交到那一块）；
+     * 把一块"活干完了但东西还没交回来"的面板收掉，那条令牌就成了没人认的孤儿 ——
+     * 而且不会报错，只会静悄悄地卡在那儿。所以收之前先看收件箱里这个持有人在不在。
+     */
+    const holding = inbox.some((tk) => String(tk.holder) === pid && tk.status === 'pending');
+    if (holding) { keep[pid] = rec; continue; }
+    try {
+      api.closePanel(pid);
+      closed += 1;
+    } catch {
+      keep[pid] = rec;
+    }
+  }
+  if (closed) {
+    writeSpawns(api, keep);
+    api.log(`[dispatch] 收掉 ${closed} 枚用完的地下工位`);
+  }
+}
+
+/** 任务落定之后把 taskId 补回登记表 —— 收拾工位、认「这块面板在干哪件活」都靠它 */
+function attachTask(api, panelId, taskId) {
+  const pid = String(panelId || '');
+  const tid = String(taskId || '');
+  if (!pid || !tid) return;
+  const all = readSpawns(api);
+  if (!all[pid]) return;
+  all[pid] = { ...all[pid], taskId: tid };
+  writeSpawns(api, all);
+}
+
+/**
+ * 这块面板是谁在干 —— **两张表都查**，缺一张就会认错人：
+ *   ① 地下开工登记表（派单开出来的派生面板、员工自己派的分身）；
+ *   ② 常驻工作面（用户偶尔单独叫他跑一遍流程时开的那块，卡上记着 id、标题是他的名字）。
+ * 查不到就是没人（普通对话面板）。
+ *
+ * `cards` 可以传进来复用：收工记账要一口气认几十个任务，每个都重读一遍员工目录
+ * 就是几十次 readdir + JSON.parse（每次跳表都做一遍，白花）。
+ */
+function whoOfPanel(api, panelId, cards) {
+  const pid = String(panelId || '');
+  if (!pid) return null;
+  const list = cards || allCards(api);
+  const spawn = readSpawns(api)[pid];
+  if (spawn && spawn.name) {
+    const byId = spawn.empId ? list.find((c) => c.id === spawn.empId) : null;
+    if (byId) return byId;
+    const byName = list.find((c) => c.name === spawn.name);
+    if (byName) return byName;
+  }
+  return list.find((c) => String(c.panel || '') === pid) || null;
+}
+
+/**
+ * 这张卡名下的**全部能干活的工位** —— 常驻工作面 + 派单开出来的一次性地下工位。
+ *
+ * 从前只有 `panelOf`（挑一块），因为一个员工只有一块面板。派单改成一枚一次之后，
+ * 同一个人可以同时有好几块：套件组申请生效、工具清单对齐都必须**逐块**写，
+ * 只写一块，其余几块照旧拿着旧工具表（员工会以为自己申请到了、其实那几块没有）。
+ */
+function panelsOf(api, card) {
+  const all = api.panels() || [];
+  const spawns = readSpawns(api);
+  const byName = String((card && card.name) || '');
+  const cardPanel = String((card && card.panel) || '');
+  return all.filter((p) => {
+    if (String(p.id) === cardPanel) return true;
+    if (byName && String(p.title || '') === byName) return true;
+    const reg = spawns[String(p.id)];
+    return !!reg && (reg.empId === (card && card.id) || (byName && reg.name === byName));
+  });
+}
+
 /** 全部员工卡：读目录就是真相（名册那条索引只记结构，谁真存在看这儿） */
 function allCards(api) {
   let files = [];
@@ -696,7 +945,7 @@ function allCards(api) {
 //   部门简介/提示词      每部门一份  .ensoul/state/depts/<公司id>__<部门名>.json
 //   简介/职位提示词      每人一份    .ensoul/state/agents/<id>.json（角色卡上本来就有的字段）
 // 名册（dispatch.json）仍然只是花名册：公司和部门的**名字与结构**在里面，一个提示词都不进。
-// 部门文件按公司 id 分目录，两家公司各有一个「美术组」不会互相覆盖。
+// 部门文件名包含公司 ID，允许不同公司使用相同部门名。
 
 const BASE_FILE = '.ensoul/state/dispatch.base.json'; // 旧的全局基础提示词：只作新公司的出厂默认值
 const DEPTS_DIR = '.ensoul/state/depts';
@@ -729,14 +978,8 @@ function coText(api, co) {
 
 /** 基础提示词的出厂值 —— 只留干活必需的，没有一句"怎么改面板 / 怎么改这个软件" */
 const DEFAULT_BASE = [
-  t('你是这家 AI 游戏公司的一名员工，这块面板是你的工作面。用户提问就正常回答；让你做事就直接调工具，不要只回一句"可以……"。'),
-  t('1 不许虚报：交付前回看工具记录，这轮没有成功的工具调用就直说没调上；图、文件、数字一个都不许编。'),
-  t('2 关键结论用 ==两个等号== 圈出来（一处不超过二十个字，圈得准比圈得多重要）。'),
-  t('3 读文件用 read_file 的 offset/limit 只读要的那段；动手前想清楚改哪几处，一次做完。'),
-  t('4 回复用 markdown 排版；本轮 tools 就是全部工具，以它为准；改文本用 edit，别整份 write_file 重发。'),
-  t('5 回复先给结论和动作，再给依据；能一句说完的不写三段，不重复背景、不复述对方原话（派单正文同理）。'),
-  t('6 多步工程开工前先摆进度树（节点 / 谁做 / 前置 / 交付物 / 下一步）；前置没敲定就先问，不许直接埋头做。'),
-  t('工作区就是这个项目所在的目录，路径都相对它来写。'),
+  t('按岗位职责完成任务。提问直接回答；需要执行时使用本轮授权的工具，以成功回执或实际产物为准。'),
+  t('优先满足用户指定的输出格式，只要求一个值时直接交付该值。其余任务先给结果，按需补充依据或具体缺口。'),
 ].join('\n');
 
 function readBase(api) {
@@ -754,7 +997,7 @@ function writeBase(api, text) {
   fs.writeFileSync(api.dataPath(BASE_FILE), JSON.stringify({ base: t || DEFAULT_BASE }), 'utf8');
 }
 
-/** 部门文件按「公司id__部门名」存 —— 两家公司各有美术组，互不覆盖 */
+/** 部门档案使用公司 ID 和部门名组成文件名。 */
 function deptFile(api, coId, name) {
   return api.dataPath(path.join(DEPTS_DIR, `${String(coId || '')}__${String(name || '').trim()}.json`));
 }
@@ -776,48 +1019,30 @@ function writeDept(api, coId, name, data) {
   fs.writeFileSync(file, JSON.stringify({ name: String(name || '').trim(), intro: String((data && data.intro) || ''), prompt: String((data && data.prompt) || '') }), 'utf8');
 }
 
-/**
- * 合成 —— **顺序是管理员定死的：基础 → 姓名 → 简介 → 隶属公司 → 部门 → 职能**。
- * 先"我是谁"，再"我在哪"，最后"我干什么"；段与段之间不写自我说明，一句废话都不加。
- * 姓名/隶属公司/部门是结构信息，永远在；简介、公司简介、部门提示词、职能没写就整段不出（不留空标题）。
- * 公司层按**他的主部门**（卡上的 dept）认 —— 一个人只有一块工作面、一份提示词，
- * 跨公司兼职时别人可以派活给他，但他的提示词按主部门算，不会一会儿变一会儿变。
- */
+/** 按主部门继承公司和部门规则。经理只继承公司规则，兼职不改变原岗位。 */
 function composePrompt(api, card) {
   const reg = readRegSafe(api);
-  const d0 = reg.depts.find((x) => x.name === card.dept);
-  const co0 = d0 ? reg.companies.find((c) => c.id === d0.company) : null;
-  const co = co0 ? coText(api, co0) : null;
-  const parts = [(co ? co.base : readBase(api)).trim()];
+  const primary = reg.depts.find(d => d.name === card.dept);
+  const company = primary && reg.companies.find(c => c.id === primary.company);
+  const co = company && coText(api, company);
+  const dept = readDept(api, primary?.company || '', card.dept);
+  const hasRoleRules = (card.role !== 'manager' && !!dept.prompt.trim()) || !!card.prompt?.trim();
+  const parts = [
+    hasRoleRules ? t('【执行规则】先看公司层，未规定的细节查部门层，仍未规定才查员工层。每项取第一条明确规定它的规则。按最终格式直接交付，只要求一个值就只输出该值。') : '',
+    '【公司规则】' + (co ? co.base : readBase(api)).trim(),
+  ];
+  if (card.role !== 'manager' && dept.prompt.trim()) parts.push('【部门规则】' + dept.prompt.trim());
+  if (card.prompt?.trim()) parts.push('【员工规则】' + card.prompt.trim());
 
-  // ① 姓名
-  parts.push(`【姓名】${card.name}`);
-
-  // ② 简介：本人简介 + 擅长 + 已学会 —— 一样都没有就整段不出
-  const introBits = [String(card.intro || '').trim()];
-  if (card.skills.length) introBits.push(`擅长：${card.skills.join('、')}`);
-  const learned = (card.learned || []).map((l) => l.name).filter(Boolean);
-  if (learned.length) introBits.push(`已学会：${learned.join('、')}`);
-  const introSeg = introBits.filter(Boolean).join('\n');
-  if (introSeg) parts.push(`【简介】${introSeg}`);
-
-  // ③ 隶属公司：名字永远在；简介写了才跟在名字后面
-  if (co && String(co.name || '').trim()) {
-    const coIntro = String(co.intro || '').trim();
-    parts.push(`【隶属公司】${co.name}${coIntro ? `\n${coIntro}` : ''}`);
-  }
-
-  // ④ 部门：名字永远在；简介 / 部门提示词跟着 —— 经理不吃部门提示词（他挑人派活，不掌握本组干活用的工具）
-  const d = readDept(api, d0 ? d0.company : '', card.dept);
-  const deptIntro = String(d.intro || '').trim();
-  const deptPrompt = String(d.prompt || '').trim();
-  const deptBits = (card.role === 'manager' ? [deptIntro] : [deptIntro, deptPrompt]).filter(Boolean);
-  parts.push(`【部门】${card.dept}${deptBits.length ? `\n${deptBits.join('\n\n')}` : ''}`);
-
-  // ⑤ 职能：职位提示词，压轴（没写就不出）
-  const duty = String(card.prompt || '').trim();
-  if (duty) parts.push(`【职能】${duty}`);
-
+  parts.push('【姓名】' + card.name);
+  if (card.role === 'manager' && !card.prompt?.trim()) parts.push(t('按职责派给部门成员，检查回执后交付。'));
+  const intro = [card.intro?.trim()];
+  if (card.skills.length) intro.push('擅长：' + card.skills.join('、'));
+  const learned = (card.learned || []).map(l => l.name).filter(Boolean);
+  if (learned.length) intro.push('已学会：' + learned.join('、'));
+  if (intro.some(Boolean)) parts.push('【简介】' + intro.filter(Boolean).join('\n'));
+  if (co?.name) parts.push('【隶属公司】' + co.name + (co.intro.trim() ? '\n' + co.intro.trim() : ''));
+  parts.push('【主部门】' + card.dept + (dept.intro.trim() ? '\n' + dept.intro.trim() : ''));
   return parts.filter(Boolean).join('\n\n');
 }
 
@@ -829,36 +1054,27 @@ function composePrompt(api, card) {
  *     在下一轮单次增量通知给模型，并在下一次压缩（热压/冷压/手动压）时收敛固化进基底。
  */
 function syncPrompt(api, card) {
-  if (!card) return;
-  const p = panelOf(api, card);
-  if (!p || typeof api.patchPanel !== 'function') return;
+  if (!card || typeof api.patchPanel !== 'function') return;
+  const panels = panelsOf(api, card).filter(p => p.id === card.panel || (p.lockedModel && p.noWorkspacePrompt));
+  if (!panels.length) return;
   const composed = composePrompt(api, card);
-  const currentSys = String((p.spec && p.spec.systemPrompt) || '');
-  if (currentSys === composed) return;
-
-  const chatCount = Array.isArray(p.chat) ? p.chat.filter((m) => m && m.role !== 'tool').length : 0;
-  if (chatCount === 0 || !currentSys.trim()) {
-    // 冷面板 / 新会话：直接更新基准
-    api.patchPanel(p.id, {
-      spec: { ...(p.spec || {}), systemPrompt: composed },
-      promptState: { activeBase: composed, pendingDeltas: [] },
-    });
-  } else {
-    // 热面板：不破坏 KV Cache 前缀，以增量方式暂存
-    const existingDeltas = (p.promptState && Array.isArray(p.promptState.pendingDeltas)) ? p.promptState.pendingDeltas : [];
-    const newDelta = {
-      id: 'delta_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-      title: (card.name || t('员工')) + t(' 职能规则更新'),
-      text: composed,
-      createdAt: Date.now(),
-      appliedOnce: false,
-    };
-    api.patchPanel(p.id, {
-      promptState: {
-        activeBase: (p.promptState && p.promptState.activeBase) || currentSys,
-        pendingDeltas: [...existingDeltas, newDelta],
-      },
-    });
+  for (const p of panels) {
+    const base = p.promptState?.activeBase ?? p.spec?.systemPrompt ?? '';
+    const effective = p.promptState?.pendingDeltas?.at(-1)?.text ?? base;
+    if (composed === effective) continue;
+    const warm = base && p.chat?.some(m => m && m.role !== 'tool' && !machineOf(m));
+    if (!warm) {
+      api.patchPanel(p.id, {
+        spec: { systemPrompt: composed },
+        promptState: { activeBase: composed, pendingDeltas: [] },
+      });
+      continue;
+    }
+    const pendingDeltas = composed === base ? [] : [{
+      id: newId(), title: card.name + t(' 规则更新'), text: composed,
+      createdAt: Date.now(), appliedOnce: false,
+    }];
+    api.patchPanel(p.id, { promptState: { activeBase: base, pendingDeltas } });
   }
 }
 
@@ -1077,11 +1293,18 @@ function coOfDept(reg, deptName) {
  * 所以按面板自己的"热度"挑：① 真是员工工作面 ② 最近说过话 ③ 说得多
  * ④ 都没说过话时，才回到卡上记的 id，再不行看谁最后动过。
  */
+/** 机器铺垫（refs 工具与技能清单 / ctx 面板上下文 / silent 状态变更）—— 不是人说的话 */
+function machineOf(m) {
+  return !!m && (m.silent || m.refs || m.ctx);
+}
+
 function heatOf(chat) {
   let last = 0;
   let n = 0;
   for (const m of Array.isArray(chat) ? chat : []) {
-    if (!m || m.role === 'tool') continue;
+    // 机器铺垫不算"说过话"：每轮都给每块面板塞两条，谁都有 ——
+    // 算进去等于给所有面板加同一个底数，而"最近说过话"比的就是差值。
+    if (!m || m.role === 'tool' || machineOf(m)) continue;
     if (!(typeof m.content === 'string' && m.content.trim())) continue;
     n++;
     const t = Number((m.createdAt || m.at) || 0);
@@ -1125,8 +1348,7 @@ function chatCopy(chat) {
 
  * 一份**睡太久**的对话被开回来 → 把工作面清空。
  *
- * 为什么省不得：收纳区里那份是**真开回来**的（同一块面板、同一份 chat）。开回来之后，
- * 紧接着那条派单会带着几天前的完整上下文开跑 —— 新会话等于从没发生（实测就是这样）。
+ * 恢复面板时会带回原对话。清空过期的上下文，让后续派单从新会话开始。
  * 只动这一组字段（与 histconv 的 `/new` 完全同一组），**不碰 histconv 的账**：
  * 那几段一条不少地留在左边抽屉里，员工这一轮该有的【接续锚点】照旧由那边给。
  */
@@ -1155,8 +1377,7 @@ function clearStaleWork(api, p, name) {
  *
  * 为什么要判它：员工睡着（收进收纳区 / 历史会话）时，他的工作面在 histconv 眼里早就
  * 是"到点该翻篇"的状态；可那个 2 秒的扫描只看**活着**的面板，关着的那份它根本看不见。
- * 于是派单一来，我们把那份几天前的对话原样抄进新工作面 —— 等于把旧上下文整个复活，
- * 新会话从来没发生过（实测就是这么来的：跨 6 天的死会话一路续着）。
+ * 因此在打开归档面板或复制对话时需要再次检查上下文是否过期。
  * 过期的对话就不接了：那一份仍然在左边抽屉里（inheritHistconv 已经把账继承过来）。
  */
 function staleChat(api, chat) {
@@ -1164,7 +1385,9 @@ function staleChat(api, chat) {
     const rows = Array.isArray(chat) ? chat : [];
     let at = 0;
     for (const m of rows) {
-      if (!m || m.role === 'tool') continue;
+      // 机器铺垫不算"有人说过话"：它们每轮自动进来，永远是最新的 ——
+      // 把它当"最后有人说话的时间"，一份几天前的死对话会被判成"刚聊过"而复活。
+      if (!m || m.role === 'tool' || machineOf(m)) continue;
       const t = Number(m.createdAt) || 0;
       if (t > at) at = t;
     }
@@ -1190,9 +1413,7 @@ function gapMsOf(api) {
 /**
  * 他名下**睡着的**那份面板（收纳区 / 历史会话）—— 和 plugins/eschat 的 asleep 同一条规矩。
  *
- * 为什么需要它：要一块面板时**只看活着的**，就会新开一块空的，而他的对话正睡在旁边 ——
- * 用户点开看到一片空白，还以为记录丢了（文案组经理、何且曦就是这么攒出来的）。
- * 睡着的两份都是同一个人的对话，不是别的东西：能开就开回来，开不了就把对话抄进来。
+ * 始终先查找该员工的归档面板。能恢复时复用原面板，否则将对话复制到新面板。
  */
 function sleepingOf(api, card) {
   try {
@@ -1377,14 +1598,18 @@ function pickDept(depts, word) {
   return depts.find((d) => d.name === w) || depts.find((d) => d.name.includes(w) || w.includes(d.name)) || null;
 }
 
-/** 这块面板是哪个部门的经理？不是经理就 null */
+/**
+ * 这块面板是哪个部门的经理？不是经理就 null。
+ *
+ * **认人走 whoOfPanel**（开工登记表 + 常驻工作面两张表）：派单改成一枚一次之后，
+ * 经理本人就是在**一次性工位**里干活的那位 —— 还按"他常驻面板的 id"去认，
+ * 会出现"经理在自己那块面板上却看不见本部门花名册"（挑人那一步直接失效）。
+ */
 function deptOfManager(api, depts, panelId) {
   if (!panelId) return null;
-  for (const d of depts) {
-    const p = d.manager ? panelOf(api, cardById(api, d.manager) || {}) : null;
-    if (p && p.id === panelId) return d;
-  }
-  return null;
+  const card = whoOfPanel(api, panelId);
+  if (!card || card.role !== 'manager') return null;
+  return depts.find((d) => String(d.manager || '') === String(card.id)) || null;
 }
 
 /**
@@ -1405,9 +1630,7 @@ function isManagerPanel(api, pid) {
  * 部门简介，压成**一行**带出来；没写就返回空串。两个地方要它：
  * 每轮的【组织（实时）】注入、以及 orgLine（无参派单 / 报错时那句「当前组织架构」）。
  * 折一行是因为这段每轮都发、按行计价（prompt-protocol §5）。
- * 一份逻辑两处用，是吃过亏的：简介原来只拼进**本部门成员自己**的合成提示词
- * （composePrompt ④），于是「git 归开源组」这句话只送到了开源组眼前，
- * 组外的人拿到一张只有五个组名的名单 —— 名字判不了归属，越界就是这么发生的。
+ * 两个入口共用简介，让其他部门也能依据职责判断任务归属。
  */
 function introOf(api, coId, deptName) {
   const intro = String(readDept(api, coId, deptName).intro || '').trim().replace(/\s+/g, ' ');
@@ -1430,104 +1653,157 @@ function rerouteTo(text) {
   return m ? m[1].trim() : '';
 }
 
-/**
- * 认派单目标：先认人、再认部门经理。**工具和面板走同一个函数** ——
- * 面板上点一下和模型说一句"派给文案组"必须落到同一条路上。
- */
-function resolveTarget(api, depts, deptWord, empWord, opts) {
-  /**
-   * 认到人 → 要一块他**真能干活**的面板。两条路，缺一条就会误报：
-   *   ① 活着的（panelOf 认热度最高的那块）直接用；
-   *   ② 没有就一律走 **wakeOrOpen** —— 睡在收纳区 / 历史会话里的叫回来、接上那份对话，
-   *      实在没有才新开一块（hidden = 后台工作面：收得到消息、干得了活，不占用户布局）。
+/** 实际派单交给子代理执行，员工面板保留状态入口。 */
+function spawnStation(api, card, originId, taskTitle) {
+  const from = String(originId || '').trim();
+  const p = api.createPanel({
+    title: `${card.name} · ${oneLine(taskTitle, 40) || t('接活')}`,
+    kind: 'chat',
+    hidden: true,
+    // origin 的口径是 'user' | 'ai'（谁开的这块面板）；"它是谁派出来的"那件事由
+    // derivedFrom 记 —— 关掉不留档、不进历史会话，判据就在那一格（shared/types 的 isDerivedPanel）。
+    origin: 'ai',
+    ...(from ? { derivedFrom: from } : {}),
+    look: { accent: card.role === 'manager' ? '#e0a35f' : '#5b8cff', density: 'normal', showChat: true },
+    spec: { body: 'messages', systemPrompt: composePrompt(api, card), actions: [], fields: [], text: '' },
+  });
+  // 先登记：下面任何一步都可能抛，登记晚一步就是"这块面板认不出是谁"
+  noteSpawn(api, p.id, card);
+  if (card.model && typeof api.setModel === 'function') api.setModel(p.id, card.model);
+  // 经理不开思考：派单、转述、回话都是看一眼就该决定的活，让它想只是白等
+  if (card.role === 'manager' && typeof api.setThink === 'function') api.setThink(p.id, 'off');
+  if (typeof api.patchPanel === 'function') {
+    api.patchPanel(p.id, { lockedModel: true, noWorkspacePrompt: true, tools: toolsOf(api, card) });
+  }
+  /*
+   * ==把这枚工位挂进发起面板的右侧栏== —— 不然用户根本看不见它在干什么。
    *
-   * 为什么 ② 必须包含"睡着的"：原先是 `panelOf || ensure` 两步走，第二步只看"能不能现开"
-   * —— 面板被收纳或收进历史会话的人，**模型明明有效**，也会走到"开不出来"那一句上，
-   * 报文还把它怪成"没指定模型"（开发组经理那单就是这么被挡回来的）。模型有效、人也在编，就该派得出去。
+   * 工位是 `hidden: true`：不占布局、不进停靠树，这是对的（一人一活、互不干扰）。
+   * 但"不占布局"不等于"看不见"：子代理插件一直就是建完面板顺手挂到发起面板右栏，
+   * 用户点页签就能看那个分身写到哪一步。派单这边以前**整整漏了这一段**，
+   * 于是员工被派了活之后，界面上没有任何入口 —— 只有在头栏那个「N 个任务」弹层里
+   * 点一下（而那条路当时也是坏的），等于彻底隐藏。
    *
-   * 报错文案按**真正的原因**分岔：没模型说没模型，其余说"打不开工作面"，不再一律甩锅模型。
+   * 写法跟 subagent 插件里那一段完全一致：同一个字段（sideTabs）、同一条 id 规则、
+   * 同一套 sideActive/sideView —— 两处必须是同一套，不然页签会出现两份同样的活。
+   *
+   * 整段包 try：挂不上绝不能连累派单本身（令牌已经发了，活已经在跑了）。
    */
-  const place = (card) => {
-    /**
-     * 先认**活着的**：有现成的就直接用，模型空不空都不用管 ——
-     * 那块面板就在那儿、收得到消息、跑得完一轮，派单没有理由因为它卡上缺个模型就拒收。
-     */
-    let p = panelOf(api, card);
-    let why = '';
-    if (!p) {
-      // 没有才要开：开一块新工作面**必须有模型**（没模型开出来的面板派过去也是白开）
-      if (!card.model) return { panel: null, why: t('卡上还没指定模型') };
-      try {
-        const r = wakeOrOpen(api, card, !!(opts && opts.hidden));
-        p = (r && r.panel) || null;
-        if (p) api.log(`[dispatch] 工作面就位（${r.how}）：${card.name} → ${p.id}`);
-        else why = t('面板没能创建出来');
-      } catch (e) {
-        why = t('开工作面时出错：') + String((e && e.message) || e);
-      }
+  try {
+    const from = String(originId || '').trim();
+    const parent = from && typeof api.panels === 'function' ? api.panels().find((x) => x.id === from) : null;
+    if (parent && typeof api.patchPanel === 'function') {
+      const tabs = Array.isArray(parent.sideTabs) ? [...parent.sideTabs] : [];
+      const tabId = 'panel:' + p.id;
+      // 幂等：同一枚工位重复挂只切过去，不叠第二页
+      /*
+       * 页签上写**这枚工位自己的名字**：`员工名 · 任务短名`。
+       * 任务那半截单独截到 14 字 —— 面板标题里留得住 40 字，而页签只有 190px，
+       * 整串上去会被挤成"…"，一眼认不出这是哪件活。名字的完整版在 tooltip 里（页签 title）。
+       */
+      const tabLabel = `${card.name} · ${oneLine(taskTitle, 14) || t('接活')}`;
+      const next = tabs.some((x) => x && x.id === tabId)
+        ? tabs.map((x) => (x.id === tabId ? { ...x, label: tabLabel } : x))
+        : [...tabs, { id: tabId, kind: 'panel', panel: p.id, label: tabLabel }];
+      api.patchPanel(parent.id, { sideTabs: next, sideActive: tabId, sideView: 'panel' });
     }
-    // 认到的这块就是他的工作面了 —— **写回卡**，让"他的面板"以后只有一个答案。
-    // 不写回的话，下次认人还得再猜一遍，卡上那份 id 会一直指着早就关掉的那一块
-    // （这次"eschat 看不到美术组的记录"，根子就在这儿）。写失败不算派单失败。
-    try {
-      if (p && String(card.panel || '') !== String(p.id)) {
-        writeCard(api, { ...card, panel: p.id });
-      }
-    } catch (e) {
-      api.log(t('写回工作面 id 失败：') + ((e && e.message) || e));
-    }
-    return { panel: p || null, why };
-  };
+  } catch (e) {
+    api.log(`[dispatch] 工位挂右侧失败：${String((e && e.message) || e)}`);
+  }
+  return p;
+}
 
-  /** 打不开时的那一句 —— 有模型就别再怪模型 */
-  const cannot = (who, card, why) =>
-    card && card.model
-      ? `${who}的工作面开不出来 —— 他卡上有模型（${card.model}，是有效的），不是模型的问题：${why || '原因不明'}。`
-      : `${who}${why ? ` —— ${why}` : ' —— 多半是他卡上还没指定模型'}。去调度中心给他挑一个模型再派。`;
-
+/** 先确认承办人身份，等请求确认是新任务再开工位。 */
+function resolveTarget(api, depts, deptWord, empWord) {
   if (empWord) {
     const card = findCard(api, empWord);
     if (!card) return { error: `名册里没有叫「${empWord}」的员工。当前组织架构：\n${orgLine(api, depts)}` };
-    const r = place(card);
-    if (!r.panel) return { error: cannot(`「${card.name}」`, card, r.why) };
-    return { target: r.panel, card, label: `${card.name}（${card.dept}）` };
+    return { card, label: `${card.name}（${card.dept}）` };
   }
-  const d = pickDept(depts, deptWord);
-  if (!d) return { error: `没有叫「${deptWord}」的部门。当前组织架构：\n${orgLine(api, depts)}` };
-  const mgr = cardById(api, d.manager);
-  if (!mgr) return { error: `「${d.name}」还没设经理。去调度中心给它指定一个（要有模型才能干活）。` };
-  const r = place(mgr);
-  if (!r.panel) return { error: cannot(`「${d.name}」的经理（${mgr.name}）`, mgr, r.why) };
-  return { target: r.panel, card: mgr, label: t('{m}（{d}经理）', { m: mgr.name, d: d.name }) };
+  const dept = pickDept(depts, deptWord);
+  if (!dept) return { error: `没有叫「${deptWord}」的部门。当前组织架构：\n${orgLine(api, depts)}` };
+  const card = cardById(api, dept.manager);
+  if (!card) return { error: `「${dept.name}」还没设经理。去调度中心给它指定一个（要有模型才能干活）。` };
+  return { card, label: t('{m}（{d}经理）', { m: card.name, d: dept.name }) };
 }
 
-/** 持久入队，立即返回任务编号；目标忙时由核心队列接力。 */
-async function deliver(api, depts, origin, target, label, task, ticket, opts) {
-  if (target.id === origin.id) return JSON.stringify({ ok: false, error: '不能向自己派单' });
-  const parent = opts.context?.taskId && api.tasks.get(opts.context.taskId, origin.id);
-  if (parent?.correlationId === ticket.token && ticket.holder && ticket.holder !== origin.id && ticket.holder !== target.id) {
+function placeTarget(api, card, originId, taskTitle) {
+  if (!card.model) {
+    const live = panelOf(api, card);
+    return live ? { panel: live } : { error: `「${card.name}」卡上还没指定模型，去调度中心给他挑一个模型再派。` };
+  }
+  try {
+    const panel = spawnStation(api, card, originId, taskTitle);
+    api.log(`[dispatch] 开出一枚地下工位：${card.name} → ${panel.id}`);
+    return { panel };
+  } catch (error) {
+    return { error: `「${card.name}」开工位时出错：${error?.message || error}` };
+  }
+}
+
+function deliveryFiles(root, raw, dataPath) {
+  const files = (Array.isArray(raw) ? raw : [raw]).map(f => String(f || '').trim()).filter(Boolean);
+  if (!files.length) throw Error(t('请填写要交回的文件路径。'));
+  const sent = [], missing = [];
+  for (const file of files) {
+    const logical = file.replaceAll('\\','/');
+    const runtime = dataPath && logical.startsWith('.ensoul/') ? dataPath(logical) : undefined;
+    const abs = runtime && fs.statSync(runtime,{throwIfNoEntry:false})?.isFile()
+      ? path.resolve(runtime) : path.resolve(root,file);
+    if (fs.statSync(abs, {throwIfNoEntry:false})?.isFile()) sent.push(path.relative(root, abs) || abs);
+    else missing.push(file);
+  }
+  if (missing.length) throw Error('没有提交交付，文件不完整：' + missing.join('、'));
+  return [...new Set(sent)];
+}
+
+/** 持久入队，立即返回任务编号。目标忙时由核心队列接力。 */
+function deliver(api, origin, pick, task, ticket, context) {
+  const { card, label } = pick;
+  const requestId = ticket.token + ':' + card.id;
+  const existing = api.tasks.request(requestId, origin.id);
+  const parent = context.taskId && api.tasks.get(context.taskId, origin.id);
+  if (parent?.correlationId === ticket.token && ticket.holder && ticket.holder !== origin.id && !existing) {
     return JSON.stringify({ ok: false, taskId: ticket.taskId, error: '该令牌已经流转给另一执行人，请查询原任务，不能另开一条执行分支' });
   }
   const packet = ticketBanner(ticket) + '任务内容：' + stripPacketHead(task);
-  const result = api.tasks.submit({
-    panelId: target.id, text: packet, title: label,
-    requestId: ticket.token + ':' + target.id, correlationId: ticket.token,
-  }, opts.context);
+  const title = (String(task).split(/\r?\n/).map((line) => line.trim()).find((line) => line && !line.startsWith('【')) || '')
+    .replace(/^任务内容：\s*/, '')
+    .slice(0, 60) || label;
+  const target = existing ? { panel: { id: existing.panelId } } : placeTarget(api, card, origin.id, title);
+  if (target.error) return JSON.stringify({ ok: false, error: target.error });
+
+  // 已关闭的工位可能对应已结束任务。读原记录仍可返回编号，排队的任务才需要补投。
+  if (existing && (existing.text !== packet || existing.correlationId !== ticket.token)) {
+    return JSON.stringify({ ok: false, taskId: existing.id, error: 'requestId 已用于另一份任务，请查询原任务' });
+  }
+  const result = existing && existing.status !== 'queued'
+    ? { ok: existing.status !== 'failed', task: existing, reused: true, error: existing.error }
+    : api.tasks.submit({ panelId: target.panel.id, text: packet, title, requestId, correlationId: ticket.token }, context);
   if (!result.ok) return JSON.stringify(result);
-  if (!result.reused) {
-    try { moveHolder(api, ticket.token, target.id, label, result.task.id); }
+
+  const assigned = result.task;
+  // 旧任务重试可以补回漏写的 holder，但必须保留后续转派和返工的交接。
+  if (!result.reused || (!ticket.holder && ticket.status === 'pending')) {
+    try { moveHolder(api, ticket.token, assigned.panelId, label, assigned.id); }
     catch (error) {
-      api.tasks.cancel(result.task.id, origin.id);
-      return JSON.stringify({ ok: false, taskId: result.task.id, error: String(error?.message || error) });
+      if (!result.reused) api.tasks.cancel(assigned.id, origin.id);
+      return JSON.stringify({ ok: false, taskId: assigned.id, error: String(error?.message || error) });
     }
   }
-  api.log('[dispatch] ' + origin.name + ' → ' + label + ' · ' + result.task.id);
-  return JSON.stringify({ ok: true, taskId: result.task.id, token: ticket.token,
-    status: result.task.status, reused: result.reused,
+  if (!result.reused) attachTask(api, assigned.panelId, assigned.id);
+  api.log('[dispatch] ' + origin.name + ' → ' + label + ' · ' + assigned.id);
+  return JSON.stringify({ ok: true, taskId: assigned.id, token: ticket.token,
+    status: assigned.status, reused: result.reused,
     message: '任务已登记；这不代表完成或验收通过。通过 task_status 查询结果，不要重复派单或循环轮询。' });
 }
 
 // ──────────────────────────────────────────────────── 完成的工作（成功案例）
+//
+// ⚠ 这一本（cases/）是**验收结案**时写的「被承认的成果」；员工的**私人经验本**
+// （experience/，见下面那一节）是"他自己干过的活"。**两本各管一件事**：
+// 前者只在验收通过时记（老板点头了才算数），后者收工就记（失败也记）。
+// 面板上分开显示，经理挑人看的是经验本（做过什么），验收记录看的是这一本。
 
 /**
  * 完成的工作 = **活确认有效之后**才记的一条成功案例：只存「做了什么 + 实现路径」，
@@ -1575,8 +1851,8 @@ function readCases(api, name) {
     return list
       .map((c) => ({
         at: Number((c && c.at) || 0),
-        work: String((c && c.work) || '').slice(0, 200),
-        how: String((c && c.how) || '').slice(0, 400),
+        work: String((c && c.work) || ''),
+        how: String((c && c.how) || ''),
       }))
       .filter((c) => c.work || c.how);
   } catch {
@@ -1590,17 +1866,258 @@ function writeCases(api, name, list) {
   fs.writeFileSync(f, JSON.stringify(list.slice(-CASE_MAX), null, 2), 'utf8');
 }
 
+// ──────────────────────────────────────────────── 私人经验本（员工自己的账）
+//
+// 员工经验独立存于 `.ensoul/state/experience/<姓名>.json`，与共享技能库分开。
+//
+// 一条经验 = 「做过什么（title）+ 怎么做的（how）+ 产物路径（files）+ 词（tags）」。
+// 不存对话、不存整段回执：过两天上下文就没用了，能复用的只有做法与路径。
+//
+// 谁写它（三路，一条也不许漏）：
+//   · 派单子代理完成时，将可复用的做法记入对应员工的经验本。
+//   · 员工自己想手动补一条 → remember 工具（**只在用户开口要记时才用**，
+//     它写的是个人经验本；要进全公司技能库仍走 learn）；
+//   · 派单验收结案 → 给对应那一条补评价（星标 / 分数），条目正文不重写。
+//
+// 自己用 recall 查做法，部门经理用同一工具查摘要来挑人。
+
+const EXP_DIR = '.ensoul/state/experience';
+/** 收工自动记账的去重表（只记 taskId，防同一件活每条 tick 都记一遍） */
+const HARVEST_FILE = '.ensoul/state/dispatch.harvest.json';
+const HARVEST_MAX = 600;
+
+const expFile = (api, who) => api.dataPath(path.join(EXP_DIR, `${slugOf(who) || 'unknown'}.json`));
+
+/** 一条经验的形状在这里定死一遍：手改过的、别处写进来的，一律过这道 */
+function normExp(raw) {
+  const e = raw && typeof raw === 'object' ? raw : {};
+  return {
+    at: Number(e.at || 0),
+    title: String(e.title || '').trim().slice(0, 200),
+    how: String(e.how || '').trim().slice(0, 2000),
+    files: Array.isArray(e.files) ? e.files.map((f) => String(f)).filter(Boolean).slice(0, 20) : [],
+    tags: Array.isArray(e.tags) ? e.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 12) : [],
+    /** 从哪儿来的：dispatch（派单子代理收工）/ self（他调 subagent_run 派出去的分身）/ manual */
+    from: ['dispatch', 'self', 'manual'].includes(e.from) ? e.from : 'manual',
+    taskId: String(e.taskId || ''),
+    ok: e.ok !== false,
+    /** 验收给的那一笔（没有就是还没人看过） */
+    score: String(e.score || ''),
+    starred: e.starred === true,
+  };
+}
+
+function readExp(api, who) {
+  const name = String(who || '').trim();
+  if (!name) return [];
+  let list = [];
+  try {
+    const j = JSON.parse(fs.readFileSync(expFile(api, name), 'utf8'));
+    list = Array.isArray(j) ? j : Array.isArray(j && j.list) ? j.list : [];
+  } catch {
+    return [];
+  }
+  return list.map(normExp).filter((e) => e.title || e.how);
+}
+
+function writeExp(api, who, list) {
+  const name = String(who || '').trim();
+  if (!name) return [];
+  const keep = list.map(normExp).filter((e) => e.title || e.how).slice(-EXP_MAX);
+  const file = expFile(api, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(keep, null, 2), 'utf8');
+  return keep;
+}
+
+/**
+ * 记一条经验。**同一条活不重复记**：同一个 taskId 已经在账上就直接返回，
+ * 免得"收工记一次、验收再记一次、重启后又补一次"变成三条一样的。
+ */
+function addExp(api, who, entry) {
+  const name = String(who || '').trim();
+  if (!name) return null;
+  const e = normExp(entry);
+  if (!e.title && !e.how) return null;
+  let list = readExp(api, name);
+  const dup = e.taskId ? list.find((x) => x.taskId === e.taskId) : null;
+  if (dup) return dup;
+  list.push(e);
+  list = writeExp(api, name, list);
+  return e;
+}
+
+/** 查询词切词：只留长度 ≥2 的字/词，空格与标点都算分隔 */
+function expTerms(query) {
+  const raw = String(query || '').slice(0, 300).normalize('NFKC').toLowerCase();
+  const parts = raw.match(/[a-z0-9_][a-z0-9_.-]{1,}|\p{Script=Han}+/gu) || [];
+  const out = new Set();
+  for (const p of parts) {
+    if (p.length >= 2) out.add(p);
+    if (/^\p{Script=Han}{3,}$/u.test(p)) {
+      const chars = [...p];
+      for (let i = 1; i < chars.length; i++) out.add(chars[i - 1] + chars[i]);
+    }
+  }
+  return [...out].slice(0, 48);
+}
+
+/**
+ * 关键词检索（**不做向量、不调模型**）：标题命中 3 分、词命中 2 分、正文 1 分。
+ * 空查询 = 最近几条。这正合用户的用法：经理挑人是"按关键词找相关经历，看标题"。
+ */
+function searchExp(entries, query, limit) {
+  const n = Math.max(1, Math.min(20, Number(limit) || 5));
+  const list = entries.slice().reverse();
+  const terms = expTerms(query);
+  if (!terms.length) return list.slice(0, n).map((e) => ({ ...e, scoreHit: 0 }));
+  const hits = [];
+  for (const e of list) {
+    const title = e.title.normalize('NFKC').toLowerCase();
+    const tags = e.tags.join(' ').normalize('NFKC').toLowerCase();
+    const how = e.how.normalize('NFKC').toLowerCase();
+    let s = 0;
+    for (const term of terms) {
+      if (title.includes(term)) s += 3;
+      if (tags.includes(term)) s += 2;
+      if (how.includes(term)) s += 1;
+    }
+    if (s > 0) hits.push({ ...e, scoreHit: s });
+  }
+  return hits.sort((a, b) => b.scoreHit - a.scoreHit || b.at - a.at).slice(0, n);
+}
+
+function readHarvest(api) {
+  try {
+    const j = JSON.parse(fs.readFileSync(api.dataPath(HARVEST_FILE), 'utf8'));
+    return j && typeof j === 'object' && j.done && typeof j.done === 'object' ? j.done : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeHarvest(api, done) {
+  const keys = Object.keys(done);
+  const keep = {};
+  for (const k of keys.slice(-HARVEST_MAX)) keep[k] = done[k];
+  try {
+    const file = api.dataPath(HARVEST_FILE);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ done: keep }, null, 2), 'utf8');
+  } catch (e) {
+    api.log(`[dispatch] 记账去重表写不进去：${String((e && e.message) || e)}`);
+  }
+}
+
+let harvestStamp = '';
+
+/**
+ * **收工自动记账** —— 用户那句"作为子代理期间进行的工作，员工本身要记得"的落地处。
+ *
+ * 为什么要扫 tasks.json 而不是在派单返回处记：子代理是**后台**跑的，派单那一刻它
+ * 一个字都还没干。真正收工的信号只有任务账上那一条 `completed/failed`。
+ *
+ * 认人分两路（缺一路就会漏记）：
+ *   ① 派单那条：任务挂着 correlationId = 令牌 → 收件箱里令牌的 holderName 就是承办人；
+ *   ② 员工自己派的分身：任务的 originPanelId 就是**他那块工作面** → 按面板找他。
+ *
+ * 只记真收工的活；失败也记（写清失败原因）—— "这条路走不通"同样是经验。
+ */
+function harvestSettled(api) {
+  const journal = api.dataPath('.ensoul/state/tasks.json');
+  const stat = fs.existsSync(journal) ? fs.statSync(journal) : null;
+  const stamp = stat ? `${stat.mtimeMs}:${stat.size}` : '';
+  if (!stamp || stamp === harvestStamp) return 0;
+  harvestStamp = stamp;
+
+  let tasks = [];
+  try {
+    tasks = JSON.parse(fs.readFileSync(journal, 'utf8')).tasks || [];
+  } catch {
+    return 0;
+  }
+  const settled = tasks.filter((task) => ['completed', 'failed', 'interrupted', 'cancelled'].includes(task.status));
+  if (!settled.length) return 0;
+
+  const done = readHarvest(api);
+  const cards = allCards(api);
+  const inbox = readInbox(api);
+  let n = 0;
+
+  for (const task of settled) {
+    if (done[task.id]) continue;
+    // 认承办人：**先认面板、再认人名**（缺这一步会写到另一个人的账上）
+    //   ① 令牌那一跳的 holder 面板 → 它属于谁（开工登记表 / 常驻工作面）
+    //   ② 任务落在的那块面板（员工被派单时开的就是它）
+    //   ③ 员工自己派的分身：originPanelId 是他那块工作面
+    // 令牌上的 holderName 是带部门后缀的显示名，
+    // 拿它当文件名会写出另一本账（这个人此后永远查不到自己干过的活）。
+    let who = '';
+    let from = 'dispatch';
+    let card = null;
+    if (task.correlationId) {
+      const ticket = inbox.find((it) => it.token === task.correlationId);
+      if (ticket) card = whoOfPanel(api, ticket.holder, cards);
+    }
+    if (!card) card = whoOfPanel(api, task.panelId, cards);
+    if (!card) {
+      card = whoOfPanel(api, task.originPanelId, cards);
+      if (card) from = 'self';
+    }
+    if (!card) {
+      // 最后兜底：按令牌显示名硬认一次（老记录可能没进登记表）
+      if (task.correlationId) {
+        const ticket = inbox.find((it) => it.token === task.correlationId);
+        const name = String((ticket && ticket.holderName) || '').split('（')[0].trim();
+        card = name ? cards.find((c) => c.name === name) || null : null;
+      }
+    }
+    if (!card) continue;
+    who = card.name;
+
+    const ok = task.status === 'completed';
+    const body = String(ok ? task.result || '' : task.error || task.result || '').trim();
+    const head = body.split(/\r?\n/).map((l) => l.trim()).find((l) => l) || '';
+    const title = String(task.title || '').trim() || (task.text || '').split(/\r?\n/).map((l) => l.trim()).find((l) => l) || t('一次派单');
+    addExp(api, who, {
+      at: Number(task.endedAt || task.updatedAt || Date.now()),
+      title,
+      how: body.slice(0, 1500) || (ok ? head : t('没留下正文')),
+      files: Array.isArray(task.delivery && task.delivery.files) ? task.delivery.files : [],
+      tags: [ok ? 'done' : task.status],
+      from,
+      taskId: task.id,
+      ok,
+    });
+    done[task.id] = Date.now();
+    n += 1;
+  }
+  if (n) {
+    writeHarvest(api, done);
+    api.log(`[dispatch] 收工记账：${n} 条活记进各自员工的私人经验本`);
+  }
+  return n;
+}
+
+/** 一条经验的"标题那种"摘要 —— 经理/他自己看的就是这一行 */
+function expLine(e) {
+  const flag = e.starred ? '⭐' : e.ok ? '' : '✗';
+  const at = e.at ? new Date(e.at).toLocaleDateString('zh-CN') : '';
+  return `- ${flag}${e.title}${at ? `（${at}）` : ''}${e.how ? `：${e.how.replace(/\s+/g, ' ').slice(0, 60)}` : ''}`;
+}
+
+function expDetails(e) {
+  const head = expLine({ ...e, how: '' });
+  const files = e.files.length ? t('产物') + ' ' + e.files.join('、') : '';
+  return [head, e.how, files].filter(Boolean).join('\n');
+}
+
 // ──────────────────────────────────────────────────────── 派单令牌 / 收件箱
 //
-// 为什么要有它：派单是**同步嵌套**的 —— A 调 dispatch，一路 await 到最底下那个员工，
-// 回执再一层层翻上来。所以**文字**本来就带得回来；带不回来的是**文件**：
-// 二伯用 comfyui 出的图挂在他自己那条消息上，翻到 A 手里只剩一句"画好了"。
+// 同步嵌套派单的文字回执逐层返回，交付文件通过令牌直接送回发起面板。
 //
-// 于是给每次派单发一个**令牌**，令牌跟着任务往下走、每一跳换一次手（holder）：
-//   A 派单  → 令牌 tk-x（from = A，holder = 美术组经理）
-//     经理挑人转派 → **同一个令牌**，holder = 二伯
-//       二伯画完调 deliver_result({token:"tk-x", files:[…]})
-//         → 文件直接挂进 A 的对话，A 不用问路、二伯也不用知道 A 是谁
+// 转派沿用同一个令牌并更新 holder。当前承办方调用 deliver_result 提交文件，
+// 系统按令牌上的 from 字段找到发起面板。
 //
 // **同一个令牌一路走到底**是这套东西的关键：中间任何一跳都用不着抄令牌，只要它
 // 还是 holder，addPrompt 每轮就把它手上的令牌摆在眼前（见 waitLines），
@@ -1625,7 +2142,7 @@ function normTicket(raw) {
     fromPanel: String(t.fromPanel || ''),
     fromName: String(t.fromName || '上游'),
     /** 发起时要求的是什么 —— 到货提醒要把这句原话还给他 */
-    task: String(t.task || '').slice(0, 400),
+    task: String(t.task || ''),
     /** 现在这个令牌在谁手上（交付时按它认人；不认识人只认号） */
     holder: String(t.holder || ''),
     holderName: String(t.holderName || ''),
@@ -1641,7 +2158,7 @@ function normTicket(raw) {
     lastRejectReason: String(t.lastRejectReason || ''),
     /** 谁交的 */
     by: String(t.by || ''),
-    note: String(t.note || '').slice(0, 400),
+    note: String(t.note || ''),
     files: Array.isArray(t.files) ? t.files.map((f) => String(f)).filter(Boolean).slice(-20) : [],
     doneAt: Number(t.doneAt || 0),
     /**
@@ -1667,7 +2184,7 @@ function normTicket(raw) {
      * **判据在发起人手里**（他自己当场说"完"还是"接着办"），不在交付人手里，
      * 也不按任务类型去猜 —— 同一张图，今天只是想看看、明天是要接到画面上，类型没变。
      */
-    follow: String(t.follow || '').slice(0, 400),
+    follow: String(t.follow || ''),
   };
 }
 
@@ -1724,7 +2241,9 @@ function heldTicket(api, panelId, taskId) {
 function issueToken(api, fromPanel, fromName, task, follow, requestId, requestDigest, taskId) {
   const list = readInbox(api);
   const current = taskId && api.tasks.get(taskId, fromPanel);
-  const carry = current?.correlationId ? list.find((ticket) => ticket.token === current.correlationId) : heldTicket(api, fromPanel);
+  const carry = current
+    ? list.find((ticket) => ticket.token === current.correlationId)
+    : heldTicket(api, fromPanel);
   if (carry) {
     const i = list.findIndex((t) => t.token === carry.token);
     if (i >= 0) return list[i];
@@ -1741,8 +2260,8 @@ function issueToken(api, fromPanel, fromName, task, follow, requestId, requestDi
     fromName,
     requestId,
     requestDigest,
-    task: String(task || '').slice(0, 400),
-    follow: String(follow || '').slice(0, 400),
+    task: String(task || ''),
+    follow: String(follow || ''),
     status: 'pending',
   });
   writeInbox(api, [...list, t]);
@@ -1794,8 +2313,7 @@ function cancelSingleTicket(api, token, reason) {
  *
  * issueToken 是**先落盘**再送任务的，而"送出去"这一步有两处断在 moveHolder 之前
  * （不能自派 / 目标正忙）—— 那两处一断，令牌就留在收件箱里、holder 为空：谁也不认它，
- * 可 delivery-alert 过 60 秒就会判它"没有承办人"、报到发起人那里；发起人收到就重派，
- * 重派又撞同一个忙 → 又一张孤儿。2026-10-04 那晚连着四条重单就是这么滚出来的。
+ * 如果 delivery-alert 报警先于回收，发起方重派时可能再次失败并积累未交付的令牌。
  *
  * 送失败当场回收是主路（见 deliver 收尾那一段）；这里是兜底 —— 进程死在半路时
  * 当场那一段根本没跑到，残留只能靠下一次开机或下一跳收干净。
@@ -1889,13 +2407,18 @@ function waitLines(api, pid, taskId) {
   const out = [];
   const isMgr = isManagerPanel(api, pid);
   const current = taskId && api.tasks.get(taskId, pid);
+  const briefTask = (tk) => {
+    const raw = String(tk.task || '').trim();
+    const flat = oneLine(raw, 160);
+    return raw.length <= 160 ? flat : `${oneLine(raw, 60)}…（共 ${raw.length} 字，完整要求见 dispatch_inbox({"token":"${tk.token}"})）`;
+  };
   for (const tk of list.filter((x) => x.holder === pid && x.status === 'pending' && (!current?.correlationId || x.token === current.correlationId)).slice(-2)) {
     out.push(
       isMgr
-        ? `【派单令牌 ${tk.token}】「${tk.fromName}」派来的活（要求：${tk.task.slice(0, 120)}）归你**挑人转发** ——`
+        ? `【派单令牌 ${tk.token}】「${tk.fromName}」派来的活（要求：${briefTask(tk)}）归你**挑人转发** ——`
           + t('转给本组员工时把令牌带上就行；**你自己不提交令牌、不搬文件**，交付是执行人的活。')
           + `\n这是**还没转出去**的单：转发成功后这一段下一轮就消失 —— 下一轮还看见它，就是没发出去，先补派。`
-        : `【派单令牌 ${tk.token}】「${tk.fromName}」派来的活（要求：${tk.task.slice(0, 120)}）在你手上 ——`
+        : `【派单令牌 ${tk.token}】「${tk.fromName}」派来的活（要求：${briefTask(tk)}）在你手上 ——`
           + `干完用 **deliver_result({token:"${tk.token}", files:[…]})** 提交：东西由插件直接送到派单人那块对话，`
           + t('你不用管他是谁，也别往别处搬。')
     );
@@ -1931,7 +2454,10 @@ function waitLines(api, pid, taskId) {
     out.push(
       t('【到货】你派出去的单已经交回来了：\n')
       + arrived
-        .map((t) => `· ${t.token} ← ${t.by || t.holderName || '对方'}：${t.files.join('、')}${t.note ? `（${t.note}）` : ''}`)
+        .map((t) => {
+          const noteStr = !t.note ? '' : t.note.length <= 160 ? `（${t.note}）` : `（附言共 ${t.note.length} 字，用 dispatch_inbox({"token":"${t.token}"}) 看全文）`;
+          return `· ${t.token} ← ${t.by || t.holderName || '对方'}：${t.files.join('、')}${noteStr}`;
+        })
         .join('\n')
     );
     const all = readInbox(api);
@@ -1980,12 +2506,14 @@ function resumeOf(api, card, withWork) {
   bits.push(card.model ? `模型：${card.model.split('::').slice(-1)[0]}` : t('模型：**未指定（开不了工）**'));
   const head = `· ${card.name}｜${bits.join('｜')}`;
   if (!withWork) return head;
-  const done = readCases(api, card.name)
-    .slice(-3)
-    .reverse()
-    .map((c) => c.work)
-    .filter(Boolean);
-  return done.length ? `${head}\n    完成：${done.join(' ／ ')}` : `${head}\n    完成：还没交过活`;
+  /**
+   * 花名册从员工自己的经验记录中读取标题。经理可用 recall 查询摘要。
+   */
+  const exp = readExp(api, card.name);
+  const recent = exp.slice(-3).reverse().map((e) => e.title).filter(Boolean);
+  return recent.length
+    ? `${head}\n    做过：${recent.join(' ／ ')}（共 ${exp.length} 条，recall({"emp":"${card.name}","q":"关键词"}) 查摘要）`
+    : `${head}\n    做过：还没记过经验`;
 }
 
 /**
@@ -2005,15 +2533,16 @@ function syncPanels(api) {
   try {
     for (const c of allCards(api)) {
       const want = toolsOf(api, c);
-      for (const p of api.panels() || []) {
-        const mine = String(p.title || '') === c.name || (c.panel && String(p.id) === String(c.panel));
-        if (!mine) continue;
+      // **逐块对齐**：派单改成一枚一次之后，同一个人在跑好几块 —— 只写一块，其余几块
+      // 照旧拿着旧工具表（员工以为自己申请到了，其实那几块没有）。
+      for (const p of panelsOf(api, c)) {
         const have = Array.isArray(p.tools) ? p.tools : null;
         const same = !!have && have.length === want.length && have.every((t, k) => t === want[k]);
         if (!same && typeof api.patchPanel === 'function') api.patchPanel(p.id, { tools: want });
       }
-      // 「这是员工工作面、别当组件」那个标，只补 `panelOf` 认的那一块：
-      // 它参与 panelOf 的排序（认人、送交付都靠这个排序），给副本乱标会把认人认歪
+      // 「这是员工工作面、别当组件」那个标，只补 `panelOf` 认的**常驻**那一块：
+      // 一次性工位是靠 derivedFrom 判"关掉不留档"的，给它打这个标反而会把它变成
+      // "像块工作面"的样子（认人、开工作面的那套排序会被它带歪）。
       const best = panelOf(api, c);
       if (best && typeof api.patchPanel === 'function') {
         const patches = {};
@@ -2044,12 +2573,14 @@ const PANEL_DECL = {
 
 module.exports = {
   name: 'dispatch',
+  storage: { project: ['.ensoul/state/canvas.employees.json'] },
   description: t('派单器 + 员工编制：一个员工一张角色卡（独立 JSON，含专属提示词与固定模型），把活路由到人'),
 
   /** 声明是纯数据（要过 IPC），必须在 module.exports 里 —— 放外面整个插件加载不了 */
   panel: PANEL_DECL,
 
   setup(api) {
+    api.provideToolKits?.(() => Object.values(loadKitRules(api)));
     try {
       const employees = fs.readdirSync(path.join(api.workspace || '.', 'work'), { withFileTypes: true });
       for (const employee of employees) if (employee.isDirectory()) casesFile(api, employee.name);
@@ -2104,20 +2635,25 @@ module.exports = {
     function applyPending(api) {
       const done = [];
       for (const card of allCards(api)) {
-        const p = panelOf(api, card);
-        if (!p) continue;
-        const len = Array.isArray(p.chat) ? p.chat.length : 0;
-        const upTo = Number((p.compact && p.compact.upTo) || 0);
-        const prev = panelStamp.get(p.id);
-        // **不管有没有待生效的都要记** —— 判断基准得一直往前滚，否则一有申请就误判成"冷"
-        panelStamp.set(p.id, { len, upTo });
         const pend = pendingOf(card);
         if (!pend.length) continue;
-        // 第一次看见这块面板：**只有"对话是空的"才算真的刚开**，才敢当场应用。
-        // 带了历史的第一次看见 = 多半是刚重启 —— 而服务端的**前缀缓存不受我们重启影响**，
-        // 那时应用等于白废一段热前缀。这种情况只记基准，等它自己变冷。
-        if (!prev && len > 0) continue;
-        if (prev && len >= prev.len && upTo <= prev.upTo) continue; // 热会话，等着
+        // 逐块判断（一个员工可能同时几枚在跑）：**只要有一块够条件**，
+        // 就说明这一刻缓存本来就要重建，那就把卡并了、所有块一起跟着换工具表。
+        let ready = false;
+        for (const p of panelsOf(api, card)) {
+          const len = Array.isArray(p.chat) ? p.chat.length : 0;
+          const upTo = Number((p.compact && p.compact.upTo) || 0);
+          const prev = panelStamp.get(p.id);
+          // **不管有没有待生效的都要记** —— 判断基准得一直往前滚，否则一有申请就误判成"冷"
+          panelStamp.set(p.id, { len, upTo });
+          // 第一次看见这块面板：**只有"对话是空的"才算真的刚开**，才敢当场应用。
+          // 带了历史的第一次看见 = 多半是刚重启 —— 而服务端的**前缀缓存不受我们重启影响**，
+          // 那时应用等于白废一段热前缀。这种情况只记基准，等它自己变冷。
+          if (!prev && len > 0) continue;
+          if (prev && len >= prev.len && upTo <= prev.upTo) continue; // 热会话，等着
+          ready = true;
+        }
+        if (!ready) continue;
         const merged = [...kitList(card), ...pend].filter((k, i, a) => a.indexOf(k) === i).slice(0, 16);
         try {
           writeCard(api, { ...card, kits: merged, pendingKits: [] });
@@ -2164,11 +2700,12 @@ module.exports = {
       // 令牌也不会因此丢掉（丢了不报错，只是静悄悄没人交回来）
       const wait = waitLines(api, pid, ctx?.taskId);
       // 还等着生效的那几组，说一句 —— 只在这个窗口期出现，生效后自然没了
-      const meCard = allCards(api).find((c) => c.panel === pid);
+      const meCard = whoOfPanel(api, pid);
       const kitAsk = meCard ? pendingNote(api, meCard) : '';
+      const own = meCard ? ownExpNote(api, meCard, pid) : '';
       const { companies, depts } = readRegSafe(api);
       // kitAsk 拼在下面每一条返回路径上 —— 这里**不能提前 return**，那会把花名册/组织清单挡掉
-      if (!depts.length) return [wait, kitAsk].filter(Boolean).join('\n\n');
+      if (!depts.length) return [own, wait, kitAsk].filter(Boolean).join('\n\n');
       const mine = deptOfManager(api, depts, pid);
       if (mine) {
         const rows = mine.members
@@ -2176,15 +2713,39 @@ module.exports = {
           .filter(Boolean)
           .map((c) => resumeOf(api, c, true))
           .join('\n');
-        const roster = `【${mine.name}·部门花名册（实时）】\n${rows || '（本部门暂无员工）'}\n挑人看这些就够了，不用去翻别人的面板；派活用 dispatch({emp:"姓名"})。`;
-        return [roster, wait, kitAsk].filter(Boolean).join('\n\n');
+        /**
+         * 经理这一段是"按经验派单"的落地提示。
+         *
+         * 为什么不把每个人的经验全文摆上来：那是每轮都付的钱，而且经理只需要
+         * **知道谁做过类似的事**。选人的动作分两步 —— 先看这行摘要定候选，再
+         * `recall({"emp":"姓名","q":"关键词"})` 看那几个人真做过的标题，最后才派。
+         */
+        const roster = `【${mine.name}·部门花名册（实时）】\n${rows || '（本部门暂无员工）'}`
+          + t('\n挑人两步走：① 看上面每个「做过」定候选；② 用 `recall({"emp":"姓名","q":"这件事的关键词"})` 看这个人真做过的活，再 `dispatch({emp:"姓名"})`。')
+          + t('\n不用去翻别人的面板；一次派多人也没问题 —— 每个员工可以同时接好几件。');
+        return [roster, own, wait, kitAsk].filter(Boolean).join('\n\n');
       }
       const line = companies
         .map((c) => `${c.name}${depts.filter((d) => d.company === c.id).map((d) => `\n  · ${d.name}${introOf(api, c.id, d.name)}`).join('') || '（暂无部门）'}`)
         .join('；');
       const org = `【组织结构】${line}\n模式说明：普通对话面板直接自主答复；在用户明确指定转交特定部门或承接上游任务时，使用 dispatch 协同。\n`;
-      return [org, wait, kitAsk].filter(Boolean).join('\n\n');
+      return [org, own, wait, kitAsk].filter(Boolean).join('\n\n');
     });
+
+    function ownExpNote(api, card, panelId) {
+      const exp = readExp(api, card.name);
+      if (!exp.length) return '';
+      const chat = api.panels().find(p => p.id === panelId)?.chat || [];
+      const message = chat.findLast(m => m?.role === 'user' && !m.silent && !m.refs && !m.ctx
+        && typeof m.content === 'string' && m.content.trim());
+      const query = message?.content || '';
+      const gate = expTerms(query).length === 1 ? 3 : 4;
+      const related = query ? searchExp(exp, query, 3).filter(e => e.scoreHit >= gate) : [];
+      const rows = (related.length ? related : exp.slice(-3).reverse()).map(expLine).join('\n');
+      const heading = related.length ? t('与你这轮相关的个人经验') : t('你的经验本最近三条');
+      return '【' + heading + '】\n' + rows + '\n'
+        + t('用 recall({"q":"关键词","details":true}) 取自己的步骤和产物路径。');
+    }
 
     /**
      * 契约拦截器：
@@ -2199,7 +2760,7 @@ module.exports = {
       if (!held || held.status !== 'pending') return;
       const isWorkTool = !['dispatch', 'deliver_result', 'learn', 'use_skill', 'todo_write', 'todo_read'].includes(name);
       if (isWorkTool && typeof result === 'string' && result.trim()) {
-        const isProduce = ['comfyui_run', 'write_file', 'edit', 'canvas_edit'].includes(name) ||
+        const isProduce = ['comfyui_run', 'write_file', 'edit'].includes(name) ||
           /\.(png|jpe?g|webp|gif|bmp|avif|ts|tsx|js|jsx|json|py|md|html|css)/i.test(result);
         if (isProduce) {
           return (
@@ -2220,6 +2781,8 @@ module.exports = {
           + t('**转发后自查这单到底出去没有**：转发成功，令牌就不再挂在你名下 —— 下一轮还看到 ')
           + t('「【派单令牌 X】…归你挑人转发」，说明**没转出去**（只回一句「已发送」不算数），补派一次。')
           + t('dept = 派给某个部门的经理（由经理在本部门内挑人）；emp = 直接派给某位员工（按角色卡上的姓名）。')
+          + t('**每次派单都给承办人现开一枚一次性的地下工位**（不占布局、关掉不留档，跟子代理同一个路子）：同一个员工可以同时接好几件活，所以**一条消息里连着派几件出去是正常的**，不必等他做完再派第二件。')
+          + t('经理挑人的动作分两步：先看花名册上每人「做过」那一行定候选，再用 recall 看这个人真做过的活，最后才派。')
           + t('两个都不填就返回组织架构。')
           + t('**【派单规格与技术交底纪律（杜绝断章取义与添油加醋）】**：')
           + t('1.【严禁情绪化与碎片化转播】：接单模型（尤其是基础/便宜模型）没有全局上下文！严禁截取用户带情绪、吐槽或前后脱节的半截原话甩过去，碎片信息会导致严重误解破坏！')
@@ -2229,7 +2792,7 @@ module.exports = {
           + t('   - 范围与边界：指出具体的文件路径、模块或函数；')
           + t('   - 禁区与保护：明确绝对不许删改或覆盖哪些逻辑（防止便宜模型盲目重写、删库或覆盖成果）；')
           + t('   - 验收与交付：明确交付物格式与验证标准。')
-          + t('4.【前置未定严禁开单】：需求含糊、有歧义时，必须在当前对话中问清敲定后再派。对方正忙时任务会排队。')
+          + t('4.【前置未定严禁开单】：需求含糊、有歧义时，必须在当前对话中问清敲定后再派。')
           + t('只派职能之外的实操任务；提问、讨论、要方案一律自己答。')
           + t('**follow**：只有用户明确说了交付之后的承接动作才填；无后续一律留空。'),
         parameters: {
@@ -2265,9 +2828,7 @@ module.exports = {
           return `没指定派给谁。当前组织架构：\n${orgLine(api, depts)}\n\n填 dept（部门）或 emp（姓名）再派一次。`;
         }
 
-        // 派到"还没工作面"的人头上：现给他开一块**后台**的（不占布局），
-        // 睡着的那份（收纳区 / 历史会话）也叫回来 —— 开面板那一套统一在 resolveTarget 里。
-        const pick = resolveTarget(api, depts, deptWord, empWord, { hidden: true });
+        const pick = resolveTarget(api, depts, deptWord, empWord);
         if (pick.error) return pick.error;
 
         const originId = (ctx && ctx.panelId) || '';
@@ -2275,14 +2836,120 @@ module.exports = {
         const originName = (origin && origin.title) || t('上游');
         // 令牌先发、再送任务（送的时候才写 banner）。他自己正拿着别人的令牌，
         // 说明这是**替上游转派** —— 同一个令牌交下去，别另起一个
-        const follow = String((args && args.follow) || '').trim().slice(0, 400);
-        const requestDigest = createHash('sha256').update(JSON.stringify([task, pick.target.id, follow])).digest('hex');
+        const follow = String((args && args.follow) || '').trim();
+        /*
+         * 摘要（"同一个 requestId 是不是同一件活"）里**不能放承办工位的 id**：
+         * 一人一枚一次性工位之后（spawnStation），同一个人每派一次都是一个新面板 id ——
+         * 拿它进摘要，同一件活重试就被判成「requestId 已用于另一份派单」，幂等当场断掉。
+         * 用**员工卡 id**：它在名册里稳定，且仍能区分"同一个 requestId 派给不同的人"。
+         */
+        const recipient = String((pick.card && pick.card.id) || '');
+        const requestDigest = createHash('sha256').update(JSON.stringify([task, recipient, follow])).digest('hex');
         const requestId = String(args.requestId || '') || (ctx.taskId || ctx.runId || originId) + ':' + requestDigest;
         const ticket = issueToken(api, originId, originName, task, follow, requestId, requestDigest, ctx?.taskId);
         if (['cancelled', 'accepted', 'spare'].includes(ticket.status)) return JSON.stringify({ ok: false, taskId: ticket.taskId, error: '原派单已结案或取消，请查询原任务；新任务使用新编号' });
-        return deliver(api, depts, { id: originId, name: originName }, pick.target, pick.label, task, ticket, {
-          context: ctx,
+        return deliver(api, { id: originId, name: originName }, pick, task, ticket, ctx);
+      },
+    );
+
+    /**
+     * remember / recall —— **员工自己的经验本**。
+     *
+     * 经验只写入 `.ensoul/state/experience/<姓名>.json`。写入共享技能库是独立操作。
+     *
+     * 两个人用它：
+     *   · 员工自己：这次干完后把做法记下来（**只在用户开口说"记一下/存起来"时才记**，
+     *     自动记账那一路在 harvestSettled，不需要他记着调）；
+     *   · 经理：派活前先 recall（{"emp":"张三","q":"三视图"}）看一眼这个人做过什么，
+     *     再决定派给谁 —— 这就是"经理根据经验派单"的落地处。
+     */
+    api.addTool(
+      {
+        name: 'remember',
+        description:
+          t('把这次做过的一件事记进**你自己**的私人经验本（不是全公司技能库）。')
+          + t('什么时候用：用户明说「这次的做法记下来 / 存起来」时才用；没人这么说就别记 —— 派单收工的活本来就会自动记。')
+          + t('要进**全公司**技能库（别人也能 use_skill 取）请用 learn，那不归这条。'),
+        parameters: {
+          type: 'object',
+          properties: {
+            title: { type: 'string', description: t('短标题（一行，经理挑人时看的就是这一行，写清"做了什么"）') },
+            how: { type: 'string', description: t('做法要点：关键路径、命令、踩过的坑、怎么验证的。2000 字以内') },
+            files: { type: 'array', items: { type: 'string' }, description: t('可选：这次真用上的产物 / 脚本路径（工作区相对路径）') },
+            tags: { type: 'array', items: { type: 'string' }, description: t('可选：几个检索词（三视图、ComfyUI、pixel…），以后靠它找回来') },
+          },
+          required: ['title'],
+        },
+        level: 'write',
+      },
+      (args, ctx) => {
+        const pid = (ctx && ctx.panelId) || '';
+        const card = whoOfPanel(api, pid);
+        if (!card) return t('这条只给编制里的员工用：你手上没有角色卡。要么先让管理员在调度中心给你建卡，要么这是该记进全公司技能库的东西 —— 那种用 learn。');
+        const title = String((args && args.title) || '').trim();
+        if (!title) return t('title 要填一行：这件事叫什么。');
+        const e = addExp(api, card.name, {
+          at: Date.now(),
+          title,
+          how: String((args && args.how) || '').trim(),
+          files: args && args.files,
+          tags: args && args.tags,
+          from: 'manual',
+          ok: true,
+          taskId: (ctx && ctx.taskId) || '',
         });
+        if (!e) return t('没记上（标题或正文是空的）。');
+        api.log(`[dispatch] ${card.name} 自己记下一条经验：${title}`);
+        return `已记进「${card.name}」的私人经验本：${title}（共 ${readExp(api, card.name).length} 条）。`;
+      },
+    );
+
+    api.addTool(
+      {
+        name: 'recall',
+        description:
+          t('按关键词查员工的私人经验本，默认返回摘要。')
+          + t('经理派活前先用它：`recall({ emp:"张三", q:"三视图" })` 看这个人做过什么，再决定派给谁。')
+          + t('不填 emp 就查自己。查自己的经验时可设 details:true，取步骤和产物路径。'),
+        parameters: {
+          type: 'object',
+          properties: {
+            emp: { type: 'string', description: t('查谁的（角色卡上的姓名）。不填 = 你自己') },
+            q: { type: 'string', description: t('关键词，空格分隔；不填 = 最近几条') },
+            limit: { type: 'number', description: t('最多回几条，默认摘要 5 条、详情 3 条，上限 20') },
+            details: { type: 'boolean', description: t('查看自己经验的步骤和产物路径，默认关闭') },
+          },
+        },
+        level: 'read',
+      },
+      (args, ctx) => {
+        const pid = (ctx && ctx.panelId) || '';
+        const me = whoOfPanel(api, pid);
+        const want = String((args && args.emp) || '').trim();
+        const card = want ? findCard(api, want) : me;
+        if (!card) return want ? `名册里没有叫「${want}」的员工。` : t('不填 emp 就得自己有角色卡 —— 你不在编制里。');
+        /**
+         * **是个人账，就得有门禁**：经理查本部门的人（那是他挑人的依据），
+         * 员工查自己；要查别人 —— 不是经理、或者那人不在自己部门里 —— 一律不给。
+         * 少了这道，"经验归个人"就只是口号：谁都能把同事那本账翻出来。
+         */
+        if (String(card.id) !== String((me && me.id) || '')) {
+          const dept = deptOfManager(api, readRegSafe(api).depts, pid);
+          if (!dept) return t('别人的经验本只有他的部门经理查得了 —— 你查自己的就行（不填 emp）。');
+          if (!dept.members.includes(String(card.id)) && String(dept.manager || '') !== String(card.id)) {
+            return `「${card.name}」不在「${dept.name}」—— 跨部门查别人的账不给。要找人干活，派给你的上级或对应部门的经理。`;
+          }
+        }
+        const personal = args?.details === true && card.id === me?.id;
+        const entries = readExp(api, card.name);
+        const list = searchExp(entries, args?.q, args?.limit ?? (personal ? 3 : 5));
+        const total = entries.length;
+        if (!list.length) return `「${card.name}」的经验本里${String((args && args.q) || '').trim() ? `没有跟「${args.q}」相关的` : '还是空的'}（共 ${total} 条）。`;
+        const head = `【${card.name}·经验（${list.length}/${total} 条）】\n`;
+        const rows = list.map(personal ? expDetails : expLine).join('\n');
+        return head + (personal && rows.length > 3600
+          ? rows.slice(0, 3600) + '\n' + t('其余内容已截断，请用更具体的关键词取单条。')
+          : rows);
       },
     );
 
@@ -2297,17 +2964,24 @@ module.exports = {
       {
         name: 'learn',
         description:
-          t('学新本事，存进自己的角色卡。两种用法：')
-          + t('① 跑通了一个工作流 —— name = 工作流名（短，如「角色三视图出图流程」），how = 步骤要点（几行以内）；')
-          + t('验证真能出结果才存。')
-          + t('② 手上缺工具、这活干不了 —— kit = 套件组的 key 申请一组工具，')
-          + t('**批准后下一次开工（新会话或压缩之后）才真的发给你**，这一轮还调不到。')
-          + t('两样都是你的专属积累，别人没有；要给同事用，由管理员在调度中心复制。'),
+          t('把一个跑通的工作流存成技能，或者申请一组工具。')
+          + t('① 存技能（最常用）：name = 技能名（短，如「三视图裁切」），how = 步骤要点（多写一点，这份正文就是以后 use_skill 取回来的内容），')
+          + t('files = 这一趟用上的脚本路径（可选）。写成 <工作区>/.ensoul/skills/<名>/SKILL.md —— **下一轮就在技能清单里，use_skill 能取回全文，换面板换会话都看得见**。')
+          + t('不需要角色卡（普通对话面板也能存）。只存真跑通过、真出过东西的；没验证的不存，存了就是给以后的人埋坑。')
+          + t('② 申请工具组：kit = 套件组的 key。这条**必须先进编制**（有角色卡）。')
+          + t('**批准后下一次开工（新会话或压缩之后）才真的发给你**，这一轮还调不到。'),
         parameters: {
           type: 'object',
           properties: {
             name: { type: 'string', description: t('工作流名（短）；申请工具组时不填') },
             how: { type: 'string', description: t('步骤要点，几行以内；申请工具组时不填') },
+            description: { type: 'string', description: t('可选：一句话说清这技能干什么、什么时候该用它 —— 技能清单里靠它判断要不要取这份。不填会退化成 how 的第一句（那往往是步骤，不是用途）。') },
+            whenToUse: { type: 'string', description: t('可选：什么情况下该用它（触发条件，写用户会说的话）') },
+            files: {
+              type: 'array',
+              items: { type: 'string' },
+              description: t('可选：把这一趟用上的脚本一起带进技能目录（工作区相对路径或绝对路径）。带上之后技能里会写明 scripts/ 下的路径，下次直接跑，不要重写一份。'),
+            },
             kit: { type: 'string', description: t('要申请的套件组 key（申请工具组时填这个；学工作流时不填）') },
           },
           required: ['name'],
@@ -2316,11 +2990,14 @@ module.exports = {
       },
       async (args, ctx) => {
         const pid = (ctx && ctx.panelId) || '';
-        const card = allCards(api).find((c) => c.panel === pid);
-        if (!card) return t('你没有角色卡（不在编制里），学的东西没地方存 —— 让管理员在调度中心给你建卡、开工作面。');
+        const card = whoOfPanel(api, pid);
         // 申请一组工具：**只登记，不当场生效**（道理见 pendingKits 那段）
         const wantKit = String((args && args.kit) || '').trim();
         if (wantKit) {
+          // 申请工具组必须挂在角色卡上；**存技能不要卡** —— 写的是工作区的技能库，
+          // 普通对话面板说一句“存成技能”也得能落下去（从前这两件事共用一句早退，
+          // 于是不在编制里的人连技能都存不了）。
+          if (!card) return t('你没有角色卡（不在编制里），申请工具组得先进编制 —— 让管理员在调度中心给你建卡、开工作面。（存技能不需要卡，直接给 name 就行。）');
           const defs = loadKits(api);
           const d = defs[wantKit];
           if (!d) {
@@ -2348,13 +3025,40 @@ module.exports = {
 
         const name = String((args && args.name) || '').trim().slice(0, 80);
         if (!name) return t('name 要填：这个工作流叫什么？');
-        const how = String((args && args.how) || '').trim().slice(0, 500);
-        card.learned = [...(card.learned || []).filter((l) => l.name !== name), { name, how, at: Date.now() }].slice(-LEARN_MAX);
-        if (!card.skills.includes(name)) card.skills = [...card.skills, name];
-        writeCard(api, card);
-        pushFeed(`「${card.name}」存下工作流：${name}`);
-        api.log(`[dispatch] ${card.name} 学会 ${name}`);
-        return `已存进你自己的角色卡：工作流「${name}」${how ? '（含步骤要点）' : ''}，能力范围也补上了这个名字。这是你的专属积累 —— 别人没有；要给谁用，让管理员在调度中心点「复制给…」。`;
+        const how = String((args && args.how) || '').trim().slice(0, 2000);
+        /**
+         * **先落技能文件，再记卡** —— 顺序不能反。
+         *
+         * 从前这里只往卡里写一行 learned，于是“存成技能”只是个说法：
+         * use_skill 取不到（它读 SKILL.md）、技能清单里不出现（它扫那四个根）、
+         * 换块面板就看不见。写盘这一下才是“存技能”真正发生的地方。
+         * 而且它**不要求有卡**：普通对话面板说一句“存成技能”也得能落下去。
+         */
+        let wrote = null;
+        try {
+          wrote = writeSkill(api, {
+            name, how, files: args && args.files,
+            description: args && args.description,
+            when: args && args.whenToUse,
+          });
+        } catch (e) {
+          return `技能没写成：${(e && e.message) || e}（磁盘写不进去？检查工作区 .ensoul/skills 能不能写）`;
+        }
+        if (!wrote) return `技能没写成：「${name}」这个名字拿去建目录之后是空的，换一个再来。`;
+
+        if (card) {
+          card.learned = [...(card.learned || []).filter((l) => l.name !== name), { name, how, at: Date.now() }].slice(-LEARN_MAX);
+          if (!card.skills.includes(name)) card.skills = [...card.skills, name];
+          writeCard(api, card);
+          pushFeed(`「${card.name}」存下工作流：${name}`);
+          api.log(`[dispatch] ${card.name} 学会 ${name} → ${wrote.file}`);
+        } else {
+          api.log(`[dispatch] 面板 ${pid} 存下技能 ${name} → ${wrote.file}`);
+        }
+        return `已存成技能：「${name}」，文件在 ${wrote.file}。`
+          + (wrote.copied.length ? `随带脚本 ${wrote.copied.join('、')}（拷进技能目录了，下次直接用，不要重写一份）。` : '')
+          + t('下一轮它就在技能清单里了，use_skill 能取回全文 —— 换个面板、换个会话照样看得见。')
+          + (card ? t('这张卡上的工作经历和能力范围也一并补上了。') : t('（你不在编制里，所以只写了技能库；要记进角色卡得先进编制。）'));
       },
     );
 
@@ -2370,17 +3074,15 @@ module.exports = {
       {
         name: 'deliver_result',
         description:
-          t('干完活之后**到插件提交派单令牌** —— 等于说"这单完成、可以交"，交付物（图 / 音频 / 生成的一批资源）由插件送到派单人那块对话里。')
-          + t('token 用提示词里给你的那个「派单令牌」（形如 tk-xxxx）；你在替别人转派时它自己跟着走，不用管。')
-          + t('不用给谁写回信：完成信号由插件发出。你是自己提问的人、没派单过就别用它（要把图发进自己这块对话用 send_image）。'),
+          t('把本次员工任务的成品文件交还发起人。有派单令牌时填写 token，直接指派的任务只填 files。发到自己对话用 send_image。'),
         parameters: {
           type: 'object',
           properties: {
-            token: { type: 'string', description: t('派单令牌，形如 tk-xxxx（提示词里「派单令牌」给你的那个）') },
+            token: { type: 'string', description: t('本任务的派单令牌，如 tk-xxxx') },
             files: {
               type: 'array',
               items: { type: 'string' },
-              description: t('要交回去的文件路径（工作区相对路径或本机绝对路径），可以给多个'),
+              description: t('完整成品清单。支持工作区相对路径或本机绝对路径。'),
             },
             note: { type: 'string', description: t('一句话附言：这是什么、下一步该干什么') },
           },
@@ -2392,6 +3094,18 @@ module.exports = {
         const pid = (ctx && ctx.panelId) || '';
         const list = readInbox(api);
         const want = String((args && args.token) || '').trim();
+
+        const current = ctx?.taskId && api.tasks.get(ctx.taskId, pid);
+        if (!want && current && !current.correlationId) {
+          if (current.status !== 'running' || current.panelId !== pid || !ctx.runId || current.runId !== ctx.runId) {
+            return '只能提交当前正在执行的员工任务。';
+          }
+          try {
+            const files = deliveryFiles(api.workspace || '.', args?.files, api.dataPath);
+            if (JSON.stringify(current.delivery?.files) !== JSON.stringify(files)) api.tasks.delivered(current.id, pid, files);
+            return '已提交：' + files.join('、');
+          } catch (e) { return String(e.message || e); }
+        }
 
         // 令牌优先；没填就按"你手上正拿着的那一个"兜底 —— 模型忘了抄号不该让整件事失败
         let idx = want ? list.findIndex((t) => t.token === want) : -1;
@@ -2414,36 +3128,29 @@ module.exports = {
         }
         // 令牌在谁手上，交付就是谁的事。中转的人（经理）不该替执行人交 ——
         // 交两次的后果不只是吵：它第二次往往拿的是**自己编的路径**（已经出过一次）。
+        /*
+         * 顺序讲究：**先看"这块面板手上那件活用的是哪条令牌"**，再看"令牌在谁手上"。
+         *
+         * 一人一枚一次性工位之后（spawnStation），同一个人的两件活落在两块面板上 ——
+         * 拿着 A 单的令牌跑到 B 单的工位去交，按旧顺序会先撞上"令牌在别人手上"那句
+         * （听着像"我找错人了"，而他真正要改的是"我拿错令牌了"）。先报令牌与当前任务
+         * 对不上，才是这条错的真因。
+         */
+        if (ctx?.taskId && (!current || current.panelId !== pid || current.runId !== ctx.runId || current.correlationId !== ticket.token)) {
+          return '交付令牌与当前任务不匹配，请使用当前任务的令牌。';
+        }
         if (String(ticket.holder) !== String(pid)) {
           return `令牌 ${ticket.token} 现在在「${ticket.holderName || '执行人'}」手上 —— 交付由执行人提交，你这边不用交。`
             + `交付物会由插件直接送到派单人那块对话。`;
         }
-        const current = ctx?.taskId && api.tasks.get(ctx.taskId, pid);
-        if (current?.correlationId && current.correlationId !== ticket.token) return '交付令牌与当前任务不匹配，请使用当前任务的令牌。';
         if (['done', 'accepted', 'spare'].includes(ticket.status)) return `令牌 ${ticket.token} 已提交交付：${ticket.files.join('、')}。不会重复发送。`;
-        const raw = args && args.files;
-        const files = (Array.isArray(raw) ? raw : [raw]).map((f) => String(f || '').trim()).filter(Boolean);
-        if (!files.length) return t('files 要填：要交回去的文件路径（图、音频、资源都行），可以给多个。');
-
         const root = api.workspace || '.';
-        const sent = [];
-        const missing = [];
-        for (const f of files) {
-          const abs = path.isAbsolute(f) ? path.normalize(f) : path.resolve(root, f);
-          if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-            missing.push(f);
-            continue;
-          }
-          // 图直接挂进发起人的对话 —— 这就是"任务已执行"最硬的证据：
-          // 不用另造一个"视为已完成"的判定，文件到了就是到了
-          sent.push(path.relative(root, abs) || abs);
-        }
-        if (missing.length || !sent.length) {
-          return `没有提交交付 —— 文件不完整：${missing.join('、')}。补齐文件后再提交，不会把部分文件记为完成。`;
-        }
-        api.tasks.delivered(ticket.token, pid, sent);
+        let sent;
+        try { sent = deliveryFiles(root, args?.files); }
+        catch (e) { return String(e.message || e); }
+        api.tasks.delivered(current?.id || ticket.token, pid, sent);
 
-        const note = String((args && args.note) || '').trim().slice(0, 300);
+        const note = String((args && args.note) || '').trim();
         const alive = !!api.panels().find((p) => p.id === ticket.fromPanel);
         list[idx] = {
           ...ticket,
@@ -2464,7 +3171,6 @@ module.exports = {
             ? `已提交，插件把它送到「${ticket.fromName}」那块对话了：${sent.length} 个文件（图直接看得见）。`
             : `「${ticket.fromName}」那块工作面已经关了 —— ${sent.length} 个文件记在收件箱里没丢（那边敲 /inbox 能看到路径）。`,
           ...sent.map((f) => `· ${f}`),
-          missing.length ? `× 这几个路径不存在，没交出去：${missing.join('、')}` : '',
           note ? `附言已带上：${note}` : '',
           t('令牌 {tk} 记为**已交付**，不用再交一次。', { tk: ticket.token }),
         ]
@@ -2532,6 +3238,74 @@ module.exports = {
       },
     );
 
+    /** 把一条派单记录渲染成完整详情（不截断任何字段，供 dispatch_inbox 和 /inbox tk-xxxx 共用） */
+    function formatTicketFull(tk) {
+      const lines = [
+        `【派单令牌】${tk.token}（状态：${tk.status}）`,
+        `发起方：${tk.fromName || '上游'}${tk.fromPanel ? ` (${tk.fromPanel})` : ''}`,
+        `当前持有/执行：${tk.holderName || tk.by || '未分配'}${tk.holder ? ` (${tk.holder})` : ''}`,
+        tk.hops && tk.hops.length ? `流转：${tk.hops.join(' ')}` : '',
+        tk.at ? `发起时间：${new Date(tk.at).toLocaleString('zh-CN')}` : '',
+        tk.doneAt ? `交付时间：${new Date(tk.doneAt).toLocaleString('zh-CN')}` : '',
+        tk.acceptedAt ? `验收时间：${new Date(tk.acceptedAt).toLocaleString('zh-CN')}` : '',
+        tk.cancelledAt ? `撤单时间：${new Date(tk.cancelledAt).toLocaleString('zh-CN')}` : '',
+        tk.task ? `\n【任务要求】\n${tk.task}` : '',
+        tk.follow ? `\n【交付后继续】\n${tk.follow}` : '',
+        tk.note ? `\n【交付附言】\n${tk.note}` : '',
+        tk.files && tk.files.length ? `\n【交付文件（${tk.files.length}）】\n${tk.files.map((f) => `- ${f}`).join('\n')}` : '',
+        tk.workSummary ? `\n【验收摘要】${tk.workSummary}` : '',
+        tk.howSummary ? `\n【验收做法】${tk.howSummary}` : '',
+      ];
+      return lines.filter(Boolean).join('\n');
+    }
+
+    function formatInboxDirectory(all, pid, detailHint) {
+      const headOf = (s) => oneLine(s, 48) || '（无标题）';
+      const row = (tk) =>
+        tk.status === 'done' || tk.status === 'accepted'
+          ? `· ${tk.token} ← ${tk.by || tk.holderName || '对方'}｜${tk.status === 'accepted' ? '已验收' : '已交付'} ${tk.files.length} 个文件｜「${headOf(tk.task)}」｜${ago(tk.doneAt || tk.at)}`
+          : tk.status === 'cancelled'
+          ? `· ${tk.token} ⊘ 已撤单｜「${headOf(tk.task)}」｜撤于 ${ago(tk.cancelledAt)}`
+          : `· ${tk.token} → ${tk.holderName || '在办'}｜等交付｜「${headOf(tk.task)}」｜派于 ${ago(tk.at)}`;
+      const outMine = pid ? all.filter((x) => x.fromPanel === pid) : all;
+      const inMine = pid ? all.filter((x) => x.holder === pid && x.fromPanel !== pid && x.status === 'pending') : [];
+      const others = pid ? all.length - outMine.length - inMine.length : 0;
+      const blocks = [];
+      if (outMine.length) blocks.push(`**${pid ? '我派出去的' : '全部派单'}**\n${outMine.map(row).join('\n')}`);
+      if (inMine.length) blocks.push(`**我手上要交付的**\n${inMine.map(row).join('\n')}`);
+      if (!blocks.length) blocks.push(t('这块工作面还没有派单记录。'));
+      if (others > 0) blocks.push(`（另有 ${others} 件属于别的工作面，不在这儿显示）`);
+      blocks.push(detailHint);
+      return blocks.join('\n\n');
+    }
+
+    api.addTool(
+      {
+        name: 'dispatch_inbox',
+        description:
+          t('查看派单收件箱：不传 token 时只列当前面板相关的派单目录（令牌号、状态、文件数、标题）；')
+          + t('传入 token（如 tk-xxxx）时原样返回该单的完整任务要求、跟进指令、交付附言与文件路径（不截断）。'),
+        parameters: {
+          type: 'object',
+          properties: {
+            token: { type: 'string', description: t('派单令牌号（如 tk-xxxx）。不填则返回目录列表') },
+          },
+        },
+        level: 'read',
+      },
+      (args, ctx) => {
+        const pid = (ctx && ctx.panelId) || '';
+        const all = readInbox(api);
+        const want = String((args && args.token) || '').trim();
+        if (want) {
+          const tk = all.find((x) => x.token === want);
+          if (!tk) return t('收件箱里没有令牌「{tk}」。不传 token 调 dispatch_inbox 可看当前目录。', { tk: want });
+          return formatTicketFull(tk);
+        }
+        return formatInboxDirectory(all, pid, t('要看某单完整任务要求与附言：dispatch_inbox({"token":"tk-xxxx"})'));
+      },
+    );
+
     /**
      * /inbox —— 看一眼"我派出去的活"和"我手上欠的活"。
      *
@@ -2541,25 +3315,17 @@ module.exports = {
      * 只列跟这块工作面有关的条目，别人的只报个数（免得串味）。
      */
     api.addCommand(
-      { id: 'inbox', label: t('收件箱'), hint: t('派单令牌：我派出去的活、我手上要交付的活') },
-      (_args, ctx) => {
+      { id: 'inbox', label: t('收件箱'), hint: t('派单令牌目录（/inbox tk-xxxx 查看该单完整正文）') },
+      (args, ctx) => {
         const pid = (ctx && ctx.panelId) || '';
         const all = readInbox(api);
-        const row = (t) =>
-          t.status === 'done'
-            ? `· ${t.token} ← ${t.by || t.holderName || '对方'}｜已交付 ${t.files.length} 个文件｜「${t.task.slice(0, 36)}」｜${ago(t.doneAt)}`
-            : t.status === 'cancelled'
-            ? `· ${t.token} ⊘ 已撤单｜「${t.task.slice(0, 36)}」｜撤于 ${ago(t.cancelledAt)}`
-            : `· ${t.token} → ${t.holderName || '在办'}｜等交付｜「${t.task.slice(0, 36)}」｜派于 ${ago(t.at)}`;
-        const outMine = all.filter((t) => t.fromPanel === pid);
-        const inMine = all.filter((t) => t.holder === pid && t.fromPanel !== pid && t.status === 'pending');
-        const others = all.length - outMine.length - inMine.length;
-        const blocks = [];
-        if (outMine.length) blocks.push(`**我派出去的**\n${outMine.map(row).join('\n')}`);
-        if (inMine.length) blocks.push(`**我手上要交付的**\n${inMine.map(row).join('\n')}`);
-        if (!blocks.length) blocks.push(t('这块工作面还没有派单记录。'));
-        if (others > 0) blocks.push(`（另有 ${others} 件属于别的工作面，不在这儿显示）`);
-        return blocks.join('\n\n');
+        const want = String(args || '').trim();
+        if (want) {
+          const tk = all.find((x) => x.token === want);
+          if (!tk) return `收件箱里没有令牌「${want}」。输入 /inbox 查看当前列表。`;
+          return formatTicketFull(tk);
+        }
+        return formatInboxDirectory(all, pid, '查看某单完整内容：/inbox tk-xxxx');
       },
     );
 
@@ -2636,10 +3402,20 @@ module.exports = {
      * 再回一条 clearFocus 把请求收掉（不收的话，下次切标签回来又会翻一遍）。
      */
     let focusReq = null;
-    function pushFeed(text, ok = true) {
+    /**
+     * 一条回执写进看板。
+     *
+     * `cmdSeq` = **这条回执是哪条命令的结果**（命令队列里那个 seq，原样带回来）。
+     * 面板只认自己发出去的那个 seq —— 另一张卡、别的操作的成功不许算到这一张头上
+     * （从前只能拿"最新一条回执"，别人的成功会冒领）。不带 seq 的是插件自己发的通知
+     * （套件组生效、存了工作流），面板照旧当"后台回执"显示。
+     */
+    function pushFeed(text, ok = true, cmdSeq) {
       const now = Date.now();
       // 只保留最近 8 秒以内的回执，且最多存 6 条，超时的历史记录自动淘汰
-      feed = [...feed.filter((x) => now - (Number(x.at) || 0) < 8000).slice(-5), { at: now, text: String(text || ''), ok }];
+      const entry = { at: now, text: String(text || ''), ok };
+      if (Number.isFinite(cmdSeq)) entry.seq = Number(cmdSeq);
+      feed = [...feed.filter((x) => now - (Number(x.at) || 0) < 8000).slice(-5), entry];
       writeBoard();
     }
 
@@ -2660,9 +3436,7 @@ module.exports = {
           return out;
         }
         /**
-         * 空 ≠"用户没配模型"，是**这一趟没读出来**（上游那份清单正被写坏 / 核心那边抛了）。
-         * 以前这里默默 `return []`，看板就跟着空，界面上只剩一个占位符 ——
-         * 谁也看不出上游出了什么事（2026-09-30 排查这个花了半天，就栽在这句沉默上）。
+         * 读取模型列表失败时记录原因，便于定位模型列表为空的问题。
          */
         if (!modelsWarned) {
           modelsWarned = true;
@@ -2678,9 +3452,11 @@ module.exports = {
     }
 
     /** 一张卡 → 给面板看的（面板不该拿到整张卡，只给它要画的东西） */
-    function viewOf(card) {
+    function viewOf(card, kits) {
       if (!card) return null;
       const p = panelOf(api, card);
+      // 经验本每张卡只读一次盘：看板 1.2 秒重算一次，读两遍就是白花一倍 IO
+      const exp = readExp(api, card.name);
       return {
         id: card.id,
         name: card.name,
@@ -2698,14 +3474,26 @@ module.exports = {
         kits: kitList(card),
         /** true = 本人一个都没勾，这份是按岗位推出来的 */
         kitAuto: !(Array.isArray(card.kits) && card.kits.length),
-        tools: toolsOf(api, card),
+        tools: toolsOf(api, card, kits),
         pendingKits: pendingOf(card),
         composed: composePrompt(api, card),
         cases: readCases(api, card.name).slice(-6).reverse(),
+        /**
+         * **私人经验本**（`.ensoul/state/experience/<姓名>.json`）最近几条。
+         *
+         * 只发标题 + 日期 + 星标，**不发正文**：看板每 1.2 秒重算一次、1.5 秒被面板拉一次，
+         * 把 40 条正文塞进快照就是让每一次轮询都搬十几 KB（而且那本账本来就是靠 recall 取全文的）。
+         */
+        exp: exp
+          .slice(-6)
+          .reverse()
+          .map((e) => ({ at: e.at, title: e.title, starred: e.starred, ok: e.ok, from: e.from })),
+        expCount: exp.length,
       };
     }
 
     function boardOf() {
+      const kits = loadKits(api);
       const { companies, depts } = readRegSafe(api);
       const base = readBase(api);
       return {
@@ -2718,11 +3506,11 @@ module.exports = {
           company: d.company,
           intro: readDept(api, d.company, d.name).intro,
           prompt: readDept(api, d.company, d.name).prompt,
-          manager: viewOf(cardById(api, d.manager)),
-          members: d.members.map((id) => viewOf(cardById(api, id))).filter(Boolean),
+          manager: viewOf(cardById(api, d.manager), kits),
+          members: d.members.map((id) => viewOf(cardById(api, id), kits)).filter(Boolean),
         })),
         models: modelOptions(),
-        kits: kitOptions(api),
+        kits: Object.values(kits),
         // 仅向看板注入 8 秒以内的有效回执，过期历史不写入看板
         feed: feed.filter((x) => Date.now() - (Number(x.at) || 0) < 8000),
         /**
@@ -2775,15 +3563,17 @@ module.exports = {
     /** 改一张卡，并把改动**同步到他那块面板**（提示词、名字、模型、锁定） */
     function applyCard(card, patch) {
       const next = writeCard(api, { ...card, ...patch });
-      const p = panelOf(api, next);
+      const existing = panelOf(api, card);
+      const p = existing && (existing.id === card.panel || (existing.lockedModel && existing.noWorkspacePrompt)) ? existing : null;
       if (p && typeof api.patchPanel === 'function') {
-        const pp = { spec: { ...(p.spec || {}), systemPrompt: composePrompt(api, next) } };
+        const pp = {};
         if (p.title !== next.name) pp.title = next.name;
         pp.lockedModel = true;
         pp.noWorkspacePrompt = true;
         pp.tools = toolsOf(api, next);
         api.patchPanel(p.id, pp);
       }
+      syncPrompt(api, next);
       if (p && next.model && typeof api.setModel === 'function') api.setModel(p.id, next.model);
       return next;
     }
@@ -2825,20 +3615,43 @@ module.exports = {
           // 那些是行尾那一小格（meta）的事，按钮不该一会儿有一会儿没。
           actions: [
             { id: 'inspect', label: t('在调度中心中查看'), hint: t('打开调度中心那块面板 —— 编制的编辑台') },
-            { id: 'talk', label: t('对话'), hint: t('切到他的工作面；还没开过就现开一块') },
+            { id: 'talk', label: t('开工作面'), hint: t('开一块带着他的角色卡的常驻会话 —— 你自己偶尔想单独找他跑通某个流程时用；派活的活不用走这里，`dispatch` 会现开一枚一次性的') },
           ],
         };
       });
 
-      return { rows, empty: t('编制里还没有人 —— 去调度中心建一家公司、一个部门，再往里加员工。') };
+      rows.unshift({ id: '$new', title: t('新建员工'), actions: [{ id: 'newEmployee', label: t('创建') }] });
+      return { rows };
     }
+
+    require('./canvas-employees.cjs').installCanvasEmployees(api, () => allCards(api), card => wakeOrOpen(api, card, true).panel);
+
+    api.addSettingsSection({
+      id: 'note-recipient',
+      label: t('便签派单'),
+      hidden: true,
+      view: () => ({ rows: [] }),
+      onAction: (action, employeeId) => {
+        const card = action === 'open' && cardById(api, employeeId);
+        if (!card) throw new Error('没有找到便签的承办人');
+        const { panel } = wakeOrOpen(api, card, true);
+        if (!panel) throw new Error('便签承办人的工作面无法打开');
+        return panel.id;
+      },
+    });
 
     api.addSettingsSection({
       id: 'employees',
-      label: 'agent',
+      label: t('员工'),
       hint: t('AI 员工名册：就地调模型，去调度中心或进工作面'),
       view: () => employeesView(),
       onAction: (actionId, rowId) => {
+        if (actionId === 'newEmployee') {
+          openBoardPanel(api);
+          focusReq = { id: '$new', at: Date.now() };
+          writeBoard();
+          return '';
+        }
         const card = cardById(api, rowId);
         if (!card) return '这个人已经不在编制里了（刷新一下这一页）。';
         const act = String(actionId || '');
@@ -2966,11 +3779,27 @@ module.exports = {
 
         /** 加员工 —— **一并建角色卡**（要求 3）；有模型就把工作面开出来 */
         case 'addAgent': {
-          const d = deptOf(raw.dept);
-          if (!d) return { reply: `没有叫「${raw.dept}」的部门`, ok: false };
           const name = String(raw.name || '').trim();
           if (!name) return { reply: '员工姓名不能为空', ok: false };
           if (allCards(api).some((c) => c.name === name)) return { reply: `已经有叫「${name}」的人了（路由认名字，得唯一）`, ok: false };
+          let d = deptOf(raw.dept);
+          if (!d && !raw.dept && raw.createDefaultDept) {
+            let co = raw.company ? companies.find(c => c.id === raw.company) : coFor(raw, '');
+            if (!co && !companies.length && !raw.company) {
+              co = {id:'co-' + newId(),name:t('工作室')};
+              ensureCoFile(api,co.id);
+              saveCos(api,[co]);
+            }
+            if (!co) return { reply: '找不到所选公司', ok:false };
+            d = depts.find(group => group.company === co.id && /^通用(?: \d+)?$/.test(group.name));
+            if (!d) {
+              let groupName = '通用';
+              for (let n = 2; deptOf(groupName); n++) groupName = '通用 ' + n;
+              d = { name: groupName, company: co.id, manager: '', members: [] };
+              depts.push(d);
+            }
+          }
+          if (!d) return { reply: '找不到所选部门', ok: false };
           let card = writeCard(api, {
             id: newId(),
             name,
@@ -2980,12 +3809,14 @@ module.exports = {
             avatar: String(raw.avatar || ''),
             skills: normSkills(raw.skills),
             strength: String(raw.strength || ''),
+            kits: Array.isArray(raw.kits) ? [...new Set(raw.kits.map(k => String(k).trim()).filter(Boolean))].slice(0,16) : [],
             model: String(raw.model || ''),
             prompt: String(raw.prompt || ''),
           });
           d.members.push(card.id);
           saveReg(api, depts);
           api.log(`[dispatch] ${d.name} 加了 ${card.name}`);
+          if (raw.openPanel === false) return { reply: '已创建「' + name + '」', ok: true };
           if (!card.model) {
             return { reply: `已建好「${name}」的角色卡并记进 ${d.name}。**还没指定模型** —— 在卡片上选一个，才能开工作面干活。`, ok: false };
           }
@@ -3028,16 +3859,16 @@ module.exports = {
             model: String(raw.model || ''),
             prompt: String(raw.prompt || ''),
           });
-          if (!next.model) return { reply: `「${next.name}」的卡已保存，但**没指定模型** —— 开不了工。`, ok: false };
+          if (!next.model) return { reply: '员工卡已保存。指定推理模型后即可开工。' };
+          // 保存只更新员工卡。创建工作面板走「开工作面」或设置里的「对话」。
           const liveP = panelOf(api, next);
           if (!liveP) {
-            const r = openWorkPanel(api, next);
-            return { reply: `「${next.name}」的卡已保存，工作面也开好了（模型已锁定）。`, ok: true, _card: r.card };
+            return { reply: `「${next.name}」的角色卡已保存 —— 下一轮起生效。要开工就把他的工作面开出来（卡片上的「开工作面」/ 设置 → agent 的「对话」）。` };
           }
           if (typeof api.patchPanel === 'function' && liveP.title !== next.name) {
             api.patchPanel(liveP.id, { title: next.name });
           }
-          return { reply: `「${next.name}」的角色卡已保存 —— 下一轮起生效（提示词与模型都同步过去了）。` };
+          return { reply: `「${next.name}」的角色卡已保存 —— 下一轮起生效（提示词、模型、套件组都同步到他已经开着的那块面板了）。` };
         }
 
         /** 记一笔「完成的工作」：活**确认有效**才记，只存做了什么 + 实现路径，不存上下文 */
@@ -3048,7 +3879,7 @@ module.exports = {
           const how = String(raw.how || '').trim();
           if (!work) return { reply: 'work（完成了什么）不能为空', ok: false };
           const list = readCases(api, card.name);
-          list.push({ at: Date.now(), work: work.slice(0, 200), how: how.slice(0, 400) });
+          list.push({ at: Date.now(), work, how });
           writeCases(api, card.name, list);
           api.log(`[dispatch] ${card.name} 完成：${work.slice(0, 40)}`);
           return { reply: `已记入「${card.name}」的完成的工作（work/${card.name}/成功案例.json，共 ${list.length} 条）。` };
@@ -3238,9 +4069,8 @@ module.exports = {
           const score = raw.score ? String(raw.score).trim() : (isStarred ? '🌟 肯定' : '✔️ 部分肯定');
           let work = String(raw.work || '').trim();
           if (!work) {
-            work = (it.task || '').split('\n').map((x) => x.trim()).find((x) => x && !x.startsWith('【')) || (it.task || '').slice(0, 50);
+            work = (it.task || '').split('\n').map((x) => x.trim()).find((x) => x && !x.startsWith('【')) || (it.task || '');
           }
-          work = work.slice(0, 200);
 
           let how = String(raw.how || '').trim();
           if (!how) {
@@ -3248,7 +4078,6 @@ module.exports = {
             const filesPart = (Array.isArray(it.files) && it.files.length) ? `产物: ${it.files.map((f) => path.basename(f)).join(', ')}` : '';
             how = [notePart, filesPart].filter(Boolean).join('；') || '按规范完成并通过验收';
           }
-          how = how.slice(0, 400);
 
           inbox[i] = {
             ...it,
@@ -3262,7 +4091,11 @@ module.exports = {
           writeInbox(api, inbox);
 
           // 活确认有效、被肯定采纳后，才记入员工个人的「完成的工作」（成功案例.json）
-          const empName = it.holderName || it.by;
+          //
+          // 用 whoOfPanel 查员工身份。holderName 是带部门后缀的
+          // 显示名，拿它当文件名会写出另一本账（这个人此后永远查不到自己干过的活）。
+          const empCard = whoOfPanel(api, it.holder) || findCard(api, String(it.holderName || '').split('（')[0].trim());
+          const empName = empCard ? empCard.name : '';
           let caseNote = '';
           if (empName) {
             try {
@@ -3275,9 +4108,27 @@ module.exports = {
                 starred: isStarred,
               });
               writeCases(api, empName, list);
-              caseNote = `已记入「${empName}」的完成工作（work/${empName}/成功案例.json${isStarred ? t(' · ⭐已星标') : ''}）。`;
+              caseNote = `已记入「${empName}」的完成工作（.ensoul/state/cases/${empName}/成功案例.json${isStarred ? t(' · ⭐已星标') : ''}）。`;
             } catch (e) {
               caseNote = `计入成功案例提示：${String((e && e.message) || e)}`;
+            }
+            /**
+             * 顺手给**经验本里那条**补评价 —— 不另记一条。
+             * 收工时 harvestSettled 已经记过一次（用的是同一个 taskId），这里只是把它
+             * 从"干完了"升成"被验收通过/星标"。找不到就跳过：老账、手动记的那条没有 taskId。
+             */
+            try {
+              const exp = readExp(api, empName);
+              const hit = exp.find((e) => (it.taskId && e.taskId === it.taskId) || (!it.taskId && e.title === work));
+              if (hit) {
+                hit.score = score;
+                hit.starred = isStarred;
+                hit.ok = true;
+                writeExp(api, empName, exp);
+                caseNote += t('经验本里那条也标上了（{s}）。', { s: score });
+              }
+            } catch (e) {
+              api.log(`[dispatch] 经验本补评价失败：${String((e && e.message) || e)}`);
             }
           }
 
@@ -3354,6 +4205,21 @@ module.exports = {
       let applied = false;
       // 兜底巡孤儿：送单半路断掉时，「当场回收」那一段跑不到，残留只能在这儿收
       try { sweepOrphans(api); } catch (e) { api.log(`[dispatch] 孤儿巡检失败：${String((e && e.message) || e)}`); }
+      // 收工记账：活干完了就记进**承办人自己的**经验本 —— 用户要的就是这一条
+      // （"作为子代理期间进行的工作，员工本身要记得"）。放巡检里而不是派单返回处：
+      // 子代理是后台跑的，派单那一刻它一个字都还没干。
+      try { harvestSettled(api); } catch (e) { api.log(`[dispatch] 收工记账失败：${String((e && e.message) || e)}`); }
+      // 收拾用完的地下工位：每件活都留下一块隐藏面板，不收拾就会一路攒下去
+      // （一个人干十件活就是 workspace.json 里多十块）。五分钟收一次就够 ——
+      // 收工的面板留 30 分钟，用户想看还点得开。
+      if (Date.now() - lastReap > 5 * 60 * 1000) {
+        lastReap = Date.now();
+        try {
+          const journal = api.dataPath('.ensoul/state/tasks.json');
+          const tasks = fs.existsSync(journal) ? JSON.parse(fs.readFileSync(journal, 'utf8')).tasks || [] : [];
+          reapSpawns(api, tasks);
+        } catch (e) { api.log(`[dispatch] 收拾工位失败：${String((e && e.message) || e)}`); }
+      }
       for (const raw of readCmdQueue()) {
         const s = Number(raw && raw.seq);
         if (!Number.isFinite(s) || s <= lastSeq) continue;
@@ -3364,10 +4230,11 @@ module.exports = {
         Promise.resolve()
           .then(() => applyCmd(raw))
           .then((r) => {
-            if (r && r.reply) pushFeed(r.reply, r.ok !== false);
+            // 回执带上这一条的 seq —— 面板只认自己发的那一条（见 pushFeed）
+            if (r && r.reply) pushFeed(r.reply, r.ok !== false, s);
             else writeBoard();
           })
-          .catch((e) => pushFeed(`这一步没成：${String((e && e.message) || e)}`, false));
+          .catch((e) => pushFeed(`这一步没成：${String((e && e.message) || e)}`, false, s));
         applied = true;
       }
       if (applied) clearCmdQueue();
@@ -3381,6 +4248,37 @@ module.exports = {
     try { sweepOrphans(api); } catch {}
 
     api.log(`调度中心就绪（员工卡 ${AGENTS}/，看板 ${BOARD_FILE}）`);
+
+    /**
+     * 输入框的 `@` 建议列出部门，由部门经理选择承办员工。
+     *
+     * 为什么不列人：编制里几十号人，名单一长就没法挑；而"交给部门、由经理在本部挑人"
+     * 本来就是派单的既有路径（dispatch 的 `dept` 参数）。人挑谁是他的职责，
+     * 用户只需要说"归哪个部门"。
+     *
+     * 只交上屏要用的几样；**成员表、经理是谁一个字都不进广播**（广播是"有改动就发一遍"的）。
+     * 真正派活时模型调的是 dispatch，dept 填部门名 —— 和它在派单工具里做的事一模一样。
+     */
+    api.addMentions(() => {
+      let reg;
+      try {
+        reg = readRegSafe(api);
+      } catch {
+        return [];
+      }
+      const cos = new Map((reg.companies || []).map((c) => [c.id, c.name]));
+      const seen = new Set();
+      return (reg.depts || [])
+        .map((d) => ({
+          kind: 'dept',
+          // 部门名就是派单时的认人钥匙（`pickDept` 按名字/包含认），所以 id 也用名字
+          id: d.name,
+          name: d.name,
+          hint: String(d.intro || '').trim().replace(/\s+/g, ' ').slice(0, 80),
+          group: cos.get(d.company) || '',
+        }))
+        .filter((m) => m.name && !seen.has(m.name) && (seen.add(m.name), true));
+    });
   },
 
   dispose() {
@@ -3388,7 +4286,10 @@ module.exports = {
     if (boardTimer) clearInterval(boardTimer);
     cmdTimer = null;
     boardTimer = null;
+    lastReap = 0;
+    spawnsCache = { sig: '', map: null };
     taskJournalStamp = '';
     taskTicketIndex = new Map();
+    harvestStamp = '';
   },
 };

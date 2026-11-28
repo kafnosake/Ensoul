@@ -70,7 +70,7 @@ module.exports = {
           modes.set(panelId, { active: true, plan: '', reason: reason, askedAt: 0 });
           return [
             t('已进入计划模式。现在开始只读探查：'),
-            t('· 可以用的：read_file / grep / glob / list_dir / search / symbol_find / code_slice / web_fetch 等只读工具'),
+            t('· 可以用的：read_file / grep / glob / list_dir / search / symbol_find / code_slice 等只读工具'),
             t('· 会被拦下的：edit / write_file / patch_apply（以及 run_command、构建、起停进程）'),
             t('把该怎么改想清楚之后，调 plan_submit 把步骤写成一份计划交上去 —— 用户点头才放行。'),
           ].join('\n');

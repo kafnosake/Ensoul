@@ -56,6 +56,27 @@ export const IconMoon = () => (
   </S>
 );
 
+export const IconSearch = () => (
+  <S>
+    <circle cx="6.75" cy="6.75" r="4.25" />
+    <path d="m10 10 3.5 3.5" />
+  </S>
+);
+
+export const IconGlobe = () => (
+  <S>
+    <circle cx="8" cy="8" r="6" />
+    <path d="M2 8h12M8 2c1.7 1.7 1.7 10.3 0 12M8 2c-1.7 1.7-1.7 10.3 0 12" />
+  </S>
+);
+
+export const IconBrowserBack = () => <S><path d="M10 13 5 8l5-5" /></S>;
+export const IconBrowserForward = () => <S><path d="m6 3 5 5-5 5" /></S>;
+export const IconBrowserReload = () => <S><path d="M13.5 8a5.5 5.5 0 1 1-2-4.1L14 3.5V7h-3.5" /></S>;
+export const IconOpenExternal = () => (
+  <S><path d="M7 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V9M10 2h4v4m0-4L7 9" /></S>
+);
+
 export const IconPlus = () => (
   <S>
     <path d="M8 3.5v9M3.5 8h9" />
@@ -277,6 +298,28 @@ export const IconHighlight = () => (
   </S>
 );
 
+/** 心形（收藏）—— 两条对称的上拱加一个下尖，标准 16×16 心形 */
+export const IconHeart = ({ filled = false }: { filled?: boolean }) => (
+  <S>
+    <path
+      d="M8 13.6 2.9 8.5a3.1 3.1 0 0 1 4.4-4.4L8 4.8l.7-.7a3.1 3.1 0 0 1 4.4 4.4z"
+      fill={filled ? 'currentColor' : 'none'}
+    />
+  </S>
+);
+
+/**
+ * 作品墙收藏使用书签图标。
+ */
+export const IconBookmark = ({ filled = false }: { filled?: boolean }) => (
+  <S>
+    <path
+      d="M4.2 2.6h7.6a1 1 0 0 1 1 1v9.3l-4.8-3-4.8 3V3.6a1 1 0 0 1 1-1z"
+      fill={filled ? 'currentColor' : 'none'}
+    />
+  </S>
+);
+
 /** 对勾（已复制等） */
 export const IconCheck = () => (
   <S>
@@ -292,11 +335,40 @@ export const IconResend = () => (
   </S>
 );
 
+/* 往下的一条箭头 —— 消息列右下角的「回到底部」（滚动里往回读时才浮出来）。 */
+export const IconArrowDown = () => (
+  <S>
+    <path d="M8 3.5v9M4.5 9L8 12.5 11.5 9" />
+  </S>
+);
+
+export const IconBot = () => (
+  <S>
+    <rect x="3" y="4" width="10" height="8" rx="2" />
+    <line x1="8" y1="2" x2="8" y2="4" />
+    <circle cx="6" cy="8" r="0.8" fill="currentColor" />
+    <circle cx="10" cy="8" r="0.8" fill="currentColor" />
+    <line x1="6" y1="10" x2="10" y2="10" />
+  </S>
+);
+
 export const IconMic = () => (
   <S>
     <rect x="5.5" y="2" width="5" height="8" rx="2.5" />
     <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0" />
     <path d="M8 12v2.5" />
     <path d="M5.5 14.5h5" />
+  </S>
+);
+
+/** 无痕 —— 浏览器地址栏那枚同款：帽子 + 圆墨镜（= 不留记录） */
+export const IconIncognito = () => (
+  <S>
+    <path d="M1.9 4.9h12.2" />
+    <path d="M4.6 4.9 5.6 2.7a.9.9 0 0 1 .82-.55h3.16a.9.9 0 0 1 .82.55l1 2.2" />
+    <circle cx="5.3" cy="9.6" r="2.1" />
+    <circle cx="10.7" cy="9.6" r="2.1" />
+    <path d="M7.4 9.6h1.2" />
+    <path d="M3.2 9.6H1.9M12.8 9.6h1.3" />
   </S>
 );

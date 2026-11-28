@@ -1,59 +1,92 @@
-const test = require('node:test');
+'use strict';
+
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const vm = require('node:vm');
-const { createRequire } = require('node:module');
-const { userDataPath } = require('../dist/main/paths');
-const base = path.join(userDataPath(''), 'env/semantic-search');
-const python = path.join(base, `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const test = require('node:test');
+const { installPluginGlobals, pluginApiStub } = require('./plugin-test-shim');
 
-test('真实模型贯通做法扫描、索引、插件工具与 PTC 调用', { timeout: 180000 }, async t => {
-  if (!fs.existsSync(python) || !fs.existsSync(path.join(base, 'models'))) { t.skip('本机未准备模型，不执行下载'); return; }
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ensoul-recipe-real-'));
-  const workspace = path.join(directory, 'workspace'), userData = path.join(directory, 'userData');
-  fs.mkdirSync(path.join(workspace, 'work'), { recursive: true });
-  fs.mkdirSync(path.join(workspace, '.ensoul/state/agents'), { recursive: true });
-  fs.mkdirSync(userData);
-  fs.writeFileSync(path.join(workspace, '.gitignore'), '.ensoul/\n');
-  fs.writeFileSync(path.join(workspace, 'work/install.md'), '网络中断后的安装恢复：先检查代理，再复用缓存继续下载。安装完成后以依赖导入成功验收。');
-  const file = path.join(workspace, '.ensoul/state/agents/engineer.json');
-  fs.writeFileSync(file, JSON.stringify({ id: 'engineer', name: '工程师', learned: [{ name: '下载恢复', how: '适用：安装下载中断。步骤：复用缓存继续下载。边界：文件校验失败则重新下载。验收：依赖正常导入。' }] }));
-  const entry = path.resolve(__dirname, '../plugins/semantic-search/index.js'), realRequire = createRequire(entry);
-  const requireForPlugin = name => name === 'electron' ? { app: { getPath: () => userData } } : realRequire(name);
-  requireForPlugin.cache = require.cache; requireForPlugin.resolve = realRequire.resolve;
-  const mod = { exports: {} }, tools = new Map();
-  vm.runInNewContext(fs.readFileSync(entry, 'utf8'), { module: mod, exports: mod.exports, __dirname: path.dirname(entry),
-    require: requireForPlugin, process, AbortController, setInterval, clearInterval });
-  const plugin = mod.exports;
-  t.after(async () => {
-    plugin.dispose();
-    await new Promise(resolve => setTimeout(resolve, 500));
-    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
-    fs.rmSync(directory, { recursive: true, force: true });
+installPluginGlobals();
+
+test('员工只查自己的经验正文，部门经理查同事仍只有摘要', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ensoul-personal-recipe-'));
+  const dispatch = require('../plugins/dispatch');
+  t.after(() => {
+    dispatch.dispose();
+    fs.rmSync(workspace, { recursive: true, force: true });
   });
-  plugin.setup({ workspace, t: text => text,
-    state: { load: () => ({ enabled: true, config: { device: 'auto' }, features: { images: false, audio: false, video: false, autoIndex: false } }), save: () => true },
-    environments: { directory: () => base }, panels: () => [],
-    addSettingsSection() {}, addPrompt() {}, addCommand() {}, log() {}, addTool: (spec, handler) => tools.set(spec.name, handler) });
-  const ctx = { panelId: 'case-task' };
-  const updated = JSON.parse(await tools.get('semantic_index_update')({}, ctx));
-  assert.equal(updated.ok, true);
-  assert.equal(updated.items, 2);
-  const reply = JSON.parse(await tools.get('recipe_search')({ query: '下载中断后如何继续安装' }, ctx));
-  assert.equal(reply.ok, true);
-  assert.deepEqual(new Set(reply.hits.map(hit => hit.recipeType)), new Set(['learned', 'work']));
-  assert.ok(reply.hits.every(hit => Number.isFinite(hit.score) && fs.existsSync(hit.source.path)));
-  assert.ok(reply.returnedChars <= 3000);
-  const { executeRunCode } = require('../dist/main/ptc');
-  const execution = await executeRunCode('return await tools.recipe_search({query:"下载恢复"})',
-    (name, args) => tools.get(name)(args, ctx), undefined, 50, new Set(['recipe_search']));
-  assert.match(execution.output, /learned/);
-  assert.match(execution.output, /work/);
-  fs.writeFileSync(file, JSON.stringify({ id: 'engineer', learned: [] }));
-  const removed = JSON.parse(await tools.get('semantic_index_update')({}, ctx));
-  assert.equal(removed.removed, 1);
-  const final = JSON.parse(await tools.get('recipe_search')({ query: '下载恢复' }, ctx));
-  assert.ok(final.hits.every(hit => hit.recipeType === 'work'));
+  const panels = [
+    { id: 'employee', title: 'Engineer', chat: [
+      { role: 'user', content: '以前 Relay 校验怎么做？' },
+      { role: 'user', content: '机器生成的提示', ctx: true },
+    ] },
+    { id: 'manager', title: 'Manager', chat: [] },
+    { id: 'peer', title: 'Peer', chat: [{ role: 'user', content: '以前 Relay 校验怎么做？' }] },
+    { id: 'outside', title: 'Outside', chat: [{ role: 'user', content: '以前 Relay 校验怎么做？' }] },
+  ];
+  const api = pluginApiStub({ workspace, dataRoot: path.join(workspace, 'profile'), panels: () => panels });
+  const put = (rel, value) => {
+    const target = api.dataPath(rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify(value), 'utf8');
+  };
+  for (const [id, name, role] of [
+    ['e', 'Engineer', 'member'], ['m', 'Manager', 'manager'], ['p', 'Peer', 'member'],
+  ]) {
+    put('.ensoul/state/agents/' + id + '.json', {
+      id, name, panel: panels.find(panel => panel.title === name).id, dept: 'Studio', role,
+    });
+  }
+  put('.ensoul/state/dispatch.json', {
+    companies: [{ id: 'studio', name: 'Studio' }],
+    depts: [{ name: 'Studio', company: 'studio', manager: 'm', members: ['e', 'p'] }],
+  });
+  dispatch.setup(api);
+  const self = { panelId: 'employee' };
+  const recipe = {
+    title: 'Relay 校验',
+    how: '先跑原始样例。' + '核对结果。'.repeat(38) + '私有全文验收口径。',
+    files: ['samples/fixture.txt'],
+  };
+  assert.match(await api.tools.get('remember')(recipe, self), /私人经验本/);
+  const personalFile = api.dataPath('.ensoul/state/experience/Engineer.json');
+  assert.match(fs.readFileSync(personalFile, 'utf8'), /私有全文验收口径/);
+  assert.equal(fs.existsSync(api.dataPath('.ensoul/skills')), false);
+
+  const recall = api.tools.get('recall');
+  assert.match(await recall({ q: 'RELAY', details: true }, self), /私有全文验收口径/);
+  assert.match(await recall({ q: 'RELAY', details: true }, self), /samples\/fixture.txt/);
+  const manager = await recall({ emp: 'Engineer', q: 'Relay', details: true }, { panelId: 'manager' });
+  assert.match(manager, /Relay 校验/);
+  assert.doesNotMatch(manager, /私有全文验收口径|samples\/fixture/);
+  assert.doesNotMatch(await recall({ emp: 'Engineer', q: 'Relay', details: true }, { panelId: 'peer' }), /Relay 校验|私有全文/);
+  assert.doesNotMatch(await recall({ emp: 'Engineer', q: 'Relay', details: true }, { panelId: 'outside' }), /Relay 校验|私有全文/);
+
+  const prompt = ctx => api.prompts.map(fn => fn(ctx)).join('\n');
+  assert.match(prompt(self), /【与你这轮相关的个人经验】[\s\S]*Relay 校验[\s\S]*"details":true/);
+  assert.doesNotMatch(prompt({ panelId: 'peer' }), /【与你这轮相关的个人经验】|私有全文/);
+  assert.doesNotMatch(prompt({ panelId: 'outside' }), /【与你这轮相关的个人经验】|私有全文/);
+  panels[0].chat.push({ role: 'user', content: '香蕉烘焙' });
+  assert.doesNotMatch(prompt(self), /【与你这轮相关的个人经验】/);
+});
+
+test('自动召回从当前应用数据读取角色卡，用真实来源定位长步骤', t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ensoul-public-recall-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const api = pluginApiStub({
+    workspace,
+    dataRoot: path.join(workspace, 'profile'),
+    panels: () => [{ id: 'project', chat: [{ role: 'user', content: 'Relay 纹理重建' }] }],
+  });
+  const file = api.dataPath('.ensoul/state/agents/worker.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({
+    name: '工程员工', learned: [{ name: 'Relay 纹理重建', how: '操作顺序。'.repeat(70) }],
+  }), 'utf8');
+  require('../plugins/recall').setup(api);
+  const note = api.prompts[0]({ panelId: 'project' });
+  assert.match(note, /Relay 纹理重建/);
+  assert.match(note, /recipe_search|\.ensoul\/state\/agents\/worker\.json/);
+  assert.doesNotMatch(note, /use_skill/);
 });

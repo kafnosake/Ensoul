@@ -2,7 +2,7 @@
   "1": {
     "class_type": "CheckpointLoaderSimple",
     "inputs": {
-      "ckpt_name": "celestrealAnimeSemi_v20.safetensors"
+      "ckpt_name": "YOUR_CHECKPOINT.safetensors"
     }
   },
   "2": {
@@ -18,7 +18,7 @@
   "3": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "lowres, bad anatomy, bad hands, extra digits, worst quality, low quality, jpeg artifacts, blurry, watermark, signature",
+      "text": "",
       "clip": [
         "1",
         1

@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import { appPath, homeDir } from './paths';
+import { appPath, userDataPath } from './paths';
 import * as path from 'path';
 
 import { workspaceRoot } from './fsapi';
@@ -29,8 +29,8 @@ import { t } from '../shared/i18n';
  * 技能不是一个目录，是**一串目录**，优先级从高到低：
  *
  *   1. `<工作区>/.ensoul/skills`  这个项目自己的
- *   2. `<工作区>/.agents/skills`   通用约定
- *   3. 插件自报的那些（见下面 addSkillRoot）—— 各插件按自己的规矩摆放技能库
+ *   2. 插件自报的那些（见下面 addSkillRoot）—— 各插件按自己的规矩摆放技能库
+ *   3. 应用数据中的 .ensoul/skills
  *   4. `<应用目录>/skills`         软件自带，兜底
  *
  * 重名时**先出现的赢**，后面的整条忽略（不会出现两个同名技能打架）。
@@ -91,13 +91,9 @@ export function skillRoots(): SkillRoot[] {
   const ws = workspaceRoot();
   if (ws) {
     push(path.join(ws, '.ensoul', 'skills'), t('工作区 .ensoul'), 10);
-    push(path.join(ws, '.agents', 'skills'), t('工作区 .agents'), 30);
   }
 
-  const home = safeHome();
-  if (home) {
-    push(path.join(home, '.agents', 'skills'), t('用户 .agents'), 55);
-  }
+  push(userDataPath('.ensoul', 'skills'), t('用户 Ensoul 技能'), 55);
   // 插件自报的那些：核心只管"有这几根、按 rank 排"，它们叫什么、在哪儿由插件说
   for (const r of pluginRoots) push(r.path, r.source, r.rank);
   push(skillsDir(), t('软件自带'), 60);
@@ -105,35 +101,95 @@ export function skillRoots(): SkillRoot[] {
   return roots.sort((a, b) => a.rank - b.rank);
 }
 
-/** 用户主目录。拿不到就跳过用户级技能，不算错 */
-function safeHome(): string {
-  try {
-    return homeDir();
-  } catch {
-    try {
-      return homeDir();
-    } catch {
-      return '';
-    }
-  }
-}
 
 /** 极小 frontmatter 解析：只为了拿 name / description / whenToUse，不引依赖 */
 export function parseFront(text: string): { meta: Record<string, string>; body: string } {
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*\r?\n?/.exec(text);
   if (!m) return { meta: {}, body: text };
   const meta: Record<string, string> = {};
+  /**
+   * 正在收的那一段 YAML **块标量**（`description: >-` / `|`，值写在下面几行缩进里）。
+   *
+    * 将以下缩进内容收集为块标量的值，避免技能说明显示为字面的 `>-`。
+    * 折行内容按 YAML 规则用空格连接。
+   */
+  let open = '';
+  let buf: string[] = [];
+  const flush = () => {
+    if (open) meta[open] = buf.join(' ').replace(/\s+/g, ' ').trim();
+    open = '';
+    buf = [];
+  };
   for (const line of m[1].split(/\r?\n/)) {
+    if (!line.trim()) {
+      if (open) buf.push('');
+      continue;
+    }
+    if (open && /^[ \t]/.test(line)) {
+      buf.push(line.trim());
+      continue;
+    }
     const i = line.indexOf(':');
     if (i <= 0) continue;
     const k = line.slice(0, i).trim();
     if (!k) continue;
-    meta[k] = line
-      .slice(i + 1)
-      .trim()
-      .replace(/^["']|["']$/g, '');
+    flush();
+    const raw = line.slice(i + 1).trim();
+    // `>-` / `|` / `|-` / `>+`：值不在这一行，在下面那几行
+    if (/^[|>][-+]?$/.test(raw)) {
+      open = k;
+      buf = [];
+      continue;
+    }
+    meta[k] = raw.replace(/^["']|["']$/g, '');
   }
+  flush();
   return { meta, body: text.slice(m[0].length) };
+}
+
+/**
+ * 一条 skill 说明到底"能不能用来判断"。
+ *
+ * 两种要判成空：
+ *   · 空的；
+ *   · **同义反复** —— 说明里只有技能名和"执行与 XX 相关的任务时""Use when …"这类套话，
+ *     读完仍然不知道为什么该取它。这种说明比空着更坏：它占着字，却给不出判断依据，
+ *     模型在清单上看到一整排「执行与 canvas-design 相关的任务时」，最后的选择是**一个都不取**。
+ */
+function usableDesc(raw: string): string {
+  const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  return looksCircular(s, '') ? '' : s;
+}
+
+/** 这段说明是不是"只有名字 + 套话"（没有名字可比时只判套话本身） */
+function looksCircular(text: string, name: string): boolean {
+  let s = text.toLowerCase();
+  const n = String(name ?? '').toLowerCase().trim();
+  if (n) {
+    // 去掉名字本身（含二级路径的末段）再看剩下什么
+    for (const piece of [n, ...n.split('/').filter(Boolean)]) {
+      s = s.split(piece).join(' ');
+    }
+  }
+  s = s.replace(/[\s:，,。.\-—_]/g, '');
+  if (!s) return true;
+  // 剩下的全是这些套话，等于什么也没说
+  const filler = [
+    '执行与相关的任务时', '执行与相关的任务', '用于执行与相关的任务时', '相关的任务时',
+    'use when', 'use it when', 'use this when', 'usewhen', '执行相关任务时', '相关任务时',
+  ];
+  return filler.some((f) => s === f);
+}
+
+/** 正文里的第一个一级标题（`# xxx`），拿来兜底当说明 */
+function firstHeading(text: string): string {
+  const body = parseFront(text).body || text;
+  for (const line of body.split(/\r?\n/)) {
+    const m = /^#+\s*(.+?)\s*#*\s*$/.exec(line);
+    if (m && m[1].length >= 3 && m[1].length <= 60) return m[1].trim();
+  }
+  return '';
 }
 
 /** 一个根里的一份技能：目录 + SKILL.md，或者根上的一个 .md 文件，支持二级分类 */
@@ -153,9 +209,19 @@ function readOne(
   const { meta } = parseFront(text);
   const name = (meta.name || fallbackName).trim();
   if (!name) return null;
+  /**
+   * 说明没写、或写了等于没写（"执行与 XXX 相关的任务时"这种同义反复）时，
+   * 退到**正文第一个标题**当说明。
+   *
+   * 为什么要这一步：清单是模型判断"该不该取这条技能"的唯一依据。而清单里的说明
+   * 一旦是空的，那一行就退化成「canvas-design：（没写说明）」—— 模型判不出该不该取，
+   * 于是干脆一律不取。宁可用标题（它至少写着这份技能在讲什么），也不要空着。
+   */
+  const head = firstHeading(text);
+  const desc = usableDesc(meta.description || '') || (head && !looksCircular(head, name) ? head : '');
   return {
     name,
-    description: meta.description || '',
+    description: desc,
     whenToUse: meta.whenToUse || '',
     dir,
     category: meta.category || category,
@@ -246,29 +312,49 @@ export function scanSkills(disabled: string[] = []): SkillInfo[] {
 }
 
 /**
- * 系统提示里那一段：只有名字和一句话，绝不带正文。
+ * 参考件里那一段：只有名字和一句话，绝不带正文。
  *
- * 描述也要封顶：这份清单
- * **每一轮都在系统提示里**，某条技能把 description 写成三百字小作文，
- * 就成了每轮都要付的固定开销。截断只是让摘要短一点，正文仍然一个字不少。
+ * 两道封顶都是**按账**定的，不是手抖：
+ *   · 上一版 desc 封 500 字 —— 44 个技能实测 8,621 字符 / **4,490 token**，
+ *     而它是 refs 那条历史消息，**每一轮请求都要重发**。比常驻工具表还贵。
+ *   · 这一版封 48 字：够说清"这是什么"，正文照旧一个字不少 ——
+ *     真要用哪个就 use_skill 取全文。
+ * `whenToUse` 现在**跟 description 一起给**（从前只在说明空着时才补一句）。
+ * 为什么要改：清单是模型判断"该不该取这条技能"的唯一依据，而它偏偏把**触发时机**
+ * 丢掉了 —— 于是「canvas-design：执行与 canvas-design 相关的任务时」这种同义反复
+ * 也照样在表里，模型根本判不出这活该不该取它，最后就一律不取。
+ * 只有和说明明显重叠时才省掉那一句，省下的钱比"判不出来"的代价小得多。
  */
-const DESC_MAX = 500;
+const DESC_MAX = 48;
+const WHEN_MAX = 30;
 
-export function skillDigest(disabled: string[] = []): string {
+export function skillDigest(disabled: string[] = [], compact = false): string {
   const list = scanSkills(disabled).filter((s) => s.enabled);
   if (!list.length) return '';
+  if (compact && list.length > 8) return t('用 use_skill 按名称取正文，或按用途关键词查找。');
+  const clip = (text: string, max: number): string => {
+    const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  };
   return list
     .map((s) => {
-      const raw = t(s.description) || t('（没写说明）');
-      const desc = raw.length > DESC_MAX ? `${raw.slice(0, DESC_MAX)}…` : raw;
-      return `- ${s.name}：${desc}${s.whenToUse ? t('（什么时候用：') + t(s.whenToUse) + t('）') : ''}`;
+      const raw = clip(t(s.description) || '', DESC_MAX);
+      const whenRaw = t(s.whenToUse ?? '') || '';
+      const when = clip(whenRaw, WHEN_MAX);
+      // 说明本身已经把"什么时候用"说完了（同一句的前半段）就不再重复一遍
+      const same = when && raw && raw.startsWith(when.replace(/…$/, '').slice(0, 10));
+      // 「执行与 canvas-design 相关的任务时」这类套话等于没说，贴上去只是让这一行更看不懂
+      const circular = !!whenRaw && looksCircular(whenRaw, s.name);
+      const desc = raw || t('（没写说明）');
+      const tail = when && !same && !circular ? t('〔何时用：{w}〕', { w: when }) : '';
+      return `- ${s.name}：${desc}${tail ? ' ' + tail : ''}`;
     })
     .join('\n');
 }
 
 /** 取正文。支持完整路径名或短名命中，名字对不上时把现有的列出来，模型好自己纠正。 */
 export function readSkill(name: string, disabled: string[] = []): string {
-  const list = scanSkills(disabled);
+  const list = scanSkills(disabled).filter(s => s.enabled);
   const rawWant = String(name ?? '').trim();
   const want = rawWant.toLowerCase();
 
@@ -277,7 +363,7 @@ export function readSkill(name: string, disabled: string[] = []): string {
     return `没有这个技能：${t('（没给名字）')}\n现有的：${have}`;
   }
 
-  const hit =
+  let hit =
     list.find((s) => s.name.toLowerCase() === want) ??
     list.find((s) => s.dir.toLowerCase() === want) ??
     // 二级技能容错：允许通过短名匹配，如 comfyui-draw 匹配 design/comfyui-draw
@@ -286,6 +372,16 @@ export function readSkill(name: string, disabled: string[] = []): string {
     list.find((s) => s.name.toLowerCase().endsWith('/' + want)) ??
     list.find((s) => s.dir.toLowerCase().endsWith('/' + want));
 
+  if (!hit) {
+    const terms = want.split(/\s+/).filter(Boolean);
+    const matches = list.filter(s => {
+      const text = [s.name, s.description, s.whenToUse].join(' ').toLowerCase();
+      return terms.every(term => text.includes(term));
+    });
+    if (matches.length === 1) hit = matches[0];
+    else if (matches.length > 1) return [t('请选择确切的技能名称再调用 use_skill。'),
+      ...matches.slice(0, 12).map(s => s.name + ' — ' + s.description.replace(/\s+/g, ' ').slice(0, 80))].join('\n');
+  }
   if (!hit) {
     const have = list.map((s) => s.name).join('、') || '（一个技能都没有）';
     return `没有这个技能：${rawWant}\n现有的：${have}`;

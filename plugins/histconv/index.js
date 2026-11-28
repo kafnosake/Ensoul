@@ -50,7 +50,7 @@
  * ── 界面要动这份账时走**命令文件** ─────────────────────────────────────
  * 重命名 / 删除 / 排序 / 跳转都是界面上的动作，可界面够不着这份账（只有主进程能读写
  * 工作区）。所以照 whale-pet 那个遥控器的写法：界面把命令**追加**进
- * `.ensoul/state/histconv.cmd.json`，这里每 600 ms 取一次、按 seq 去重、取完清空。
+ * `.ensoul/state/histconv-inbox`，每条命令独占文件。旧窗口的 histconv.cmd.json 仍可读取。
  * 谁都不用认识谁 —— 这个插件没装，界面上点那些按钮就只是没人应。
  *
  * 分段按面板缓存（签名 = 条数 + 首末条 id），没变不重算 —— 几千条消息的大面板，
@@ -62,6 +62,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 
 const TICK_MS = 2000;
 /** 每块面板留多少次历史（超了丢最旧的） */
@@ -74,8 +75,10 @@ const SIZE_MAX = 180000;
 const DIR = '.ensoul/state/histconv';
 /** 老版本把所有人堆在一个文件里，启动时搬过来一次 */
 const LEGACY = '.ensoul/state/histconv.json';
-/** 界面的动作（重命名 / 删除 / 排序 / 跳转）写这儿，这里取走就清空 */
+/** 旧窗口沿用单文件，新窗口每条命令一个文件。 */
 const CMD_FILE = '.ensoul/state/histconv.cmd.json';
+const INBOX = '.ensoul/state/histconv-inbox';
+const INBOX_FILE = /^\d{16}-[0-9a-f-]{36}\.json(?:\.done)?$/;
 /** 命令取多勤 —— 点一行要"马上跳过去"，不能等那个 2 秒的扫描 */
 const CMD_MS = 600;
 /** 起标题每轮问几个模型。一次问一堆会把用户那个模型打满，慢慢来 */
@@ -94,8 +97,10 @@ let api = null;
 let timer = null;
 /** 起标题那个循环在不在跑（模型慢，一轮没回来就别再开一轮） */
 let titling = false;
-/** 命令文件里已经处理到哪个 seq —— 认的是它，不是"文件里有没有东西" */
-let cmdSeq = 0;
+const legacySeen = new Set();
+const appliedInbox = new Map();
+let inboxStamp;
+let inboxScanAt = 0;
 let cmdTimer = null;
 /** pid → { sid, segs }：上一拍的分段快照 —— 面板消失时（收尾）全靠它 */
 const cache = new Map();
@@ -205,11 +210,23 @@ function cleanTitle(s) {
 }
 
 /**
- * 只留对话本身。工具消息不收 —— 那是给模型回放用的原料，不是"说过的话"。
+ * 只留对话本身。两类不收：
+ *   · 工具消息 —— 那是给模型回放用的原料（动辄几千字的文件内容、命令输出），
+ *     不是"说过的话"；
+ *   · **机器铺垫** —— refs（本轮可用工具与技能清单）/ ctx（面板与插件上下文）/
+ *     silent（插件报的状态变更）也都挂在 role:'user' 上。从前只判 role，
+ *     于是每一版历史的第一条都是「（本轮可用工具与技能清单）」：抽屉里那一行的
+ *     标题被起成「工具与技能清单」、锚点写着"起于：（面板与插件上下文）"。
+ *     它们进模型历史可以，进"我说过的话"不行。
  * 图照旧收（存的是磁盘路径，不是 base64，一条才几十字节）。
  */
+function isHuman(m) {
+  return !!m && m.role === 'user' && !m.silent && !m.refs && !m.ctx;
+}
+
 function slim(m) {
   if (!m || (m.role !== 'user' && m.role !== 'assistant')) return null;
+  if (m.role === 'user' && !isHuman(m)) return null;
   if (typeof m.content !== 'string' || !m.content) return null;
   const out = { id: m.id, role: m.role, content: m.content, createdAt: at(m) };
   if (m.edited) out.edited = true;
@@ -233,7 +250,9 @@ function segmentsOf(chat, gap) {
   for (const m of chat) {
     if (!m) continue;
     const tm = at(m);
-    if (m.role === 'user') {
+    // 切口只落在**人说的话**上：refs / ctx 也挂在 role:'user' 上，每轮开头先来两条 ——
+    // 拿它当切口，每一段的开头都落在机器标签上（段的 key、from、下一行的标题全跟着歪）。
+    if (m.role === 'user' && isHuman(m)) {
       if (cut(tm)) {
         cur = { key: `s${tm || 'x' + segs.length}`, from: tm, to: tm, lu: tm, msgs: [] };
         segs.push(cur);
@@ -263,16 +282,81 @@ function frozenOf(segs, now, gap) {
   return segs.filter((s, i) => i < segs.length - 1 || (s.to && now - s.to > gap));
 }
 
+/**
+ * 旧版本留下的**机器铺垫正文**。
+ *
+ * slim() 从前只判 role，把 refs / ctx 那两条也收进了历史，而且旧存档里**没有**
+ * refs / ctx 标记可以回查（slim 当时没存这些字段）—— 只能按正文认。
+ * 这几句是核心写死的标签（见 index.ts 的 syncContext 调用点），字面一致就行。
+ */
+const MACHINE_LABELS = /^（(本轮可用工具与技能清单|面板与插件上下文|面板与插件上下文 · 变更)）$/;
+
+/**
+ * 旧版本下那种**照着机器标签起的标题**长什么样。
+ *
+ * 核心的自动起名从前只判 role:'user'，而每轮开头先进来的是 refs / ctx —— 于是
+ * "用户开口的第一句"永远是那一段，模型照它起的标题就是这几个字
+ * （实测真出现过「工具与技能清单」「工具与插件上下文查看」）。
+ * 这些标题不是用户起的，留着比没有更糟：它把一个机器标签钉成了面板的名字。
+ * 去掉标点空格后**整串比对**，不做子串猜 —— 猜宽了会误伤正常标题（"模型清单实时同步问题"）。
+ */
+const MACHINE_TITLES = [
+  '本轮可用工具与技能清单',
+  '可用工具与技能清单',
+  '工具与技能清单',
+  '工具技能清单',
+  '面板与插件上下文',
+  '面板与插件上下文变更',
+  '面板与插件上下文查看',
+  '面板与插件上下文说明',
+  '面板与插件上下文介绍',
+  '工具与插件上下文',
+  '工具与插件上下文查看',
+];
+
+function isMachineTitle(text) {
+  const s = String(text || '').replace(/[\s"'《》「」【】（）()·,，、。.:：;；!！?？]/g, '');
+  return !!s && MACHINE_TITLES.includes(s);
+}
+
+/** 存档里那一条是不是机器铺垫（先认标记，旧数据没标记就认正文） */
+function legacyMachine(m) {
+  if (!m || m.role !== 'user') return false;
+  if (m.silent || m.refs || m.ctx) return true;
+  return MACHINE_LABELS.test(String(m.content || '').trim());
+}
+
 /** 一份面板历史的形状在这里定死一遍：读进来的脏文件一律过这一道 */
 function normBox(raw) {
   const b = raw && typeof raw === 'object' ? raw : {};
   const entries = Array.isArray(b.entries)
     ? b.entries.filter((e) => e && e.key && Array.isArray(e.msgs))
     : [];
+  /*
+   * 旧版本把 refs（本轮可用工具与技能清单）/ ctx（面板与插件上下文）也收进了历史：
+   * 于是每一版的第一条都是机器标签，抽屉里那一行的标题、锚点的"起于："全是它们。
+   * 读进来当场剥掉 —— 不剥的话还有一个后遗症：同一段会话再长时，实时 chat 里
+   * 已经不含这两条，isSameSeg 的前缀比对必然对不上，于是一版会话被拆成两条。
+   * 剥空了的那一版整条丢掉（里面只有机器标签，本来就没有人的话）。
+   */
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    if (!e.msgs.some(legacyMachine)) continue;
+    e.msgs = e.msgs.filter((m) => !legacyMachine(m));
+  }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (!entries[i].msgs.length) entries.splice(i, 1);
+  }
   for (const e of entries) {
     // 标题和挪动过的名次是**人的东西**，读回来必须原样带着 —— 丢了就等于没起过、
     // 没拖过。没标题就空着，界面那边照旧显示它自己挑的开头那句。
     e.title = typeof e.title === 'string' ? e.title.slice(0, TITLE_MAX) : '';
+    // 旧标题本身就是照着机器标签起的：那是错的，不是用户起的。
+    // 清掉 + 把重试时间归零，askTitles 下一拍会按**真正的人话**重起一个。
+    if (isMachineTitle(e.title)) {
+      e.title = '';
+      e.titleTried = 0;
+    }
     // 这一条什么时候试过起标题 —— 模型不可用时按条歇着，别让一条坏面板
     // 把别的面板也一起拖住（更别每拍都去撞同一堵墙）
     e.titleTried = Number(e.titleTried) || 0;
@@ -378,6 +462,24 @@ function writeBox(pid, box) {
   } catch (e) {
     api.log(`历史会话：${pid} 的状态存不下来 ——`, (e && e.message) || e);
   }
+}
+
+function editCommandBox(pid) {
+  return JSON.parse(JSON.stringify(openBox(pid)));
+}
+
+/** 命令和当前会话只有在归档成功时才一起推进。 */
+function writeCommandBox(pid, box) {
+  const file = absOf(pid);
+  const temp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(temp, JSON.stringify(slimBox(box), null, 2), { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(temp, file);
+  } finally {
+    try { fs.unlinkSync(temp); } catch { /* 文件可能还没创建，或提交时已改名 */ }
+  }
+  Object.assign(openBox(pid), box);
 }
 
 /** 两段是不是同一批消息（id 逐个对得上就是同一段） */
@@ -591,7 +693,7 @@ function cmdPath() {
  * 都没有，用户想回来就再也找不到（而且它正是用户刚在聊的那一段，最不该丢）。
  */
 function jumpTo(pid, key) {
-  const box = openBox(pid);
+  const box = editCommandBox(pid);
   const target = box.entries.find((e) => e.key === key);
   if (!target || !target.msgs.length) return;
   const p = api.panels().find((x) => x.id === pid);
@@ -611,15 +713,14 @@ function jumpTo(pid, key) {
   box.activeKey = key;
   box.touch = Date.now();
   box.at = Date.now();
-  writeBox(pid, box);
+  writeCommandBox(pid, box);
 
   api.patchPanel(pid, { chat: target.msgs.slice(), compact: undefined });
 }
 
 /**
  * 开一个新的会话（`/new`）：把**当前这一段**收进左边的历史，然后把这个面板清空，
- * 从空白开始。收的那一下跟 jumpTo 一模一样，区别只在收完不回填 —— 用户要的是
- * "这一版结束了、存在左边"，接着从头聊。
+ * 从空白开始。当前对话沿用 jumpTo 的归档逻辑，归档后直接清空面板。
  */
 function newSession(p, title) {
   const box = openBox(p.id);
@@ -667,7 +768,7 @@ function runCmd(c) {
 
   if (kind === 'jump') return jumpTo(pid, String(c.key || ''));
 
-  const box = openBox(pid);
+  const box = editCommandBox(pid);
 
   if (kind === 'rename') {
     const e = box.entries.find((x) => x.key === String(c.key || ''));
@@ -676,7 +777,7 @@ function runCmd(c) {
     if (ttl2 === e.title) return;
     e.title = ttl2;
     e.at = Date.now();
-    return writeBox(pid, box);
+    return writeCommandBox(pid, box);
   }
 
   if (kind === 'remove') {
@@ -688,7 +789,7 @@ function runCmd(c) {
       box.activeKey = '';
     }
     box.at = Date.now();
-    return writeBox(pid, box);
+    return writeCommandBox(pid, box);
   }
 
   // 排序：界面给的是**从上到下**的 key，上面的名次大（跟"新的在上面"同一个方向）
@@ -702,7 +803,7 @@ function runCmd(c) {
     }
     box.entries.sort((a, b) => ordOf(a) - ordOf(b));
     box.at = Date.now();
-    return writeBox(pid, box);
+    return writeCommandBox(pid, box);
   }
 
   // 从某条消息进行会话分支：把该消息及之前截出的上下文作为一个新的历史会话存入左侧列表
@@ -747,13 +848,10 @@ function runCmd(c) {
     box.entries.push(entry);
     box.entries.sort((a, b) => ordOf(a) - ordOf(b));
 
-    // 3. 如果指定了切换到新分支
-    if (c.switchToBranch) {
-      box.activeKey = key;
-      api.patchPanel(pid, { chat: msgs.slice(), compact: undefined });
-    }
+    if (c.switchToBranch) box.activeKey = key;
     box.at = Date.now();
-    writeBox(pid, box);
+    writeCommandBox(pid, box);
+    if (c.switchToBranch) api.patchPanel(pid, { chat: msgs.slice(), compact: undefined });
     return;
   }
 
@@ -770,34 +868,100 @@ function runCmd(c) {
         changed = true;
       }
     }
-    if (changed) writeBox(pid, box);
+    if (changed) writeCommandBox(pid, box);
   }
 }
 
-/** 取一次命令。按 seq 去重 —— 认的是"处理到第几条"，不是"文件里有没有东西" */
-function tickCmd() {
+function reportCommandError(error) {
+  api.log(t('历史会话：界面的命令没跑成 ——'), error?.message ?? error);
+}
+
+/** 旧窗口仍写老文件。seq 只在一扇窗口里唯一，去重时比较完整命令。 */
+function tickLegacyCmd() {
+  const file = cmdPath();
+  let text;
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(cmdPath(), 'utf8'));
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    text = fs.readFileSync(file, 'utf8');
+    raw = JSON.parse(text);
   } catch {
-    return; // 文件不在 / 正在写一半：下一拍再来
+    return;
   }
-  const cmds = raw && Array.isArray(raw.cmds) ? raw.cmds : [];
-  const fresh = cmds.filter((c) => Number(c && c.seq) > cmdSeq);
-  if (!fresh.length) return;
-  for (const c of fresh) {
-    cmdSeq = Math.max(cmdSeq, Number(c && c.seq) || 0);
+  if (!Array.isArray(raw?.cmds) || !raw.cmds.length) return;
+  const remaining = raw.cmds.filter(c => {
+    if (typeof c?.pid !== 'string' || typeof c.kind !== 'string') return true;
+    const key = JSON.stringify(c);
+    if (!legacySeen.has(key)) {
+      legacySeen.add(key);
+      if (legacySeen.size > 256) legacySeen.delete(legacySeen.values().next().value);
+      try {
+        runCmd(c);
+      } catch (error) {
+        reportCommandError(error);
+      }
+    }
+    return false;
+  });
+  if (remaining.length === raw.cmds.length) return;
+  try {
+    // 此处和文件 IPC 同步运行于主线程；不要覆写其他进程刚放入的快照。
+    if (fs.readFileSync(file, 'utf8') === text) fs.writeFileSync(file, JSON.stringify({ ...raw, cmds: remaining }), 'utf8');
+  } catch {
+    // 未清掉的命令仍在 legacySeen 中。
+  }
+}
+
+function tickInbox() {
+  const dir = api.dataPath(INBOX);
+  const stat = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isDirectory()) return;
+  const stamp = stat.mtimeNs;
+  const now = Date.now();
+  if (inboxStamp === stamp && now - inboxScanAt < 5000 && now >= inboxScanAt) return;
+  inboxStamp = stamp;
+  inboxScanAt = now;
+
+  for (const name of fs.readdirSync(dir).sort()) {
+    if (!INBOX_FILE.test(name)) continue;
+    const file = path.join(dir, name);
     try {
-      runCmd(c);
-    } catch (e) {
-      api.log(t('历史会话：界面的命令没跑成 ——'), (e && e.message) || e);
+      if (name.endsWith('.done')) {
+        fs.unlinkSync(file);
+        continue;
+      }
+      let outcome = appliedInbox.get(name);
+      if (!outcome) {
+        const text = fs.readFileSync(file, 'utf8');
+        try {
+          const cmd = JSON.parse(text);
+          if (typeof cmd?.pid !== 'string' || typeof cmd.kind !== 'string') throw new Error('Invalid history command');
+          runCmd(cmd);
+          outcome = '.done';
+        } catch (error) {
+          reportCommandError(error);
+          outcome = '.failed';
+        }
+        appliedInbox.set(name, outcome);
+      }
+      const finished = file + outcome;
+      fs.renameSync(file, finished);
+      appliedInbox.delete(name);
+      if (outcome === '.done') fs.unlinkSync(finished);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        appliedInbox.delete(name);
+      } else {
+        // 先保留已执行记录，等下次只重试清理；把成功标记改成文件名后，热重载也不会重跑。
+        inboxStamp = undefined;
+      }
     }
   }
-  try {
-    fs.writeFileSync(cmdPath(), JSON.stringify({ cmds: [] }), 'utf8');
-  } catch {
-    /* 清不掉就留着：seq 已经记下了，不会重复执行 */
-  }
+}
+
+function tickCmd() {
+  tickLegacyCmd();
+  tickInbox();
 }
 
 /**
@@ -924,6 +1088,40 @@ module.exports = {
 
       for (const p of api.panels()) {
         if (!p || !p.id) continue;
+    /** 历史会话按需加载正文。 */
+        if (p.longFlow === true) {
+          // 从前存过的（或者刚改成这一种）当场收掉，别留半份在盘上
+          if (boxes.has(p.id)) boxes.delete(p.id);
+          if (cache.has(p.id)) cache.delete(p.id);
+          try {
+            const f = absOf(p.id);
+            if (f && fs.existsSync(f)) fs.unlinkSync(f);
+          } catch (e) {
+            api.log('[histconv] 长流会话的旧分段删不掉：', (e && e.message) || e);
+          }
+          continue;
+        }
+
+        /**
+         * 不留痕会话：**连看都不看**。
+         *
+         * 这个插件把对话切段存进 .ensoul/state/histconv/<id>.json —— 那是正文的
+         * 一份完整拷贝，比归档还狠（归档一份，这里按段又一份）。不收进来既是
+         * 隐私要求，也避开一个真问题：面板关掉那一拍它还活在上一次快照里，
+         * 会把最后一段“落底”（见下面 prevAlive 那段），那一落就把不留痕破了。
+         */
+        if (p.privacy === true) {
+          // 开之前可能存过：已有的那份当场收掉（内存缓存也一并作废）
+          if (boxes.has(p.id)) boxes.delete(p.id);
+          if (cache.has(p.id)) cache.delete(p.id);
+          try {
+            const f = absOf(p.id);
+            if (f && fs.existsSync(f)) fs.unlinkSync(f);
+          } catch (e) {
+            api.log('[histconv] 不留痕会话的历史清不掉：', (e && e.message) || e);
+          }
+          continue;
+        }
         alive.add(p.id);
         const chat = Array.isArray(p.chat) ? p.chat : [];
         const sig = `${chat.length}|${chat.length ? chat[0] && chat[0].id : ''}|${
@@ -948,8 +1146,7 @@ module.exports = {
         const box = openBox(p.id);
         let changed = false;
         // ★ 闲置起点**接着账本算**，不是每次从 now 重新起算。
-        // 从前是后者：软件每重启 / 插件每重载一次就等于把所有员工工作面原地续命一遍，
-        // 闲置永远凑不满 gap —— 翻篇一次都没发生过（实测 0 例，跨 6 天的死会话反倒一堆）。
+        // 重启或重载后仍沿用旧的闲置起点，避免延后自动归档。
         // 老账本没有 touch：拿"眼前这一段的收尾时间"补一次，不然那些已经闲置了几天的
         // 会话还要再等整整一个 gap，等于补丁自己也给它续了一次命。
         if (!moved && !(Number(box.touch) > 0)) {
@@ -1124,6 +1321,9 @@ module.exports = {
     timer = null;
     if (cmdTimer) clearInterval(cmdTimer);
     cmdTimer = null;
+    legacySeen.clear();
+    appliedInbox.clear();
+    inboxStamp = undefined;
     cache.clear();
     boxes.clear();
     prevAlive = new Set();

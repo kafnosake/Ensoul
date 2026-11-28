@@ -876,7 +876,7 @@ export default function EschatFace({ panel, fs }: PanelFaceProps) {
     </span>
   );
 
-  const firm = (snap.contacts[0] && snap.contacts[0].company) || t('人理说工作室');
+  const firm = (snap.contacts[0] && snap.contacts[0].company) || 'Ensoul';
 
   return (
     <div className="wx" data-fit="off">

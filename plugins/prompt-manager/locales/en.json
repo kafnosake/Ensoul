@@ -1,0 +1,15 @@
+{
+  "提示词管理台：拆分、编辑和预览提示词块": "Prompt Manager: split, edit, and preview prompt blocks",
+  "编辑本地保存的提示词块，或从内置示例开始": "Edit saved prompt blocks or start with the included example",
+  "[prompt-manager] 已重新拆分提示词": "[prompt-manager] Prompt split into blocks",
+  "提示词管理台 · 示例": "Prompt Manager · Example",
+  "提示词块": "Prompt blocks",
+  "载入示例": "Load example",
+  "用内置示例替换当前提示词块": "Replace the current blocks with the included example",
+  "已载入示例提示词": "Example prompt loaded",
+  "参与合并预览": "Included in the combined preview",
+  "已从合并预览中排除": "Excluded from the combined preview",
+  "示例原文": "Example source",
+  "示例提示词": "Example prompt",
+  "用于演示拆分和合并预览": "Demonstrates splitting and combining blocks"
+}

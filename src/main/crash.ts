@@ -20,6 +20,27 @@ import { t } from '../shared/i18n';
 const recent: string[] = [];
 const MAX_RECENT = 60;
 
+/**
+ * 现在能不能把现场落盘。
+ *
+ * 不留痕会话开着的时候要关掉它：`recent` 那是界面最后 60 条输出，
+ * 一旦里面出现过不留痕会话的内容（回答、提示、报错），写进 crash/ 就等于
+ * 把“本该一个字不留”的东西抄到了盘上 —— 而且是在一次崩溃里静默发生的，
+ * 用户根本不知道发生过这件事。
+ *
+ * 宁可不生成报告：一份报告的价值远比不上“不留痕就是不留痕”。
+ * 这个开关由 index.ts 在 privacy 变化时拨（见 setPrivacyGuard）。
+ */
+let allowReports = true;
+
+export function setCrashReportsAllowed(on: boolean) {
+  allowReports = on !== false;
+}
+
+export function crashReportsAllowed(): boolean {
+  return allowReports;
+}
+
 export function noteRecent(text: string) {
   if (!text) return;
   recent.push(text.slice(0, 400));
@@ -31,7 +52,44 @@ function reportDir() {
   return userDataPath('crash');
 }
 
+/**
+ * 同一个现场 10 分钟内只落一份（`last-crash.txt` 也一起省掉）。
+ *
+ * 为什么必须有：GPU 进程挂掉会自动重启，起来又挂就是一条崩溃循环 —— 实测一天写了
+ * 231,127 个文件，全是同一个签名。报告的价值在于"第一次崩能看到现场"，重复的
+ * 第二万份既没人看，还会把磁盘和资源管理器拖死。
+ *
+ * 签名只看稳定的现场特征（kind / reason / exitCode / type / 错误首句），不看栈里的
+ * 地址与时间戳 —— 那是每次都会变的部分，按它去重等于没去重。
+ */
+const REPORT_THROTTLE_MS = 10 * 60_000;
+const lastReport = new Map<string, { at: number; file: string | null }>();
+
+function signatureOf(kind: string, detail: unknown): string {
+  try {
+    const d: any = detail;
+    const message = detail instanceof Error ? detail.message : '';
+    return `${kind}|${d?.reason ?? ''}|${d?.exitCode ?? ''}|${d?.type ?? ''}|${String(message).slice(0, 200)}`;
+  } catch {
+    return kind;
+  }
+}
+
 function writeReport(kind: string, detail: unknown): string | null {
+  // 不留痕模式下不落现场，理由见 allowReports 那段。返回 null = 调用方那句
+  // “现场：xxx” 会自然省掉，不需要额外分支。
+  if (!allowReports) {
+    console.warn('[崩溃] 这个现场没有落盘（不留痕会话开着）');
+    return null;
+  }
+  const sig = signatureOf(kind, detail);
+  const now = Date.now();
+  const prev = lastReport.get(sig);
+  if (prev && now - prev.at < REPORT_THROTTLE_MS) return prev.file;
+  // 先占位：万一写盘本身失败，也不该在崩溃循环里每次重试一遍
+  lastReport.set(sig, { at: now, file: null });
+  // 现场签名理论上很少，但别让异常情况把这张表撑大
+  if (lastReport.size > 128) lastReport.clear();
   try {
     const dir = reportDir();
     fs.mkdirSync(dir, { recursive: true });
@@ -53,6 +111,7 @@ function writeReport(kind: string, detail: unknown): string | null {
     fs.writeFileSync(file, JSON.stringify(body, null, 2), 'utf8');
     // 再留一份不会被时间戳淹没的，回头一眼就能找到
     fs.writeFileSync(path.join(dir, 'last-crash.txt'), `${at.toISOString()}  ${kind}\n\n${JSON.stringify(body, null, 2)}\n`, 'utf8');
+    lastReport.set(sig, { at: now, file });
     return file;
   } catch {
     return null;

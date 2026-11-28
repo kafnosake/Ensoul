@@ -1,37 +1,13 @@
 /**
- * 认平台：把各系统的 Electron 本体**各自放一个目录**，谁也不覆盖谁。
+ * 按平台和架构管理 Electron，避免同一安装目录中的运行时相互覆盖。
  *
- * 为什么要有这个（真踩出来的，不是假想）：
- * 这个项目目录在 Mac 和 Windows 之间共用，node_modules 也跟着共用。而 Electron
- * 的本体原本只有**一个**固定位置（node_modules/electron/dist），谁后装谁说了算 ——
- * 在 Mac 上装完，dist 里是 `Electron.app/Contents/MacOS/Electron`；回到 Windows，
- * `dist/electron.exe` 根本不存在，启动脚本就以为"依赖没装"，跑一次 npm install：
- * 又慢，断网时还会把好好的 node_modules 弄坏（实测那次：reify 删掉一批包、
- * electron 的 postinstall 下载失败，最后连窗口都起不来）。
+ * 运行时保存在 `.electron/<平台>-<架构>/`。`node_modules/electron/dist`
+ * 链接到当前平台的目录，`path.txt` 记录该平台的可执行文件名。
+ * Windows 使用目录联接，macOS 和 Linux 使用符号链接。
  *
- * 所以改成各归各家：
- *
- *   .electron/win32-x64/      ← Windows 那份
- *   .electron/darwin-arm64/   ← Apple 芯片那份
- *   .electron/darwin-x64/     ← Intel Mac 那份
- *   .electron/<平台>-<架构>/    ← 命名规则就这一条：process.platform + process.arch
- *
- * 再把 `node_modules/electron/dist` 做成**指向当前平台那个目录的链接**
- * （Windows 用 junction，不需要管理员权限；Mac/Linux 用符号链接），
- * `path.txt` 写成这个平台该有的可执行文件名。于是：
- *   1. 各系统的文件物理上分开，互相不会覆盖；
- *   2. `require('electron')`、`npm start` 照旧能用（它们只认 dist）；
- *   3. 换平台跑之前，这个脚本自己把链接指对。
- *
- * ── 两条"别让它卡住"的规矩（也是实测出来的）──────────────────────────
- *
- * 1. **先吃本机缓存，能离线就绝不联网。** 缓存里的 zip 已经在手，就直接解它
- *    （顺手核对 sha256），不走 electron 那个安装脚本 —— 那个脚本只要摸到网络，
- *    在断网机器上会挂很久，界面上就是一个不动的窗口。
- * 2. **真要联网时必须走代理。** 这台机器上 HTTP(S) 是出不去的，本机代理在
- *    127.0.0.1:7897。脚本按这个顺序找代理：`--proxy=` 参数 → 环境变量
- *    （HTTPS_PROXY / https_proxy / ALL_PROXY）→ 常见本地端口探一遍。
- *    找不到就直接说清楚，而不是干等。
+ * 优先读取并校验现有的 ZIP 缓存。需要联网时，脚本读取显式的
+ * `--proxy` 参数或 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 环境变量，
+ * 同时接受这些环境变量的小写名称。未配置代理时直接下载。
  *
  * 用法：
  *   node scripts/ensure-electron.js            # 需要时补齐并指对（差什么补什么）
@@ -39,16 +15,14 @@
  *   node scripts/ensure-electron.js --list     # 列出各个平台目录里现在有什么
  *   node scripts/ensure-electron.js --force    # 忽略缓存，重新取本机这份
  *   node scripts/ensure-electron.js --for=darwin-arm64         # 顺手把另一平台的也备好
- *   node scripts/ensure-electron.js --for=darwin-arm64 --proxy=http://127.0.0.1:7897
+ *   node scripts/ensure-electron.js --for=darwin-arm64 --proxy=http://proxy.example:8080
  *
- * 平台/架构一律取**跑这个脚本的机器**（process.platform / process.arch），
- * 不读 .npmrc、不认写死的 platform —— 那正是共用一份目录时出错的地方。
+ * 默认用 process.platform / process.arch 选择平台和架构。
  */
 
 const { spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
-const net = require('net');
 const os = require('os');
 const path = require('path');
 
@@ -190,33 +164,10 @@ function findCachedZip(platform, arch, version) {
   return '';
 }
 
-/** 常见本地代理端口 —— 探到哪个用哪个，免得非让人先配环境变量 */
-const PROXY_PORTS = [7897, 7890, 7891, 10809, 10808, 1080, 8888, 20171, 2080];
-
-function canConnect(port, ms = 250) {
-  return new Promise((resolve) => {
-    const sock = net.connect({ host: '127.0.0.1', port });
-    const done = (ok) => {
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(ms);
-    sock.once('connect', () => done(true));
-    sock.once('timeout', () => done(false));
-    sock.once('error', () => done(false));
-  });
-}
-
-/** --proxy= > 环境变量 > 探常见端口。都没有就返回空（会明确告诉用户） */
-async function resolveProxy() {
-  const explicit = valueOf('proxy');
-  if (explicit) return explicit;
-  const env = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
-  if (env) return env;
-  for (const port of PROXY_PORTS) {
-    if (await canConnect(port)) return `http://127.0.0.1:${port}`;
-  }
-  return '';
+function resolveProxy() {
+  const { env } = process;
+  return valueOf('proxy') || env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy ||
+    env.ALL_PROXY || env.all_proxy || '';
 }
 
 /** 对一下 sha256（electron 自带 checksums.json，缓存里的包也照验，免得解开一个坏包） */
@@ -257,7 +208,8 @@ function fetchViaInstaller(dir, platform, arch, version, proxy, force) {
   const installer = path.join(ELECTRON_DIR, 'install.js');
   if (!fs.existsSync(installer)) return { ok: false, error: 'node_modules/electron 是残缺的（没有 install.js）。先跑 npm install。' };
 
-  say(proxy ? `联网下载（走代理 ${proxy}）` : '联网下载（没有找到代理，直连多半会失败）');
+  const usesProxy = proxy || process.env.GLOBAL_AGENT_HTTPS_PROXY || process.env.GLOBAL_AGENT_HTTP_PROXY;
+  say(usesProxy ? '通过配置的代理下载' : '直接联网下载');
   const r = spawnSync(process.execPath, [installer], {
     cwd: ELECTRON_DIR,
     stdio: 'inherit',
@@ -267,14 +219,13 @@ function fetchViaInstaller(dir, platform, arch, version, proxy, force) {
       npm_config_platform: platform,
       npm_config_arch: arch,
       ...(force ? { force_no_cache: 'true' } : {}),
+      ...(usesProxy ? { ELECTRON_GET_USE_PROXY: 'true' } : {}),
       ...(proxy
         ? {
             HTTP_PROXY: proxy,
             HTTPS_PROXY: proxy,
             http_proxy: proxy,
             https_proxy: proxy,
-            // @electron/get 认这两个（它走 global-agent）
-            ELECTRON_GET_USE_PROXY: 'true',
             GLOBAL_AGENT_HTTP_PROXY: proxy,
             GLOBAL_AGENT_HTTPS_PROXY: proxy,
           }
@@ -306,19 +257,12 @@ async function fetchInto(dir, platform, arch, version, force) {
     }
   }
 
-  const proxy = await resolveProxy();
+  const proxy = resolveProxy();
   const viaInstaller = fetchViaInstaller(dir, platform, arch, version, proxy, force);
   if (!viaInstaller.ok) {
     say(viaInstaller.error);
-    if (!proxy) {
-      say('这台机器直连出不去。三种办法任选：');
-      say('  · 加参数： --proxy=http://127.0.0.1:7897');
-      say('  · 设环境变量： set HTTPS_PROXY=http://127.0.0.1:7897');
-      say('  · 让另一台能联网的机器把这个文件放到本机缓存：');
-    } else {
-      say('也可以让另一台能联网的机器把包放到本机缓存：');
-    }
-    say(`  %LOCALAPPDATA%\\electron\\Cache\\<任意名>\\${zipName(platform, arch, version)}`);
+    say('请检查网络或通过 --proxy / HTTPS_PROXY 配置代理后重试。');
+    say(`也可以将 ${zipName(platform, arch, version)} 放入 Electron 下载缓存，或用 ELECTRON_CACHE 指定缓存目录。`);
     return { ok: false };
   }
   writeMeta(dir, platform, arch, version);
@@ -329,11 +273,8 @@ async function fetchInto(dir, platform, arch, version, force) {
 async function ensure(platform, arch, force) {
   const pkg = readJson(path.join(ELECTRON_DIR, 'package.json'));
   if (!pkg) {
-    // 只打印命令、绝不自己动手装 —— 启动脚本里永远不许跑 npm install（见 启动.sh 顶上那段：
-    // 以前它拿"dist 在不在"判断依赖装没装，一个 electron.exe 不见了就重装整个 node_modules，
-    // 断网那次直接把构建工具链删了）。但"依赖没装"这件事本身要让人一眼看懂该干什么，
-    // 所以给出可以照抄的一行，而不是只丢一句"先跑一次 npm install"。
-    say('node_modules/electron 不在 —— 这台机器还没装依赖。');
+    // 依赖安装由 setup.js 统一负责。
+    say('缺少 node_modules/electron，尚未安装项目依赖。');
     say('首次使用请打开根目录的安装.cmd（Windows）或安装.command（macOS）。');
     say('命令行也可以运行 npm run setup，统一安装依赖、准备 Electron 并构建。');
     return 1;
@@ -445,10 +386,7 @@ async function main() {
 
 main()
   .then((code) => {
-    // --soft：给 npm 的 postinstall 用。
-    // 这时候"装不上本机版本"通常只是网络/缓存的问题，不该把整次 npm install 判死 ——
-    // 真装不上，启动器每次开都会再试一次，并把人话打出来。硬失败反而会让人
-    // 以为"依赖装坏了"，再跑一次 npm install，把 node_modules 越搞越乱。
+    // --soft 用于 npm 的 postinstall。Electron 准备失败时，启动器会尝试重新准备运行时。
     if (code !== 0 && process.argv.includes('--soft')) {
       say('（--soft：这次不算安装失败。启动时脚本会再试一次。）');
       return 0;
@@ -457,6 +395,6 @@ main()
   })
   .then((code) => process.exit(code))
   .catch((e) => {
-    say(`脚本自己崩了：${e && e.message}`);
+    say(`Electron 准备失败：${e && e.message}`);
     process.exit(process.argv.includes('--soft') ? 0 : 2);
   });

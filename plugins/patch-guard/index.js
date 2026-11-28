@@ -10,7 +10,7 @@
  *       → 这里给一个走 api.files.write 的工具 patch_apply：结构化、可校验、可留底。
  *
  *   二、补丁脚本是**非幂等**的：第一次跑完锚点已经变了，第二次要么抛错（走运），
- *       要么匹配漂移到**别的地方**，删掉本不该动的代码（那次事故伤了 4 个文件）。
+ *       要么误匹配其他位置并改动无关文件。
  *       → 这里把它变成"系统记得它跑过、也记得它动过谁"的操作。
  *
  * 三件事，一件一环：
@@ -53,8 +53,7 @@
  * 杀进程和改文件这两件事，能绕过去的方式根本不是同一种。
  *
  * 已知边界：job_start 是**立刻返回**的（活还在后台跑），拿它前后扫描 diff 不出东西，
- * 所以后台任务不参与"改动了什么"的记账 —— 它连记账都不记。拦的是同步的 run_command，
- * 也就是事故里那一条。
+ * 因此变更检测只覆盖同步的 run_command。
  *
  * 状态：.ensoul/state/patch-guard.json（走 api.state）
  */
@@ -103,6 +102,51 @@ const TEXT_EXT = new Set([
 /** 单次快照最多看多少个文件 —— 超了就不扫（宁可漏拦，也不让每条命令都卡住） */
 const MAX_FILES = 4000;
 
+/**
+ * ── 行尾不参与匹配（和核心 edit 同一套道理）──────────────────────────────
+ *
+ * 这个仓库的源码是 CRLF，而模型给 find / replace 时几乎总是按 `\n` 写。
+ * 原来这里直接 `text.indexOf(find)`：多行 find 永远匹配不到，于是报「锚点不在原位」，
+ * 逼着模型改成写脚本硬改 —— 而脚本那条路会绕开全部护栏（见文件头）。
+ *
+ * 所以匹配这一步两边都压成 `\n` 再比；命中之后回算出**原文**里的起止位置，
+ * 替换只动那一段、并按文件自己的行尾落地 —— 文件别处的 CRLF 一个字节都不碰。
+ */
+const normalizeEol = (text) => String(text).replace(/\r\n/g, '\n');
+const detectEol = (text) => {
+  const i = text.indexOf('\n');
+  return i > 0 && text[i - 1] === '\r' ? '\r\n' : '\n';
+};
+const adaptEol = (text, eol) => (eol === '\r\n' ? normalizeEol(text).replace(/\n/g, '\r\n') : normalizeEol(text));
+
+/** 归一化文本里的下标 → 原文下标：每跨一个换行，原文多一个 `\r`；行内偏移不变。 */
+const realIndexOf = (text, normIdx) => {
+  if (normIdx <= 0) return 0;
+  const norm = normalizeEol(text);
+  if (norm === text) return normIdx;
+  const line = norm.slice(0, normIdx).split('\n').length - 1;
+  const lastNl = norm.lastIndexOf('\n', normIdx - 1);
+  const inLine = normIdx - lastNl - 1;
+  let at = 0;
+  for (let k = 0; k < line; k++) {
+    at = text.indexOf('\n', at) + 1;
+    if (at <= 0) return normIdx;
+  }
+  return at + inLine;
+};
+
+/** 出现几次。用 indexOf 数 —— find 里什么字符都可能有 */
+const countOf = (text, needle) => {
+  if (!needle) return 0;
+  let n = 0;
+  let at = text.indexOf(needle);
+  while (at >= 0) {
+    n += 1;
+    at = text.indexOf(needle, at + 1);
+  }
+  return n;
+};
+
 module.exports = {
   params: PARAMS,
   name: 'patch-guard',
@@ -117,14 +161,14 @@ module.exports = {
     // panels[panelId] = { fp, at, files: { <相对路径>: { before, after } } }
     const load = () => {
       const raw = api.state.load(null) || {};
-      const panels = raw && typeof raw === 'object' && raw.panels && typeof raw.panels === 'object' ? raw.panels : {};
-      return { panels: panels };
+      return { panels: raw.panels || {}, receipts: raw.receipts || {} };
     };
     const save = (state) => {
-      state.panels = state.panels || {};
-      const keys = Object.keys(state.panels);
-      if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete state.panels[k];
-      api.state.save(state);
+      for (const history of [state.panels, state.receipts]) {
+        const keys = Object.keys(history);
+        for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete history[k];
+      }
+      return api.state.save(state);
     };
 
     /** panelId -> Set<相对路径> —— 这次会话里"看过"的文件。故意不落盘：重启后该重新看 */
@@ -151,30 +195,53 @@ module.exports = {
       try { return fs.readFileSync(abs, 'utf8'); } catch { return null; }
     };
 
+    /** 单个文件多大就不参与比对（超大生成物不该把一次快照拖死） */
+    const MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+    /**
+     * 内容哈希缓存：rel -> { key: `${mtimeMs}:${size}`, hash }。
+     *
+     * 每次 shell 命令前后各取一次快照。仅在 mtime 或大小变更后重读文件，
+     * 以减少主线程上的同步磁盘读取。
+     */
+    const hashCache = new Map();
+
     /**
      * 给工作区拍一张快照：相对路径 -> 内容哈希。
      * 只比内容，不比 mtime —— mtime 会被 checkout、被工具碰一下就变，那样满盘噪声。
+     *
+     * **异步走**：几千次 stat / 读盘不该占着主进程唯一那条事件循环（主进程一停，
+     * 所有窗口一起停）。异步之后这些等待落在 IO 线程池里，界面不受影响。
      */
-    const snap = () => {
+    const snap = async () => {
       const out = new Map();
       if (!ROOT) return out;
-      const walk = (dir) => {
+      const walk = async (dir) => {
         if (out.size >= MAX_FILES) return;
         let ents;
-        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
         for (const e of ents) {
           if (out.size >= MAX_FILES) return;
           if (SKIP_DIRS.has(e.name)) continue;
           const p = path.join(dir, e.name);
-          if (e.isDirectory()) { walk(p); continue; }
+          if (e.isDirectory()) { await walk(p); continue; }
           if (!e.isFile()) continue;
           if (!TEXT_EXT.has(path.extname(e.name).toLowerCase())) continue;
-          const text = readOf(p);
-          if (text === null) continue;
-          out.set(path.relative(ROOT, p).replace(/\\/g, '/'), sha(text));
+          let st;
+          try { st = await fs.promises.stat(p); } catch { continue; }
+          if (st.size > MAX_FILE_BYTES) continue;
+          const rel = path.relative(ROOT, p).replace(/\\/g, '/');
+          const key = `${st.mtimeMs}:${st.size}`;
+          const hit = hashCache.get(rel);
+          if (hit && hit.key === key) { out.set(rel, hit.hash); continue; }
+          let text;
+          try { text = await fs.promises.readFile(p, 'utf8'); } catch { continue; }
+          const hash = sha(text);
+          hashCache.set(rel, { key, hash });
+          out.set(rel, hash);
         }
       };
-      walk(ROOT);
+      await walk(ROOT);
       return out;
     };
 
@@ -198,47 +265,26 @@ module.exports = {
 
     // ── 一、patch_apply / patch_dry_run ────────────────────────────────
 
-    /**
-     * 一份补丁：{ path, find, replace, expect? }
-     *   find     要被替换掉的原文（原样，含缩进）
-     *   replace  换成什么；给空串就是删掉这一段
-     *   expect   可选：改完之后文件里应该包含它（防"改错了地方"）
-     *
-     * 幂等的关键在 find 的三种情况，一条都不许含糊：
-     *   find 0 次、replace 已在        -> 已经应用过，跳过并如实说；
-     *   find 0 次、replace 也不在      -> 锚点漂了，报错，不动这个文件；
-     *   find >1 次                     -> 要求写得更唯一，报错，不动这个文件。
-     */
-    const planOne = (raw) => {
-      const rel = String((raw && raw.path) || '').trim();
-      const find = String((raw && raw.find) != null ? raw.find : '');
-      const replace = String((raw && raw.replace) != null ? raw.replace : '');
-      const expect = raw && raw.expect != null ? String(raw.expect) : null;
-      const abs = inside(rel);
-      if (!rel || !abs) return { rel: rel || '（空路径）', error: t('路径为空或跑到工作区外面了') };
+    const planStep = (text, { find, replace, expect }) => {
+      if (!find) return { error: t('find 为空，无法定位修改') };
+      const normal = normalizeEol(text);
+      const matches = countOf(normal, find);
+      const replacements = countOf(normal, replace);
+      const coveredByReplacement = replace.includes(find) && matches === countOf(replace, find);
+      const finish = (next, done) => {
+        if (expect && !normalizeEol(next).includes(expect)) return { error: t('改完之后没有出现 expect 里的内容') };
+        return { next, done };
+      };
+      if (replacements === 1 && (matches === 0 || coveredByReplacement)) return finish(text, true);
+      if (!matches) return { error: t('找不到 find，且不能唯一确认 replace 在位。请先 read_file 查看当前内容') };
+      if (matches > 1) return { error: t('find 出现了 ' + matches + ' 次，改哪一处不确定。请提供唯一的 find') };
 
-      const text = readOf(abs);
-      if (text === null) return { rel, error: t('文件不存在或读不出来 —— 新建文件请用 write_file') };
-      if (!find) return { rel, error: t('find 是空的：定位不到就一定会改错地方，拒绝执行') };
-
-      const times = text.split(find).length - 1;
-      if (times === 0) {
-        if (replace && text.indexOf(replace) >= 0) {
-          return { rel, abs, text, next: text, done: true, note: t('已经是改后的样子（find 找不到了、replace 在位）→ 跳过') };
-        }
-        return { rel, error: t('find 在这个文件里出现 0 次 —— 锚点不在原位。先 read_file 看清现状再改，别换个写法硬试') };
-      }
-      if (times > 1) {
-        return { rel, error: t('find 出现了 ' + times + ' 次，改哪一处不确定。把 find 写长一点、长到全局唯一，或者拆成多条') };
-      }
-
-      const at = text.indexOf(find);
-      const next = text.slice(0, at) + replace + text.slice(at + find.length);
-      if (next === text) return { rel, abs, text, next, done: true, note: t('内容没有变化 → 跳过') };
-      if (expect && next.indexOf(expect) < 0) {
-        return { rel, error: t('改完之后没有出现 expect 里的内容 —— 多半是改错了地方，没动手') };
-      }
-      return { rel, abs, text, next, done: false };
+      const offset = normal.indexOf(find);
+      const start = realIndexOf(text, offset);
+      const end = realIndexOf(text, offset + find.length);
+      if (normalizeEol(text.slice(start, end)) !== find) return { error: t('定位换算对不上原文') };
+      const next = text.slice(0, start) + adaptEol(replace, detectEol(text)) + text.slice(end);
+      return finish(next, next === text);
     };
 
     const runPatch = (args, dry) => {
@@ -246,54 +292,120 @@ module.exports = {
       if (!list.length) return t('patches 是空的：一次至少要发一条 { path, find, replace }');
       if (list.length > 40) return t('一次最多 40 条 —— 再多请分批，好定位是哪儿改坏的');
 
-      const plans = list.map(planOne);
-      const bad = plans.filter((r) => r.error);
-      const skips = plans.filter((r) => !r.error && r.done);
-      const work = plans.filter((r) => !r.error && !r.done);
-
-      const lines = [];
-      if (skips.length) {
-        lines.push(t('### 已经应用过（跳过，没有重复动手）'));
-        for (const r of skips) lines.push('- ' + r.rel + ' — ' + r.note);
+      const files = new Map();
+      const bad = [];
+      const skips = [];
+      let realRoot;
+      try { realRoot = fs.realpathSync.native(ROOT); }
+      catch { return t('没有可用的工作区目录'); }
+      for (const raw of list) {
+        const given = String(raw?.path || '').trim();
+        const abs = inside(given);
+        if (!given || !abs) {
+          bad.push([given || '（空路径）', t('路径为空或跑到工作区外面了')]);
+          continue;
+        }
+        let full;
+        try { full = fs.realpathSync.native(abs); }
+        catch {
+          bad.push([given, t('文件不存在或读不出来 —— 新建文件请用 write_file')]);
+          continue;
+        }
+        const relative = path.relative(realRoot, full);
+        if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+          bad.push([given, t('目标文件不在工作区内')]);
+          continue;
+        }
+        const rel = relative.replace(/\\/g, '/');
+        const key = process.platform === 'win32' ? rel.toLowerCase() : rel;
+        let plan = files.get(key);
+        if (!plan) {
+          plan = { rel, full, steps: [], changed: 0 };
+          files.set(key, plan);
+        }
+        plan.steps.push({
+          find: normalizeEol(raw?.find ?? ''),
+          replace: normalizeEol(raw?.replace ?? ''),
+          expect: normalizeEol(raw?.expect ?? ''),
+        });
       }
-      if (bad.length) {
-        lines.push(t('### 没通过校验（这些文件一处都没动）'));
-        for (const r of bad) lines.push('- ' + r.rel + ' — ' + r.error);
-      }
 
-      // 有错就整批不动 —— 半成品比没改更坏：文件停在不一致状态，构建红了还说不清是谁弄的
-      if (bad.length) {
-        lines.unshift(t('**这批补丁没有执行：有没通过校验的条目。** 要对就全部改，要不就一处不动。'), '');
-        return lines.join('\n');
-      }
+      const state = load();
+      for (const [key, plan] of files) {
+        const original = readOf(plan.full);
+        if (original === null) {
+          bad.push([plan.rel, t('文件不存在或读不出来 —— 新建文件请用 write_file')]);
+          continue;
+        }
+        plan.before = sha(original);
+        plan.next = original;
+        plan.signature = sha(JSON.stringify([key, plan.steps]));
+        const receipt = state.receipts[plan.signature];
 
-      if (dry) {
-        lines.unshift(t('**dry-run：将有 ' + work.length + ' 个文件被改（一个字都没写）。**'), '');
-        for (const r of work) lines.push('- ' + r.rel + ' — 将替换 1 处');
-        if (!work.length) lines.push(t('（没有需要改的 —— 目标都已经是改后的样子了）'));
-        return lines.join('\n');
-      }
-
-      if (!work.length) {
-        lines.unshift(t('**这批补丁没有任何文件被改动** —— 目标都已经是改后的样子了。'), '');
-        return lines.join('\n');
-      }
-
-      const okFiles = [];
-      const failFiles = [];
-      for (const r of work) {
-        try {
-          api.files.write(r.rel, r.next);
-          okFiles.push(r.rel);
-        } catch (error) {
-          failFiles.push({ rel: r.rel, why: String((error && error.message) || error) });
+        // 有些中间态会在同一计划里被消耗，删除也没有 replace 可查。核对完整版本才能识别重放。
+        if (receipt?.after === plan.before) {
+          skips.push([plan.rel, t('文件与已应用补丁的结果一致')]);
+          continue;
+        }
+        if (receipt && receipt.before !== plan.before) {
+          if (plan.steps.every((step) => planStep(original, step).done)) {
+            skips.push([plan.rel, t('文件有后续编辑，补丁目标仍符合预期')]);
+            continue;
+          }
+          bad.push([plan.rel, t('文件在这组补丁执行后又变过。请先 read_file，再按现状调整补丁')]);
+          continue;
+        }
+        for (const step of plan.steps) {
+          const result = planStep(plan.next, step);
+          if (result.error) {
+            bad.push([plan.rel, result.error]);
+            break;
+          }
+          plan.next = result.next;
+          if (result.done) skips.push([plan.rel, t('这处已符合补丁结果')]);
+          else plan.changed += 1;
         }
       }
 
-      lines.unshift(t('**已改 ' + okFiles.length + ' 个文件。**'), '');
-      for (const rel of okFiles) lines.push('- 已改：' + rel);
-      for (const f of failFiles) lines.push('- 失败：' + f.rel + ' — ' + f.why);
-      if (failFiles.length) lines.push('', t('失败的这几个没写进去。它可能正被别的面板动 —— 先 read_file 看清现状。'));
+      const lines = [];
+      if (skips.length) {
+        lines.push(t('### 已经应用过（跳过）'));
+        for (const [rel, note] of skips) lines.push('- ' + rel + ' — ' + note);
+      }
+      if (bad.length) {
+        lines.unshift(t('**这批补丁没有执行：有条目未通过校验。**'), '');
+        for (const [rel, reason] of bad) lines.push('- ' + rel + ' — ' + reason);
+        return lines.join('\n');
+      }
+
+      const plans = [...files.values()];
+      const work = plans.filter((plan) => sha(plan.next) !== plan.before);
+      if (dry) {
+        lines.unshift(t('**dry-run：将有 ' + work.length + ' 个文件被改（没有写入）。**'), '');
+        for (const plan of work) lines.push('- ' + plan.rel + ' — ' + t('将替换 ' + plan.changed + ' 处'));
+        return lines.join('\n');
+      }
+      if (!work.length) {
+        lines.unshift(t('**这批补丁没有任何文件被改动。**'), '');
+        return lines.join('\n');
+      }
+
+      if (typeof api.files.writeBatch === 'function') {
+        api.files.writeBatch(plans.map(({ rel, next, before }) => ({ path: rel, text: next, expected: before })));
+      } else {
+        if (plans.length > 1) return t('批量提交需要更新后的主进程，请重启后再试。');
+        const [plan] = work;
+        if (sha(readOf(plan.full) ?? '') !== plan.before) return t('文件在补丁生成后已变化，补丁没有执行。');
+        api.files.write(plan.rel, plan.next);
+      }
+
+      for (const plan of work) {
+        delete state.receipts[plan.signature];
+        state.receipts[plan.signature] = { before: plan.before, after: sha(plan.next) };
+      }
+      if (!save(state)) lines.push(t('本次补丁已经提交，但无法保存应用记录。重发前请先用 patch_dry_run 核对。'));
+      lines.unshift(t('**已改 ' + work.length + ' 个文件。**'), '');
+      for (const plan of work) lines.push('- 已改：' + plan.rel);
       return lines.join('\n');
     };
 
@@ -303,8 +415,8 @@ module.exports = {
         description:
           t('批量改文件：一次发一组补丁，逐条校验后**要么全改、要么一处不动**，写入走和 edit 同一条护栏车道（有留底、有语法校验、有先读后写）。')
           + t('每条 { path, find, replace }：find 是要替换掉的原文（原样、含缩进），replace 是换成什么（空串=删掉这段）。')
-          + t('**幂等**：目标已经是改后的样子就跳过并如实报告，绝不会重复动手 —— 所以同一个补丁重发，不会像脚本那样删到别处。')
-          + t('find 找不到（锚点漂了）或出现多次（不确定改哪处）都直接报错、不动那个文件，不会硬猜。')
+          + t('同一文件的补丁按顺序执行。能确认已应用的补丁会跳过，并报告校验结果。')
+          + t('找不到唯一锚点、又不能确认补丁已经应用时，整批补丁不会写入。')
           + t('要用它取代"写个 node 脚本 fs.writeFileSync 批量改源码"—— 脚本那条路绕开了留底、语法校验和先读后写。')
           + t('改之前想先看清会改哪几处，用 patch_dry_run。'),
         parameters: {
@@ -355,7 +467,7 @@ module.exports = {
     /** panelId -> { fp, before: Map } —— 命令跑之前的快照，跑完就消费掉 */
     const pending = new Map();
 
-    api.onBeforeTool((call) => {
+    api.onBeforeTool(async (call) => {
       if (!call || !SYNC_SHELL.has(call.name) || !call.args) return;
       const cmd = String(call.args.command || '');
       if (!cmd) return;
@@ -401,11 +513,11 @@ module.exports = {
       }
 
       // 记账：记下"跑之前" —— 跑完在 onAfterTool 里 diff
-      pending.set(id, { fp: fp, before: snap() });
+      pending.set(id, { fp: fp, before: await snap() });
       if (pending.size > 64) pending.delete(pending.keys().next().value);
     });
 
-    api.onAfterTool((done) => {
+    api.onAfterTool(async (done) => {
       if (!done) return;
       const id = (done.ctx && done.ctx.panelId) || '';
 
@@ -418,7 +530,7 @@ module.exports = {
       pending.delete(id);
 
       let changed;
-      try { changed = diff(held.before, snap()); } catch { return; }
+      try { changed = diff(held.before, await snap()); } catch { return; }
       if (!changed.size) return; // 这条命令什么都没改 —— 不留记账，第二次也不拦
 
       const files = {};

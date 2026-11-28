@@ -45,9 +45,11 @@ interface ElectronAppLike {
 
 let appLike: ElectronAppLike | null = null;
 try {
-  // 只在 Electron 主进程里成立。纯 Node 下 require('electron') 给的是个路径字符串
-  // （npm 包那个 index.js 的行为），所以这里认的是"有没有 app.getPath"。
-  const el: any = require('electron');
+  // In plain Node the Electron package may download its runtime on first require.
+  // Test hosts can provide their app through an already-loaded module.
+  const el = process.versions.electron
+    ? require('electron')
+    : require.cache[require.resolve('electron')]?.exports;
   if (el && typeof el === 'object' && el.app && typeof el.app.getPath === 'function') {
     appLike = el.app as ElectronAppLike;
   }

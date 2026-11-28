@@ -44,7 +44,6 @@ const BUSINESS = [
   'layout-report',    // 布局描述
   'project',          // 构建 / 重启
   'rpc',              // 能力表
-  'server',           // 电话线（HTTP RPC）
 ];
 
 /** 壳层：窗口硬件。import electron 是本职，不要求纯 Node 能加载 */

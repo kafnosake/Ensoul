@@ -12,6 +12,8 @@ const a = path.join(box, 'a');
 const b = path.join(box, 'b');
 for (const dir of [app, userData, a, b]) fs.mkdirSync(dir, { recursive: true });
 process.env.ENSOUL_WORKSPACE = a;
+// 忽略启动器传入的源码根，确保运行时使用下面的隔离目录。
+delete process.env.ENSOUL_SOURCE_ROOT;
 const electron = require.resolve('electron');
 require.cache[electron] = { id: electron, filename: electron, loaded: true, exports: {
   app: { getAppPath: () => app, getPath: () => userData, getVersion: () => 'test' },
@@ -52,7 +54,14 @@ test('全局个人做法优先，项目专属和自带做法仍可读取', () =>
   setWorkspaceRoot(a, { trust: true });
   assert.equal(store.componentCrafts().find(it => it.id === 'priority').name, 'Personal');
   assert.equal(store.componentCrafts().find(it => it.id === 'project-only').name, 'Project');
-  assert.equal(store.componentCrafts().find(it => it.id === 'builtin').source, 'app');
+  /*
+   * `source: 'app'`（自带做法）这条 —— 先把读不到这件事本身报明白，
+   * 否则 "Cannot read properties of undefined (reading 'source')" 只会说
+   * "find 返回了 undefined"，看不出到底是哪个 id 没被读到、还是字段改名了。
+   */
+  const builtin = store.componentCrafts().find(it => it.id === 'builtin');
+  assert.ok(builtin, '自带做法 builtin 没被读到（appPath 那棵树没扫到？）');
+  assert.equal(builtin.source, 'app');
   setWorkspaceRoot(b, { trust: true });
   assert.equal(store.componentCrafts().some(it => it.id === 'project-only'), false);
   assert.equal(store.componentCrafts().find(it => it.id === 'priority').name, 'Personal');
@@ -69,6 +78,69 @@ test('撤销个人组件后保留的旧项目副本不会重新出现', () => {
   assert.equal(store.componentCrafts().some(it => it.id === imported.id), false);
   store.syncCraftFiles();
   assert.equal(store.componentCrafts().some(it => it.id === imported.id), false);
+});
+
+
+test('组件本体被占用时保留声明、钉住状态和模板，解锁后能重试', (t) => {
+  setWorkspaceRoot(a, { trust: true });
+  const panel = store.createPanel({ title: '锁住的会话' });
+  store.declareComponent(panel.id, '锁住的组件');
+  store.pinComponent(panel.id);
+  const body = path.join(userData, 'components', panel.id + '.json');
+  const before = fs.readFileSync(body);
+  const unlink = fs.unlinkSync;
+  const lock = t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file === body) throw Object.assign(new Error('组件正在使用'), { code: 'EBUSY' });
+    return unlink(file);
+  });
+  assert.throws(() => store.removeComponent(panel.id), /正在使用/);
+  assert.equal(panel.component, '锁住的组件');
+  assert.equal(panel.pinned, true);
+  assert.deepEqual(fs.readFileSync(body), before);
+  assert.ok(fs.existsSync(globalCraft(panel.id)));
+  lock.mock.restore();
+  store.removeComponent(panel.id);
+  assert.ok(!fs.existsSync(body));
+  assert.equal(panel.component, undefined);
+  assert.equal(store.panel(panel.id), panel);
+});
+
+test('删除模板写盘失败时仍能完整打开已收起的会话并重试', (t) => {
+  const panel = store.createPanel({ title: '能重试的模板' });
+  store.declareComponent(panel.id, '能重试的模板');
+  store.patchPanel(panel.id, { draft: '保留这段草稿' });
+  assert.equal(store.closePanel(panel.id), true);
+  const body = path.join(userData, 'components', panel.id + '.json');
+  const before = fs.readFileSync(body);
+  const recipe = globalCraft(panel.id);
+  const unlink = fs.unlinkSync;
+  const lock = t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file === recipe) throw Object.assign(new Error('模板正在使用'), { code: 'EBUSY' });
+    return unlink(file);
+  });
+  assert.throws(() => store.removeComponent(panel.id), /正在使用/);
+  assert.deepEqual(fs.readFileSync(body), before);
+  assert.ok(store.componentCrafts().some((item) => item.id === panel.id));
+  assert.equal(store.openComponent(panel.id).draft, '保留这段草稿');
+  lock.mock.restore();
+  store.removeComponent(panel.id);
+  assert.ok(!store.componentRefs().some((item) => item.id === panel.id));
+});
+
+
+test('同名的已声明组件和独立模板可分别选择和撤销', () => {
+  setWorkspaceRoot(a, { trust: true });
+  const panel = store.createPanel({ title: '早班记录' });
+  store.declareComponent(panel.id, '同名记录');
+  const other = 'same-name-separate-recipe';
+  json(globalCraft(other), craft(other, '同名记录'));
+  const listed = store.componentRefs().map((item) => item.id);
+  assert.ok(listed.includes(panel.id));
+  assert.ok(listed.includes(other));
+  store.removeComponent(other);
+  assert.equal(store.componentRefs().some((item) => item.id === other), false);
+  assert.equal(fs.existsSync(globalCraft(other)), false);
+  assert.equal(store.panel(panel.id).component, '同名记录');
 });
 
 test('旧单文件拆分不覆盖已有全局模板，也不复活已撤销模板', () => {
@@ -129,4 +201,70 @@ test('已存个人组件改名同步全局做法，继续保留原提示词', ()
   const saved = JSON.parse(fs.readFileSync(globalCraft(imported.id), 'utf8'));
   assert.equal(saved.name, 'After rename');
   assert.equal(saved.spec.prompt, 'Same prompt');
+});
+
+test('连续工作区广播复用模板摘要，外部改动在下一次广播可见', (t) => {
+  setWorkspaceRoot(b, { trust: true });
+  const entries = new Set();
+  const dir = path.join(b, '.ensoul', 'library', 'components');
+  for (let i = 0; i < 40; i++) {
+    const id = 'broadcast-' + i;
+    const file = path.join(dir, id + '.json');
+    const value = craft(id, '广播模板 ' + i);
+    value.spec.prompt = '示例'.repeat(16000);
+    json(file, value);
+    entries.add(file);
+  }
+  const file = path.join(dir, 'broadcast-0.json');
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, 'readFileSync', (current, ...args) => {
+    if (entries.has(current)) reads++;
+    return read(current, ...args);
+  });
+  const refs = () => store.publicState().componentRefs.filter((ref) => ref.id.startsWith('broadcast-'));
+  assert.equal(refs().length, 40);
+  reads = 0;
+  for (let frame = 0; frame < 6; frame++) assert.equal(refs().length, 40);
+  assert.equal(reads, 0, '模板没有变化的广播不重新读取模板正文');
+  assert.ok(Number.isInteger(store.componentDirs().craftCount));
+  assert.equal(reads, 0, '设置中的模板数同样可以从摘要得出');
+  const before = refs().find((item) => item.id === 'broadcast-0');
+  assert.equal(before.craftSource, 'ws');
+  assert.ok(before.craftVersion);
+  const one = store.componentCrafts('broadcast-1');
+  assert.equal(one.length, 1);
+  assert.equal(one[0].id, 'broadcast-1');
+  assert.equal(reads, 1, '打开一件只读该件正文');
+  reads = 0;
+  json(file, craft('broadcast-0', '外部改名'));
+  const edited = refs().find((item) => item.id === 'broadcast-0');
+  assert.equal(edited.name, '外部改名');
+  assert.notEqual(edited.craftVersion, before.craftVersion);
+  assert.equal(edited.bytes, fs.statSync(file).size);
+  assert.equal(reads, 1);
+  fs.unlinkSync(file);
+  assert.equal(refs().length, 39);
+  setWorkspaceRoot(a, { trust: true });
+});
+
+test('损坏的模板只尝试读取一次，文件修好后自动恢复', (t) => {
+  setWorkspaceRoot(a, { trust: true });
+  const id = 'temporarily-invalid-recipe';
+  const file = globalCraft(id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{"name":');
+  let reads = 0;
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (current, ...args) => {
+    if (current === file) reads++;
+    return read(current, ...args);
+  });
+  for (let frame = 0; frame < 4; frame++) {
+    assert.equal(store.componentRefs().some((item) => item.id === id), false);
+  }
+  assert.equal(reads, 1);
+  json(file, craft(id, '模板已修好'));
+  assert.equal(store.componentRefs().find((item) => item.id === id).name, '模板已修好');
+  assert.equal(reads, 2);
 });

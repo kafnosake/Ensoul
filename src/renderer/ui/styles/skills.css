@@ -40,9 +40,7 @@
 /*
  * 夹在名字和动作按钮中间那一格。
  *
- * min-width 是**有意的**：英文按钮比中文长一截（「在调度中心中查看」→「View in the
- * dispatch center」），不留保底宽度的话 flex 会把它压到零宽，于是「美术组 · 经理」
- * 就被 anywhere 断成一字一行。宁可偶尔折成两行，也不要竖排。
+ * 为说明保留最小宽度，避免空间不足时文字逐字换行。
  */
 .ext-desc {
   flex: 1 1 auto;
@@ -177,16 +175,48 @@
   background: var(--card);
 }
 
-.ext-skill-head {
+.extension-heading {
   display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 9px 11px;
-  cursor: pointer;
 }
 
-.ext-skill-head:hover {
+.extension-heading:hover {
   background: var(--tint-a);
+}
+
+button.ext-skill-head,
+button.plg-head,
+button.plg-tool-head {
+  display: flex;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  text-align: start;
+}
+
+button.ext-skill-head,
+button.plg-head {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 9px;
+  padding: 9px 9px 9px 11px;
+}
+
+button.ext-skill-head:hover,
+button.plg-head:hover {
+  background: transparent;
+}
+
+:is(.ext-skill-head, .plg-head, .plg-tool-head):active {
+  transform: none;
+}
+
+.settings-dialog :is(.ext-skill-head, .plg-head, .plg-tool-head):focus-visible {
+  outline-offset: -2px;
+}
+
+:is(.ext-skill-body, .plg-body, .plg-tool-body)[hidden] {
+  display: none;
 }
 
 .ext-skill-head .ext-desc {
@@ -202,8 +232,10 @@
   transform: rotate(90deg);
 }
 
-.ext-skill-head button {
+.extension-enable {
   flex: none;
+  align-self: center;
+  margin: 9px 11px 9px 0;
   font-size: 11.5px;
   padding: 3px 9px;
   color: var(--dim);
@@ -211,7 +243,7 @@
   border-color: transparent;
 }
 
-.ext-skill-head button:hover {
+.extension-enable:hover {
   color: var(--text);
   background: var(--card-2);
   border-color: var(--line);
@@ -276,14 +308,12 @@
 }
 
 .plg-tool-head {
-  display: flex;
-  align-items: center;
+  width: 100%;
   gap: 8px;
   padding: 6px 9px;
-  cursor: pointer;
 }
 
-.plg-tool-head:hover {
+button.plg-tool-head:hover {
   background: var(--tint-a);
 }
 
@@ -347,34 +377,6 @@
   background: var(--card);
 }
 
-/* 整行都是开关：点哪儿都展开 —— 只有右边那个按钮不是 */
-.plg-head {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 9px 11px;
-  cursor: pointer;
-}
-
-.plg-head:hover {
-  background: var(--tint-a);
-}
-
-.plg-head button:not(.fx-switch) {
-  flex: none;
-  font-size: 11.5px;
-  padding: 3px 9px;
-  color: var(--dim);
-  background: transparent;
-  border-color: transparent;
-}
-
-.plg-head button:not(.fx-switch):hover {
-  color: var(--text);
-  background: var(--card-2);
-  border-color: var(--line);
-}
-
 .plg-caret {
   flex: 0 0 auto;
   font-size: 11px;
@@ -382,7 +384,7 @@
   transition: transform 0.12s ease;
 }
 
-.plg-row.is-open .plg-caret {
+.plg-row.is-open .plg-head .plg-caret {
   transform: rotate(90deg);
 }
 
@@ -470,6 +472,23 @@
   flex: 0 1 240px;
   display: flex;
   align-items: center;
+}
+
+.plg-param-input.is-audio {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.plg-param-input.is-audio button {
+  max-width: 100%;
+  text-align: left;
+}
+
+.plg-param-input.is-audio [role='alert'] {
+  color: var(--danger);
+  font-size: 11px;
 }
 
 .plg-param-input input[type='text'],
@@ -594,14 +613,83 @@
 }
 
 .foot-file {
+  /* 它们现在是按钮（点了就在查看器里打开），得把按钮默认的边框底色抹平 */
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   color: var(--accent-fg);
 }
 
+.foot-file:hover {
+  text-decoration: underline;
+}
+
+/*
+ * 「+ N 个文件」—— 现在是一枚按钮（展开后把余下那些文件列出来），
+ * 所以要把按钮默认的边框底色抹平，跟上面那四个 `.foot-file` 一样处理。
+ */
 .foot-more {
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--faint);
+}
+
+.foot-more:hover,
+.foot-more.is-open {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.foot-more-caret {
+  font-size: 9px;
+  line-height: 1;
+}
+
+/*
+ * 展开区：**自己滚**，不把下面的对话内容挤走。
+ * `flex: 1 0 100%` 让它独占一整行（.foot-files 是 wrap 的），
+ * 于是那一列永远落在文件区自己内部，不会把 .foot-bar 往下推成一条竖线。
+ */
+.foot-more-list {
+  flex: 1 0 100%;
+  min-width: 0;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.foot-more-list li {
+  min-width: 0;
+  display: flex;
+}
+
+.foot-more-list .foot-file {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.foot-more-list .foot-file svg {
+  flex: none;
 }
 
 .foot-bar {
@@ -654,317 +742,3 @@
     visibility: hidden;
   }
 }
-
-/* ============================================================================
-   「更多」扩展集市平铺页面（完全无 emoji，采用纯原生面板排版体系）
-   ============================================================================ */
-
-.more-panel-section {
-  margin-top: 18px;
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 16px;
-}
-
-.more-section-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-  margin-bottom: 4px;
-}
-
-.more-section-desc {
-  font-size: 12px;
-  color: var(--dim);
-  margin-bottom: 12px;
-  line-height: 1.5;
-}
-
-.more-input-group {
-  display: flex;
-  gap: 8px;
-}
-
-.more-input-field {
-  flex: 1;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 7px 12px;
-  font-size: 13px;
-  color: var(--text);
-  outline: none;
-}
-
-.more-input-field:focus {
-  border-color: var(--accent);
-}
-
-.more-action-btn {
-  background: var(--card);
-  border: 1px solid var(--line);
-  color: var(--text);
-  padding: 0 16px;
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-  transition: all 0.15s ease;
-}
-
-.more-action-btn:hover:not(:disabled) {
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
-}
-
-.more-action-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.more-feedback-msg {
-  font-size: 12px;
-  color: var(--accent);
-  margin-top: 8px;
-}
-
-/* ============================================================================
-   「更多」页面精简版卡片与胶囊开关布局
-   ============================================================================ */
-
-.more-cards-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.more-card-item {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 10px 14px;
-  display: flex;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  box-sizing: border-box;
-}
-
-.more-card-main {
-  flex: 1;
-  min-width: 0;
-}
-
-.more-card-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-
-.more-card-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-  line-height: 1.2;
-}
-
-.more-card-tag {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 3px;
-  background: var(--panel-2);
-  color: var(--dim);
-  border: 1px solid var(--line);
-  line-height: 1.3;
-}
-
-.more-card-size {
-  font-size: 11px;
-  color: var(--dim);
-}
-
-.more-card-desc {
-  font-size: 12px;
-  color: var(--dim);
-  line-height: 1.4;
-}
-
-/* ============================================================================
-   「更多」运行环境与依赖项卡片样式
-   ============================================================================ */
-
-.env-status-badge {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-weight: 500;
-}
-
-.env-status-badge.ready {
-  background: rgba(16, 185, 129, 0.12);
-  color: #10b981;
-  border: 1px solid rgba(16, 185, 129, 0.25);
-}
-
-.env-status-badge.missing {
-  background: rgba(239, 68, 68, 0.12);
-  color: #ef4444;
-  border: 1px solid rgba(239, 68, 68, 0.25);
-}
-
-.env-pkgs-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-  gap: 8px;
-  margin: 10px 0;
-}
-
-.env-pkg-item {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 6px 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-}
-
-.env-pkg-name {
-  font-weight: 500;
-  color: var(--text);
-}
-
-.env-pkg-tag {
-  font-size: 10px;
-  padding: 1px 4px;
-  border-radius: 3px;
-  font-weight: 500;
-}
-
-.env-pkg-tag.ok {
-  background: rgba(16, 185, 129, 0.15);
-  color: #10b981;
-}
-
-.env-pkg-tag.no {
-  background: rgba(239, 68, 68, 0.15);
-  color: #ef4444;
-}
-
-.env-log-terminal {
-  background: #0d1117;
-  color: #c9d1d9;
-  font-family: var(--font-code, monospace);
-  font-size: 11px;
-  border-radius: 6px;
-  padding: 10px;
-  max-height: 160px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
-  margin-top: 10px;
-  border: 1px solid #30363d;
-}
-/* ============================================================================
-   镜像源选择与 Python 多版本管理卡片样式
-   ============================================================================ */
-
-.mirror-selector-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mirror-select-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.mirror-info-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--dim);
-  background: var(--panel);
-  padding: 6px 10px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-}
-
-.py-version-card {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 10px 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  transition: border-color 0.15s ease;
-}
-
-.py-version-card.active {
-  border-color: var(--accent);
-  background: rgba(91, 140, 255, 0.04);
-}
-
-.py-version-left {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.py-version-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.py-version-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.py-version-path {
-  font-size: 11px;
-  color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.py-version-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.py-scan-cand-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 6px 10px;
-  font-size: 11px;
-  margin-bottom: 6px;
-}
-
-

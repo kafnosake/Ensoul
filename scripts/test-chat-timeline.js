@@ -14,7 +14,60 @@ function loadSource(relativePath) {
     fileName: filename,
   }).outputText;
   const module = { exports: {} };
-  vm.runInNewContext(compiled, { module, exports: module.exports, require }, { filename });
+  /*
+   * **相对 import 要按源码目录解析，不能按这个脚本的目录**（2026-11-20 修）。
+   *
+   * `markdown.tsx` 第 2 行是 `import ... from './file-open'` —— 它指的是
+   * `src/renderer/ui/file-open.ts`。而原来直接把这个脚本的 `require` 递进去，
+   * 解析起点就成了 `scripts/`，于是报 `Cannot find module './file-open'`。
+   * 同时 `.ts` / `.tsx` 后缀也要能自动补（node 原生不认）。
+   *
+   * 做法：造一个以源码所在目录为起点的 require（createRequire），再包一层
+   * "猜后缀"——猜到了就用同一个转译器加载（这些文件都是 TS/TSX）。
+   */
+  const { createRequire } = require('node:module');
+  const baseRequire = createRequire(filename);
+  const loadTs = (file) => {
+    const src = fs.readFileSync(file, 'utf8');
+    const out = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+      fileName: file,
+    }).outputText;
+    const m = { exports: {} };
+    vm.runInNewContext(out, { module: m, exports: m.exports, require: makeRequire(file) }, { filename: file });
+    return m.exports;
+  };
+  const makeRequire = (fromFile) => {
+    const from = createRequire(fromFile);
+    const req = (name) => {
+      /*
+       * `./file-open` 打桩（2026-11-20）。
+       *
+       * 它是渲染层的**打开文件**入口，`import` 了 api / useWorkspace / side-tabs
+       * 一整条 React 侧链路 —— 在 vm 里把它整条拖进来，等于把半个渲染层拉进单测，
+       * 而且第一条就死在 `window is not defined`。
+       * 而 `markdown.tsx` 只用到它两个纯判断函数（looksLikeFile / openPath），
+       * 所以给这两个桩就够了：**这条测试要验的是 markdown 怎么渲染，不是怎么开文件**。
+       */
+      if (name === './artifact-menu') return { openArtifactMenu() {} };
+      if (name === './file-open') {
+        return {
+          looksLikeFile: (text) => /\.(md|ts|js|json|png|jpg|txt)$/i.test(String(text || '')),
+          openPath: () => {},
+        };
+      }
+      // 相对路径 + 没写扩展名：先试 .ts / .tsx
+      if (name.startsWith('.')) {
+        const abs = path.resolve(path.dirname(fromFile), name);
+        for (const ext of ['.ts', '.tsx']) {
+          if (fs.existsSync(abs + ext)) return loadTs(abs + ext);
+        }
+      }
+      return from(name);
+    };
+    return req;
+  };
+  vm.runInNewContext(compiled, { module, exports: module.exports, require: makeRequire(filename) }, { filename });
   return module.exports;
 }
 

@@ -90,7 +90,7 @@ module.exports = {
       {
         name: 'probe_runtime_errors',
         level: 'read',
-        kits: ['dev', 'troubleshoot'],
+        kits: ['dev'],
         description: '获取当前运行时现场发生的最近报错与异常事件（包含主进程未处理异常、Promise拒绝、近期失败的工具调用与错误控制台输出）。',
         parameters: {
           type: 'object',

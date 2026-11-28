@@ -1,13 +1,12 @@
 const fs = require('fs');
 /**
- * 把翻译交上来的 JSON 并进词典 —— 契约 docs/i18n.md 的第三步。
+ * 将翻译候选 JSON 合并到旧版字典。
  *
- * 为什么不手抄：2000 多条里夹着换行、单引号、反引号，手抄必炸。这里统一走 JSON.stringify：
- * 键和值都生成合法的 TS 字面量，换行、引号、反斜杠全都自动转义。
+ * 用 JSON.stringify 对换行、引号和反斜杠转义，使键和值成为合法的 TypeScript 字面量。
  *
  * 分两处放（跟词典本身一样）：含换行或长过 60 字的进 EN_PROMPTS，其余进 EN。
  *
- * 用法：node scripts/i18n-merge.js work/i18n/done/plugins.json [更多.json ...]
+ * 用法：node scripts/i18n-merge.js translations.json [更多.json ...]
  */
 const SHORT = 'src/shared/i18n.ts';
 const LONG = 'src/shared/i18n.prompts.ts';
@@ -58,8 +57,7 @@ const line = (e) => '  ' + JSON.stringify(e.zh) + ': ' + JSON.stringify(e.en) + 
 /*
  * 去重：同一个 key 只能有一条。
  *
- * 合并脚本会把同一批 key 反复并入（每轮交付都重跑），TS 遇到重复属性直接报错、
- * 整个界面白屏。所以写入前先把表里已有的同名 key 摘掉 —— 后写的为准。
+ * TypeScript 不允许重复对象属性。保留最后一条同名词条。
  */
 function dedupeTable(src, keyOf) {
   const lines = src.split('\n');
@@ -84,7 +82,7 @@ if (short.length) {
   let s = fs.readFileSync(SHORT, 'utf8');
   const anchor = '\n};\n\nconst DICT';
   const at = s.indexOf(anchor);
-  if (at < 0) throw new Error('找不到 EN 表收尾锚点，别乱动那个文件');
+  if (at < 0) throw new Error('找不到 EN 表的结束位置');
   s = s.slice(0, at) + '\n' + short.map(line).join('\n') + s.slice(at);
   s = dedupeTable(s, shortKey);
   fs.writeFileSync(SHORT, s);

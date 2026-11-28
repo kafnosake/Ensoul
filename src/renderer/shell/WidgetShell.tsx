@@ -5,6 +5,8 @@ import { PanelSurface } from '../panel/PanelSurface';
 import { ChatDock } from '../panel/ChatDock';
 import { t } from '../core/i18n';
 import { DesktopCreate } from './DesktopCreate';
+import { ExternalLinkNotice } from '../ui/external-link-notice';
+import { PanelCloseNotice, closePanel } from '../ui/panel-close-notice';
 import { DesktopSurface } from './DesktopSurface';
 import { DesktopGlass } from './DesktopGlass';
 import { useWidgetDrag } from './useWidgetDrag';
@@ -92,7 +94,7 @@ export function WidgetShell({ panelId }: { panelId: string }) {
           type="button"
           className="is-danger"
           title={t('删掉这个组件')}
-          onClick={() => void api.panel.close(panelId)}
+          onClick={() => void closePanel(panelId, panel.title)}
         >
           {isCard ? <WidgetIcon action="close" /> : '✕'}
         </button>
@@ -102,6 +104,10 @@ export function WidgetShell({ panelId }: { panelId: string }) {
         {isCard ? <DesktopSurface panel={panel} /> : <PanelSurface panel={panel} hostKey={`widget:${panelId}`} />}
       </div>
       {isCard && <DesktopCreate panelId={panel.id} initial={panel.kind === 'chat'} />}
+      {/* 挂件窗里点出来的外链也一样会失败 —— 提示就落在这一扇挂着的小窗里 */}
+      <ExternalLinkNotice />
+      {/* 关面板没关成（归档 / 回存写盘失败）：说清原因，别让用户以为软件卡了 */}
+      <PanelCloseNotice />
     </div>
   );
 }

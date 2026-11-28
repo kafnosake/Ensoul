@@ -23,6 +23,12 @@ function DesktopBody({ panel }: { panel: Panel }) {
     <FitBox>{panelType(panel.kind)?.body({
       panel,
       setText: (text) => void api.panel.patch(panel.id, { spec: { ...panel.spec, text } }),
+      /*
+       * 桌面组件的便签失焦保存走这条：只报节点路径 + 文本 + 开始编辑时的原文，
+       * 真配置由主进程现取现合并 —— 这份 `panel.spec` 是上一次广播的快照，
+       * 拿它整份回写会盖掉这中间别处对同面板的改动（建议 20261126-0141）。
+       */
+      patchNote: (path, value, baseline) => api.panel.patchNote(panel.id, path, value, baseline),
     })}</FitBox>
   </div>;
 }

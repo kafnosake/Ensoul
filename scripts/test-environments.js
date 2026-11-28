@@ -22,13 +22,13 @@ test('各工作区共用解释器，登记更新保留当前激活项', t => {
   const { root, api } = fixture(t);
   const a = path.join(root, 'a'), b = path.join(root, 'b');
   legacy(a, { pythons: [{ id: 'system', name: '系统', path: 'python' }], activePythonId: 'system' });
-  api.registerPythonEnvironment({ id: 'semantic', name: '语义搜索 Python', path: 'global/python', version: 'Python 3.10' }, a);
-  api.registerPythonEnvironment({ id: 'semantic', name: '语义搜索 Python', path: 'global/python', version: 'Python 3.12' }, b);
+  api.registerPythonEnvironment({ id: 'shared', name: '共享 Python', path: 'global/python', version: 'Python 3.10' }, a);
+  api.registerPythonEnvironment({ id: 'shared', name: '共享 Python', path: 'global/python', version: 'Python 3.12' }, b);
   const config = api.readEnvironmentConfig(b);
   assert.equal(config.pythons.length, 2);
   assert.equal(config.activePythonId, 'system');
   assert.equal(config.pythons[1].version, 'Python 3.12');
-  assert.equal(api.environmentDirectory('semantic-search'), path.join(root, 'env/semantic-search'));
+  assert.equal(api.environmentDirectory('shared'), path.join(root, 'env/shared'));
 });
 test('旧配置只迁移一次，删除后不会从旧工作区重新出现', t => {
   const { root, api } = fixture(t);

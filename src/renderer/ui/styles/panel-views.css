@@ -43,14 +43,6 @@
   border-right: none;
 }
 
-.body-web {
-  flex: 1;
-  min-height: 240px;
-  border: 1px solid var(--line-soft);
-  border-radius: var(--r-md);
-  background: #fff;
-}
-
 /* ---------------------------------------------------------------- 文件树
    照主流编辑器的做法：固定缩进步进 + 单色描边图标，层级只靠缩进和字色明暗。
    不画引导竖线、不给扩展名上色、不加粗、不显示文件大小（大小在 title 里）。
@@ -76,6 +68,23 @@
   align-items: baseline;
   gap: 6px;
   min-width: 0;
+}
+
+.ft-refresh {
+  flex: none;
+  align-self: center;
+  margin-left: auto;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  justify-content: center;
+  color: var(--dim);
+  background: transparent;
+  border-color: transparent;
+}
+
+.ft-refresh:disabled {
+  opacity: .5;
 }
 
 .ft-roottag {
@@ -128,22 +137,74 @@
   padding: 8px 10px;
 }
 
+/* 过滤结果的旁注：说清「扫全了没有」—— 零结果和扫不完不是一回事，不能合成一句 */
+.ft-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--faint);
+}
+
+.ft-note-main {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+/* 小按钮：只在这一处用，尺寸照着过滤框那一档来 */
+.ft-chip {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: var(--r-sm);
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  cursor: default;
+  transition: background var(--ease), color var(--ease);
+}
+
+.ft-chip:hover {
+  background: var(--tint-b);
+  color: var(--text);
+}
+
 .ft-row {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: calc(100% - 6px);
   height: 26px;
-  padding-right: 8px;
+  padding: 0 8px;
   margin: 0 3px;
+  border: 0;
   border-radius: 5px;
+  background: transparent;
   color: var(--text-2);
   cursor: default;
+  text-align: start;
   white-space: nowrap;
   transition: background var(--ease), color var(--ease);
 }
 
 .ft-row:hover {
   background: var(--tint-b);
+}
+
+.ft-row:active {
+  transform: none;
+}
+
+.ft-row:focus-visible {
+  outline: 2px solid var(--accent-fg);
+  outline-offset: -2px;
 }
 
 .ft-row.is-dir {
@@ -154,6 +215,18 @@
 .ft-row.is-on {
   background: var(--tint-c);
   color: var(--text);
+}
+
+/* 停用：上一个关键词留下的行（还画在屏上防闪烁，但不许点、不许聚焦）。
+   灰下去就一眼看得出"这一批不算数了"，别让它看起来还能按。 */
+.ft-row.is-stale {
+  color: var(--faint);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ft-row.is-stale:hover {
+  background: none;
 }
 
 .ft-caret {
@@ -204,4 +277,34 @@
   text-overflow: ellipsis;
   font-size: 10.5px;
   color: var(--faint);
+}
+
+/* 快捷打开用同一批搜索行，文件名和上级目录各占一行。 */
+.file-tree.is-quick .ft-filter {
+  height: 33px;
+  font-size: 12.5px;
+}
+
+.file-tree.is-quick .ft-row[role="option"] {
+  height: 39px;
+  gap: 8px;
+}
+
+.ft-quick-label {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.ft-quick-label .ft-up {
+  max-width: none;
+}
+
+.ft-quick-error {
+  font-size: 11.5px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
 }

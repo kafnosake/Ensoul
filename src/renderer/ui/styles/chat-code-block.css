@@ -1,0 +1,70 @@
+.md-code-block {
+  position: relative;
+  max-width: 100%;
+  min-width: 0;
+  margin: 12px 0;
+  padding-top: 32px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-md);
+  background: var(--bg-soft);
+}
+
+.md-code-tools {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line-soft);
+  user-select: none;
+}
+
+.md-code-language {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-code);
+  font-size: 11px;
+  color: var(--dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-code-language::before {
+  content: attr(data-language);
+}
+
+.md-code-copy {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  padding: 2px 5px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.md-code-copy::after {
+  content: attr(data-label);
+}
+
+.md-code-copy[data-status='copied'] {
+  color: var(--ok);
+}
+
+.md-code-copy[data-status='failed'] {
+  color: var(--danger);
+}
+
+.md-code-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.md-code-block .md-pre {
+  margin: 0;
+  border: 0;
+  background: transparent;
+}

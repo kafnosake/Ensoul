@@ -1,17 +1,12 @@
 /**
  * image-tools —— 给模型真正**动手改图**的能力。
  *
- * 为什么要有这一个插件：历史里这条链路全靠现写脚本 —— 裁一张方图、抠一次底色、
- * 拼一次图集，每次都要模型自己从零写一份 node 脚本（本机没装 ImageMagick），
- * 踩完 GBK 控制台、紫边、图集索引一堆坑才拿到结果。那些脚本每次都是同一件事，
- * 该有一个工具直接干。
- *
  * 两条实现路径，一条语义：
- *   主力 → sharp（本机 devDependency，格式全、质量高）
- *   兜底 → 自带的纯 node PNG 编解码（别人 clone 没装依赖时，PNG 的裁/缩/抠照样能干）
+ *   主力为 sharp，支持多种图像格式。
+ *   sharp 不可用时用自带的 PNG 编解码器处理支持的 PNG 图像。
  * 走哪条不影响工具的参数和回执，模型不用知道底下换了谁。
  *
- * 所有工具都写文件、不改原图：源永远是只读的，产物落成新路径。
+ * 测量工具只读原图；图像编辑的产物落成新路径。
  */
 
 const fs = require("fs");
@@ -41,6 +36,31 @@ function extOf(p) {
 
 function isImg(p) {
   return EXTS.includes(extOf(p));
+}
+
+function maskLineEdges(img, axis, line, label) {
+  let hasForeground = false;
+  let hasBackground = false;
+  for (let i = 3; i < img.data.length; i += 4) {
+    if (img.data[i] >= 128) hasForeground = true;
+    else hasBackground = true;
+    if (hasForeground && hasBackground) break;
+  }
+  if (!hasForeground) throw new Error(label + t("遮罩没有前景像素。"));
+  if (!hasBackground) throw new Error(label + t("遮罩缺少透明背景。"));
+  const row = axis === "row";
+  const length = row ? img.w : img.h;
+  let offset = (row ? line * img.w : line) * 4 + 3;
+  const stride = row ? 4 : img.w * 4;
+  let first = -1;
+  let last = -1;
+  for (let pos = 0; pos < length; pos++, offset += stride) {
+    if (img.data[offset] < 128) continue;
+    if (first < 0) first = pos;
+    last = pos;
+  }
+  if (first < 0) throw new Error(label + t("遮罩在这条扫描线上没有前景像素。"));
+  return { first, last };
 }
 
 function rgb2hex(r, g, b) {
@@ -218,6 +238,7 @@ function dist2(r, g, b, c) {
 
 module.exports = {
   name: "image-tools",
+  toolKit: { key: "plugin.image-tools", type: t("创作"), label: t("图像测量与处理") },
   description: t("给模型真正动手改图的能力：读信息、裁切、缩放、抠底、去边、拼图集（本机没有 ImageMagick 也能干）"),
 
   setup(api) {
@@ -252,6 +273,38 @@ module.exports = {
       if (!abs) throw new Error("输出路径 out 没给。");
       if (!isImg(abs)) throw new Error("输出认这些扩展名：" + EXTS.join(" ") + "（当前是 " + (extOf(abs) || "无") + "）。");
       return abs;
+    };
+
+    /**
+     * ── 这张图是谁做出来的：留个底 ────────────────────────────────
+     *
+     * 界面要能区分「ComfyUI 跑出来的作品」和「我用工具加工出来的图」
+     * （截图、裁切、抠底这些根本没有提示词，不该给"保存为风格卡片"）。
+     *
+     * 判据必须落在**磁盘上的记录**，不能靠文件名猜：ComfyUI 那边有一份
+     * `comfyui-image-meta.json`（键是纯文件名），这里就写一份 `image-tools-made.json`，
+     * 键是同一个口径（纯文件名），值是 `{ tool, from, at }`。
+     * 两边都不认识的文件 = 用户自己发的截图 / 别处来的图，界面上按"没有出图记录"处理。
+     *
+     * 为什么不塞进 comfyui 那份档案：那是 comfyui 插件的私有状态，
+     * 两个插件各写一份同一个文件迟早互相覆盖。
+     */
+    const madeFile = () => api.dataPath(".ensoul/state/image-tools-made.json");
+    let made = {};
+    try {
+      const f = madeFile();
+      if (fs.existsSync(f)) made = JSON.parse(fs.readFileSync(f, "utf8")) || {};
+    } catch { made = {}; }
+    const noteMade = (abs, tool, from) => {
+      try {
+        const key = path.basename(abs);
+        made[key] = { tool, from: from ? path.basename(from) : "", at: Date.now() };
+        const f = madeFile();
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, JSON.stringify(made, null, 2), "utf8");
+      } catch (e) {
+        api.log("[image-tools] 记不下来源（不影响文件本身）：" + ((e && e.message) || e));
+      }
     };
 
     // ── 1. 看图信息 ──────────────────────────────────────────
@@ -292,6 +345,49 @@ module.exports = {
     function pngEscapeSize(abs) {
       try { return Math.round(fs.statSync(abs).size / 1024) + " KB"; } catch (e) { return ""; }
     }
+
+    api.addTool(
+      {
+        name: "image_measure_mask_line",
+        kits: ["art"],
+        level: "read",
+        description: t("比较同一机位、比例、裁剪和画布的两张透明 PNG 部件遮罩。测给定行或列上 alpha ≥ 128 的首末前景像素（含端点），差值为参考减当前；正值向右或向下。毫米换算需要该方向已知的正交比例。"),
+        parameters: {
+          type: "object",
+          properties: {
+            reference: { type: "string", description: t("参考透明遮罩 PNG 路径") },
+            current: { type: "string", description: t("当前透明遮罩 PNG 路径") },
+            axis: { type: "string", enum: ["row", "column"], description: t("row 固定 y 并量 x；column 固定 x 并量 y") },
+            line: { type: "integer", minimum: 0, description: t("从左上角按 0 起算的行或列坐标") },
+            pixels_per_mm: { type: "number", exclusiveMinimum: 0, description: t("可选，测量方向每毫米对应的像素数") },
+          },
+          required: ["reference", "current", "axis", "line"],
+        },
+      },
+      async (args = {}) => {
+        try {
+          const { axis, line, pixels_per_mm: scale } = args;
+          if (axis !== "row" && axis !== "column") throw new Error(t("axis 必须是 row 或 column。"));
+          if (!Number.isInteger(line) || line < 0) throw new Error(t("line 必须是非负整数。"));
+          if (scale !== undefined && (!Number.isFinite(scale) || scale <= 0)) throw new Error(t("pixels_per_mm 必须是大于零的有限数值。"));
+          if (extOf(args.reference) !== ".png" || extOf(args.current) !== ".png") throw new Error(t("请提供两张透明 PNG 遮罩。"));
+          const [ref, cur] = await Promise.all([readIn(args.reference), readIn(args.current)]);
+          if (ref.img.w !== cur.img.w || ref.img.h !== cur.img.h) throw new Error(t("遮罩画布尺寸不同，请使用同一机位、比例和裁剪。"));
+          if (line >= (axis === "row" ? ref.img.h : ref.img.w)) throw new Error(t("扫描线超出画布。"));
+          const reference = maskLineEdges(ref.img, axis, line, t("参考"));
+          const current = maskLineEdges(cur.img, axis, line, t("当前"));
+          const delta_px = { first: reference.first - current.first, last: reference.last - current.last };
+          const result = { axis, line, reference, current, delta_px };
+          if (scale !== undefined) {
+            result.pixels_per_mm = scale;
+            result.delta_mm = { first: delta_px.first / scale, last: delta_px.last / scale };
+          }
+          return JSON.stringify(result);
+        } catch (e) {
+          return JSON.stringify({ error: e.message || String(e) });
+        }
+      },
+    );
 
     // ── 2. 裁切 ────────────────────────────────────────────
     api.addTool(
@@ -351,6 +447,7 @@ module.exports = {
             data = resample(win, cw, ch, ow, oh);
           }
           const w2 = await saveRGBA(dst, ow, oh, data);
+          noteMade(dst, "image_crop", args && args.path);
           return t("裁好了：") + rel(dst) + "（" + ow + " x " + oh + "）" + NL
             + t("（源图") + " " + img.w + " x " + img.h + t("，窗口从 (") + x + "," + y + t(") 起取 ") + cw + " x " + ch + t("）") + w2.note;
         } catch (e) {
@@ -395,6 +492,7 @@ module.exports = {
           if (dw === img.w && dh === img.h) return t("尺寸没变，没写文件 —— 要给个不一样的尺寸。");
           const data = resample(img.data, img.w, img.h, dw, dh);
           const note = await saveRGBA(dst, dw, dh, data);
+          noteMade(dst, "image_resize", args && args.path);
           return t("缩好了：") + rel(dst) + "  " + img.w + " x " + img.h + " → " + dw + " x " + dh + w2note(note);
         } catch (e) {
           return t("缩放失败：") + (e && e.message ? e.message : e);
@@ -443,6 +541,7 @@ module.exports = {
               + t("多半是底色填满了整张（或者主体本身就是这个颜色）—— 看一眼 image_info 的四角底色，或者换一张主体与底色分得开的图。")
           }
           await saveRGBA(dst, img.w, img.h, r.data);
+          noteMade(dst, "image_cutout", args && args.path);
           const pct = Math.round((r.kept / (img.w * img.h)) * 1000) / 10;
           return [
             t("抠好了：") + rel(dst) + "（" + img.w + " x " + img.h + t("，真正的透明 PNG）"),
@@ -488,6 +587,7 @@ module.exports = {
           if (!box) return t("整张都是一个颜色，没有可留下的主体 —— 没法去边。");
           const data = crop(img.data, img.w, img.h, box.x, box.y, box.w, box.h);
           await saveRGBA(dst, box.w, box.h, data);
+          noteMade(dst, "image_trim", args && args.path);
           return t("去好边了：") + rel(dst) + "（" + box.w + " x " + box.h + t("；原来 ") + img.w + " x " + img.h + t("，裁掉了 ")
             + (img.w * img.h - box.w * box.h) + t(" 个像素的边）");
         } catch (e) {
@@ -569,6 +669,7 @@ module.exports = {
             frames.push({ name: path.basename(it.name), source: it.name, x: ox, y: oy, w: w2, h: h2 });
           }
           await saveRGBA(dst, SW, SH, sheet);
+          noteMade(dst, "image_sheet", "");
           const idxAbs = args && args.index ? resolveIO(args.index) : dst.replace(/\.png$/i, "") + ".json";
           const doc = { sheet: rel(dst), size: { w: SW, h: SH }, columns: cols, rows: rows, cell: { w: cw, h: chh }, padding: pad, frames: frames };
           fs.mkdirSync(path.dirname(idxAbs), { recursive: true });
@@ -637,6 +738,7 @@ module.exports = {
           const outData = Buffer.from(r.data);
           for (let p = 0; p < img.w * img.h; p++) outData[p * 4 + 3] = alpha[p];
           await saveRGBA(dst, img.w, img.h, outData);
+          noteMade(dst, "image_chroma_key", args && args.path);
           const kept = Math.round((1 - r.keyed / (img.w * img.h)) * 1000) / 10;
           const lines = [
             t("抠像完成：") + rel(dst) + "（" + img.w + " x " + img.h + t("，真正的透明 PNG）"),
@@ -696,6 +798,7 @@ module.exports = {
           const outData = Buffer.from(img.data);
           for (let p = 0; p < total; p++) outData[p * 4 + 3] = alpha[p];
           await saveRGBA(dst, img.w, img.h, outData);
+          noteMade(dst, "image_flood_cutout", args && args.path);
           const kept = Math.round(((total - r.keyed) / total) * 1000) / 10;
           const lines = [
             t("抠图完成：") + rel(dst) + "（" + img.w + " x " + img.h + t("，透明 PNG）"),
@@ -744,6 +847,7 @@ module.exports = {
             }
           }
           await saveRGBA(dst, img.w, img.h, data);
+          noteMade(dst, "image_outline", args && args.path);
           return t("描边完成：") + rel(dst) + "（" + img.w + " x " + img.h + t("，描边 ") + radius + t(" 像素）");
         } catch (e) {
           return t("描边失败：") + (e && e.message ? e.message : e);

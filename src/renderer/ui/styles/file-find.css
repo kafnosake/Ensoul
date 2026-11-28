@@ -1,0 +1,68 @@
+.file-find-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 4px 5px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.file-find-bar input.file-find-input {
+  flex: 1 1 11em;
+  box-sizing: border-box;
+  min-width: 3em;
+  height: 28px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.file-find-bar input.file-find-input:focus {
+  border-color: var(--focus-line);
+  outline: none;
+}
+
+.file-find-count {
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-find-count:not(:empty) {
+  margin-inline: 3px;
+}
+
+.file-find-bar button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-color: transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.file-find-bar button:not(:disabled):hover {
+  background: var(--card-2);
+  color: var(--text);
+}
+
+.file-find-bar button:focus-visible {
+  outline: 2px solid var(--focus-line);
+  outline-offset: -2px;
+}

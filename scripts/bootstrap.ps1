@@ -37,19 +37,7 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $proxy = $env:HTTPS_PROXY
     if (-not $proxy) { $proxy = $env:HTTP_PROXY }
-    if (-not $proxy) {
-      $commonPorts = @(7890, 7897, 10809, 10808)
-      foreach ($p in $commonPorts) {
-        $socket = New-Object Net.Sockets.TcpClient
-        try {
-          $connection = $socket.BeginConnect('127.0.0.1', $p, $null, $null)
-          if ($connection.AsyncWaitHandle.WaitOne(200) -and $socket.Connected) {
-            $proxy = "http://127.0.0.1:$p"
-            break
-          }
-        } catch { } finally { $socket.Close() }
-      }
-    }
+    if (-not $proxy) { $proxy = $env:ALL_PROXY }
     $webOptions = @{ UseBasicParsing = $true; TimeoutSec = 180 }
     if ($proxy) { $webOptions.Proxy = $proxy; $env:HTTPS_PROXY = $proxy; $env:HTTP_PROXY = $proxy }
     $base = 'https://nodejs.org/download/release/latest-v22.x'

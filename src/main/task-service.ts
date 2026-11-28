@@ -70,9 +70,11 @@ export class TaskService implements TaskApi {
     const journal = this.journal();
     const existing = journal.records.find((task) => task.originPanelId === context.panelId && task.requestId === request.requestId);
     if (existing) {
-      if (existing.panelId !== request.panelId || existing.text !== request.text || existing.correlationId !== request.correlationId) {
+      if (existing.text !== request.text || existing.correlationId !== request.correlationId ||
+          (!existing.correlationId && existing.panelId !== request.panelId)) {
         return { ok: false, error: 'requestId 已用于另一份任务，请查询原任务' };
       }
+      // 重试沿用原承办面板。运行记录、队列和回执都按同一个任务编号查找。
       if (existing.status === 'queued') this.enqueue(journal, existing);
       const saved = this.get(existing.id)!;
       return { ok: saved.status !== 'failed', task: saved, reused: true, error: saved.error };
@@ -131,10 +133,21 @@ export class TaskService implements TaskApi {
     const { journal, ctrl } = active;
     const task = journal.records.find((task) => task.id === id);
     const status = ctrl.signal.aborted || task?.status === 'cancelling' ? 'cancelled' : result.ok ? 'completed' : 'failed';
-    // 头尾都留：失败时的报错常出现在结果末尾，只留开头等于把诊断信息切掉。
-    this.commit(journal, journal.records.map((task) => task.id === id ? { ...task, status,
-      result: clipOutput(result.content || '', 8000), error: clipOutput(result.error || '', 2000), tokens: result.tokens, endedAt: Date.now(), updatedAt: Date.now() } : task));
-    this.active.delete(id);
+    const descendants = status === 'completed' ? new Set<string>() : this.family(journal, [id]);
+    descendants.delete(id);
+    const at = Date.now();
+    try {
+      this.commit(journal, journal.records.map((task) => {
+        if (task.id !== id) return descendants.has(task.id) ? this.markCancelled(task, at) : task;
+        // 头尾都留：失败时的报错常出现在结果末尾，只留开头等于把诊断信息切掉。
+        return { ...task, status, result: clipOutput(result.content || '', 8000),
+          error: clipOutput(result.error || '', 2000), tokens: result.tokens, endedAt: at, updatedAt: at };
+      }));
+      this.active.delete(id);
+      if (descendants.size) this.queue.remove([...descendants]);
+    } finally {
+      this.abortTasks(descendants);
+    }
   }
 
   private family(journal: Journal, roots: string[]): Set<string> {
@@ -149,16 +162,25 @@ export class TaskService implements TaskApi {
     return ids;
   }
 
+  private markCancelled(task: TaskRecord, at: number): TaskRecord {
+    if (!activeStatus(task)) return task;
+    return { ...task, status: this.active.has(task.id) ? 'cancelling' : 'cancelled', updatedAt: at };
+  }
+
+  private abortTasks(ids: Set<string>): void {
+    for (const id of ids) this.active.get(id)?.ctrl.abort(new Error('任务已取消'));
+  }
+
   private cancelTree(journal: Journal, roots: string[]): void {
     const ids = this.family(journal, roots);
+    const at = Date.now();
     try {
       if (journal.records.some((task) => ids.has(task.id) && activeStatus(task))) {
-        this.commit(journal, journal.records.map((task) => ids.has(task.id) && activeStatus(task)
-          ? { ...task, status: this.active.has(task.id) ? 'cancelling' : 'cancelled', updatedAt: Date.now() } : task));
+        this.commit(journal, journal.records.map((task) => ids.has(task.id) ? this.markCancelled(task, at) : task));
       }
       this.queue.remove([...ids]);
     } finally {
-      for (const id of ids) this.active.get(id)?.ctrl.abort(new Error('任务已取消'));
+      this.abortTasks(ids);
     }
   }
 
@@ -185,15 +207,30 @@ export class TaskService implements TaskApi {
     }
   }
 
-  delivered(correlationId: string, panelId: string, files: string[]): void {
+  delivered(id: string, panelId: string, files: string[]): void {
     const journal = this.journal();
-    const matching = journal.records.filter((task) => task.correlationId === correlationId && task.panelId === panelId);
-    if (!matching.length) return;
-    if (matching.some((task) => ['cancelled', 'cancelling', 'interrupted', 'failed'].includes(task.status))) throw new Error('任务已停止，不能提交交付');
+    const exact = journal.records.find((task) => task.id === id);
+    // 老调用方给令牌。当同一工位经历过返工时，只认该令牌最近的一次执行。
+    const source = exact || [...journal.records].reverse()
+      .find((task) => task.correlationId === id && task.panelId === panelId);
+    if (!source) return;
+    if (source.panelId !== panelId) throw new Error('交付任务与当前面板不匹配');
+    if (source.status !== 'running' && source.status !== 'completed') throw new Error('任务未执行或已停止，不能提交交付');
     const checked = files.map((file) => path.resolve(journal.root, file));
     if (!checked.length || checked.some((file) => !fs.existsSync(file) || !fs.statSync(file).isFile())) throw new Error('交付文件不完整或不存在');
-    this.commit(journal, journal.records.map((task) => task.correlationId === correlationId && !task.acceptance
-      ? { ...task, delivery: { files, at: Date.now() }, updatedAt: Date.now() } : task));
+
+    // 转派的交付沿当前执行的父链回到发起任务。
+    const recipients = new Set([source.id]);
+    let parentId = source.parentTaskId;
+    while (parentId && source.correlationId && !recipients.has(parentId)) {
+      const parent = journal.records.find((task) => task.id === parentId && task.correlationId === source.correlationId);
+      if (!parent) break;
+      recipients.add(parent.id);
+      parentId = parent.parentTaskId;
+    }
+    const at = Date.now();
+    this.commit(journal, journal.records.map((task) => recipients.has(task.id) && !task.acceptance
+      ? { ...task, delivery: { files, at }, updatedAt: at } : task));
   }
 
   accept(id: string, panelId: string, note = '') {

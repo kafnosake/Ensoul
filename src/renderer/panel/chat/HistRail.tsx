@@ -1,9 +1,13 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { Panel } from '../../../shared/types';
 import { SESSION_GUTTER, SESSION_W } from './constants';
 import { sendHistCmd, useHist, type HistEntry } from './useHist';
 import { zoomScale } from '../../ui/zoom-space';
+import { IconClose, IconSearch } from '../../ui/icons';
 import { t } from '../../core/i18n';
+import type { SchedItem } from './useSched';
+import { SchedCards } from './SchedCards';
+import { imeOwnsKey, isImeComposing } from './imeKeys';
 
 /**
  * 历史会话 —— 挂在**会话区左边界**上的一道原生小栏，跟右边缘那条便签刻度同一族。
@@ -19,9 +23,7 @@ import { t } from '../../core/i18n';
  * 显示开头那句）。==点一行 = 中间的会话跳过去==：插件把面板的 chat 换成那一段。
  * 这才是"回档"，跟"就地展开只读一份"是两回事。
  *
- * **行上只写标题** —— 时间、条数、来路徽章全撤了。用户没要这三样，它们挤在
- * 标题右边，把字推到离列缘一百多像素，看着"离会话区老远"（他点名过两回）。
- * 一版的来路插件还记着（去重要用），只是不再摆到脸上。
+ * 行内只显示标题，使文字靠近消息列。插件继续保留来源，用于去重。
  *
  * 几个动作都在「⋯」里（右键一行也出同一个菜单），走命令文件递回插件：
  * 重命名（就地输入）· 多选 · 删除。**排序不用菜单** —— 直接把那一行拖走就是了。
@@ -31,7 +33,7 @@ import { t } from '../../core/i18n';
  * 离列缘一道缝的地方，多长多短都一样。左对齐时字头永远在栏的最左边，
  * 那才是"离得远"。
  *
- * ── 宽度怎么决定（用户点名的规矩）────────────────────────────────────
+ * ── 栏宽计算 ─────────────────────────────────────────────────────────
  *   列左边的留白 ≥ 188px  → 一栏 176px
  *   留白在 120~188 之间   → ==先把字挤窄==（跟着缩到刚好塞得下）
  *   留白 < 120px          → ==整栏让位、直接隐藏==（会话列铺开优先）
@@ -58,21 +60,35 @@ function groupOf(ts: number): string {
   return t('更早');
 }
 
-/** 行上写什么：模型起的标题；还没起就退回挑第一次开口那句 */
-function label(e: HistEntry): string {
-  if (e.title) return e.title;
-  const head = e.msgs.find((m) => m.role === 'user') || e.msgs[0];
-  const text = head && typeof head.content === 'string' ? head.content : '';
-  return text.replace(/\s+/g, ' ').slice(0, 60) || t('（没有正文）');
+function openingText(e: HistEntry): string {
+  const head = e.msgs.find(m => m.role === 'user') ?? e.msgs[0];
+  return (head?.content ?? '').replace(/\s+/g, ' ');
 }
 
-export function HistRail({ panel }: { panel: Panel }) {
+/** 行上写什么：模型起的标题；还没起就退回挑第一次开口那句 */
+function label(e: HistEntry): string {
+  return e.title || openingText(e).slice(0, 60) || t('（没有正文）');
+}
+
+export function HistRail({ panel, showHist = true, scheds = [] }: { panel: Panel; showHist?: boolean; scheds?: SchedItem[] }) {
   const entries = useHist(panel.id);
   /** 这一栏能给多宽（量出来的），null = 还没量到 */
   const [room, setRoom] = useState<number | null>(null);
   /** 正在就地改名的那一行 */
   const [editing, setEditing] = useState('');
   const [draft, setDraft] = useState('');
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [commandError, setCommandError] = useState('');
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterText, setFilterText] = useState('');
+  const [filterQuery, setFilterQuery] = useState('');
+  const [filterKey, setFilterKey] = useState('');
+  const filterListId = useId();
+  const filterButton = useRef<HTMLButtonElement>(null);
+  const filterActive = useRef<HTMLButtonElement>(null);
+  const filterComposing = useRef(false);
+  const filterImeEnded = useRef(0);
+  const filterRequest = useRef<symbol | null>(null);
   /** 多选：挑中的 key */
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [multi, setMulti] = useState(false);
@@ -85,8 +101,28 @@ export function HistRail({ panel }: { panel: Panel }) {
   /** 本栏根节点 —— 量缩放倍率要从这里上溯（见 ui/zoom-space.ts） */
   const root = useRef<HTMLDivElement | null>(null);
 
+  /**
+   * 重命名那只编辑框的四只开关（判据正文见 imeKeys.ts）：
+   *   · `composingRef` —— 正在输入法组合（敲拼音、挑候选字）；
+   *   · `imeEndedRef` —— 组合刚结束的时刻。Chromium 在 Windows 上会把 compositionend
+   *     排在「确认候选」那次 keydown **之前**，只看 isComposing 会把确认当成提交；
+   *   · `settledRef` —— 这一轮编辑已经结算过（提交 / 取消）。一次回车之后紧跟的失焦
+   *     不许再提交第二遍；
+   *   · `pendingBlurRef` —— 组合期间就失焦的那一次：先不结算，等 compositionend
+   *     拿到完整标题再走正常提交。半个词、半句拼音一个字都不落盘。
+   */
+  const composingRef = useRef(false);
+  const imeEndedRef = useRef(0);
+  const settledRef = useRef(false);
+  const pendingBlurRef = useRef<string | null>(null);
+  const renameAttempt = useRef(0);
+
   useEffect(() => {
+    renameAttempt.current += 1;
     setEditing('');
+    setSavingTitle(false);
+    setCommandError('');
+    closeFilter(false);
     setPicked(new Set());
     setMulti(false);
     setMenu(null);
@@ -137,14 +173,101 @@ export function HistRail({ panel }: { panel: Panel }) {
   /** 新的在最上面（跟读文章一个方向：越往下越旧）；手动拖过之后以 ord 为准 */
   const list = [...entries].sort((a, b) => b.ord - a.ord || b.to - a.to);
 
-  /** 宽度：留白够就 176，挤得动就跟着缩（量不到时先按 176 画） */
+  /**
+   * 宽度：留白够就 176，挤得动就跟着缩（量不到时先按 176 画）。
+   * 不设下限 —— 这一栏是绝对定位在留白里的，宽度超过留白就会盖住消息列，
+   * 那比"窄"糟糕得多。窄就窄着画：卡片自己换行，字还是看得见的。
+   */
   const width = room == null ? RAIL_W : Math.min(RAIL_W, room);
   /**
    * 留白不够就**让位**（会话列铺开优先）。但元素本身还得在 —— 它是量宽度的
    * 那只耳朵：真把它从树上摘掉，ResizeObserver 就断了，窗口再拉大也回不来。
    * 所以是 display:none，不是不渲染。
+   *
+   * **例外：这条会话挂着定时任务时不让位。** 让位的意思是"会话列优先"，可那几张
+   * 任务卡一旦被藏起来，用户就再也看不到"这个会话有活儿在自动跑"—— 那是他自己的
+   * 东西，不该因为面板窄了两个像素就消失。窄就窄着画（卡片跟着栏宽缩）。
    */
-  const hidden = room != null && room < RAIL_MIN;
+  const hidden = room != null && room < RAIL_MIN && !scheds.length;
+
+  const sendCommand = async (cmd: Parameters<typeof sendHistCmd>[1]) => {
+    setCommandError('');
+    try {
+      await sendHistCmd(panel.id, cmd);
+      return true;
+    } catch (error) {
+      setCommandError(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  };
+
+  const canFilter = showHist && (room == null || room >= RAIL_MIN);
+  const filtering = canFilter && filterOpen;
+  const terms = filtering && filterQuery.trim() ? filterQuery.trim().toLocaleLowerCase().split(/\s+/) : [];
+  const matches = terms.length ? list.filter(entry => {
+    const text = (entry.title + ' ' + openingText(entry).slice(0, 160)).toLocaleLowerCase();
+    return terms.every(term => text.includes(term));
+  }) : list;
+  const filterIndex = filtering ? Math.max(0, matches.findIndex(entry => entry.key === filterKey)) : 0;
+  const activeMatch = filtering ? matches[filterIndex] : undefined;
+  const matchId = (index: number) => filterListId + '-' + index;
+
+  useEffect(() => {
+    if (filterOpen && !filtering) closeFilter(false);
+  }, [filterOpen, filtering]);
+
+  useLayoutEffect(() => {
+    if (filtering) filterActive.current?.scrollIntoView({ block: 'nearest' });
+  }, [filtering, activeMatch?.key]);
+
+  function closeFilter(restoreFocus = true) {
+    setFilterOpen(false);
+    setFilterText('');
+    setFilterQuery('');
+    setFilterKey('');
+    filterComposing.current = false;
+    filterImeEnded.current = 0;
+    filterRequest.current = null;
+    if (restoreFocus) filterButton.current?.focus({ preventScroll: true });
+  }
+
+  function updateFilter(value: string) {
+    setFilterQuery(value);
+    setFilterKey('');
+  }
+
+  function pickFiltered(entry: HistEntry) {
+    if (filterComposing.current || filterRequest.current) return;
+    if (entry.isCurrent) {
+      closeFilter();
+      return;
+    }
+    const request = Symbol();
+    filterRequest.current = request;
+    void sendCommand({ kind: 'jump', key: entry.key }).then(ok => {
+      if (filterRequest.current !== request) return;
+      filterRequest.current = null;
+      if (ok) closeFilter();
+    });
+  }
+
+  function onFilterKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    const { key } = event;
+    if (filterComposing.current || imeOwnsKey(event, filterImeEnded.current)) {
+      if (!filterComposing.current && !isImeComposing(event)) filterImeEnded.current = 0;
+      if (key === 'Enter' || key === 'Escape') event.stopPropagation();
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (key === 'Escape') closeFilter();
+    else if (key === 'Enter' && activeMatch) pickFiltered(activeMatch);
+    else if ((key === 'ArrowUp' || key === 'ArrowDown') && activeMatch) {
+      const next = Math.max(0, Math.min(matches.length - 1, filterIndex + (key === 'ArrowUp' ? -1 : 1)));
+      setFilterKey(matches[next].key);
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
 
   /** 拖完把新次序递回去 —— 从**上到下**给 key，插件那边按它定名次 */
   const drop = (targetKey: string) => {
@@ -155,27 +278,66 @@ export function HistRail({ panel }: { panel: Panel }) {
     if (from < 0 || to < 0) return setDrag('');
     keys.splice(to, 0, ...keys.splice(from, 1));
     setDrag('');
-    void sendHistCmd(panel.id, { kind: 'reorder', keys });
+    void sendCommand({ kind: 'reorder', keys });
   };
 
-  const commitRename = (e: HistEntry) => {
-    const t = draft.trim();
-    setEditing('');
-    if (t && t !== e.title) void sendHistCmd(panel.id, { kind: 'rename', key: e.key, title: t });
+  /** 开一轮编辑：四只开关复位（上次那次编辑的结算痕迹不许漏到这一次） */
+  const beginRename = (e: HistEntry) => {
+    renameAttempt.current += 1;
+    setSavingTitle(false);
+    setCommandError('');
+    settledRef.current = false;
+    pendingBlurRef.current = null;
+    composingRef.current = false;
+    imeEndedRef.current = 0;
+    setDraft(e.title || label(e));
+    setEditing(e.key);
+  };
+
+  /**
+   * 重命名结算 —— **只认这一轮的第一下**（提交 或 取消）。
+   *
+   * 为什么要有这道门：回车提交会 setEditing('') 把编辑框摘掉，摘掉那一下浏览器还会
+   * 派一次 blur；没有门的话同一次编辑被结算两遍。取消同理 —— 从前 Escape 只关框，
+   * 紧接着的 blur 又把草稿提交了，"按 Esc 取消"其实根本没取消。
+   *
+   * `title` 只在一种地方给：组合期间就失焦的那次，等 compositionend 拿输入框的**真值**
+   * （那时 draft 状态可能还差最后一拍）。
+   */
+  const finishRename = (e: HistEntry, how: 'commit' | 'cancel', title?: string) => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    pendingBlurRef.current = null;
+    const next = (title ?? draft).trim();
+    if (how === 'cancel' || !next || next === e.title) {
+      setEditing('');
+      return;
+    }
+    const attempt = ++renameAttempt.current;
+    setSavingTitle(true);
+    void sendCommand({ kind: 'rename', key: e.key, title: next }).then(ok => {
+      if (renameAttempt.current !== attempt) return;
+      setSavingTitle(false);
+      if (ok) setEditing('');
+      else settledRef.current = false;
+    });
   };
 
   const doRemove = (keys: string[]) => {
     if (!keys.length) return;
-    void sendHistCmd(panel.id, { kind: 'remove', keys });
-    setMulti(false);
-    setPicked(new Set());
+    void sendCommand({ kind: 'remove', keys }).then(ok => {
+      if (!ok) return;
+      setMulti(false);
+      setPicked(new Set());
+    });
   };
 
   let lastGroup = '';
 
   return (
     <div className={`hist-rail${hidden ? ' is-hidden' : ''}`} ref={box} style={{ width }}>
-      {multi && (
+      {commandError && <div role="alert" style={{ color: 'var(--warn)' }}>{t('操作失败:')} {commandError}</div>}
+      {!filtering && multi && (
         <div className="hist-multi">
           <span className="hist-multi-n">{t('已选')}{picked.size}</span>
           <button className="hist-multi-btn" title={t('全选')} onClick={() => setPicked(new Set(list.map((x) => x.key)))}>
@@ -196,10 +358,91 @@ export function HistRail({ panel }: { panel: Panel }) {
       )}
 
       <div className="hist-scroll">
-        {list.length === 0 && (
+        {canFilter && (list.length > 1 || filtering) && (
+          <div className={`hist-find${filtering ? ' is-open' : ''}`}>
+            {filtering && (
+              <input
+                className="hist-find-input"
+                type="search"
+                role="combobox"
+                aria-label={t('搜索历史会话')}
+                aria-autocomplete="list"
+                aria-expanded
+                aria-controls={filterListId}
+                aria-activedescendant={activeMatch ? matchId(filterIndex) : undefined}
+                placeholder={t('标题或开头')}
+                autoComplete="off"
+                spellCheck={false}
+                autoFocus
+                value={filterText}
+                onChange={event => {
+                  const value = event.currentTarget.value;
+                  setFilterText(value);
+                  if (!filterComposing.current) updateFilter(value);
+                }}
+                onCompositionStart={() => {
+                  filterComposing.current = true;
+                  filterImeEnded.current = 0;
+                }}
+                onCompositionEnd={event => {
+                  const value = event.currentTarget.value;
+                  filterComposing.current = false;
+                  filterImeEnded.current = Date.now();
+                  setFilterText(value);
+                  updateFilter(value);
+                }}
+                onKeyDown={onFilterKeyDown}
+              />
+            )}
+            <button
+              className="hist-find-toggle"
+              type="button"
+              ref={filterButton}
+              aria-label={t('搜索历史会话')}
+              title={filtering ? t('关闭') : t('搜索历史会话')}
+              aria-expanded={filtering}
+              aria-controls={filtering ? filterListId : undefined}
+              disabled={multi || Boolean(editing)}
+              onClick={() => {
+                if (filtering) closeFilter();
+                else {
+                  setMenu(null);
+                  setDrag('');
+                  setFilterOpen(true);
+                }
+              }}
+            >
+              {filtering ? <IconClose /> : <IconSearch />}
+            </button>
+          </div>
+        )}
+        {filtering && (
+          <>
+            <div id={filterListId} role="listbox" aria-label={t('搜索历史会话')}>
+              {matches.map((entry, index) => (
+                <button
+                  key={entry.key}
+                  id={matchId(index)}
+                  ref={index === filterIndex ? filterActive : undefined}
+                  className={`hist-row hist-result${entry.isCurrent ? ' is-current' : ''}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === filterIndex}
+                  tabIndex={-1}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={() => pickFiltered(entry)}
+                >
+                  <span className="hist-name" title={label(entry)}>{label(entry)}</span>
+                </button>
+              ))}
+            </div>
+            {!matches.length && <div className="hist-none" role="status">{t('没有匹配的历史会话')}</div>}
+          </>
+        )}
+        {!filtering && showHist && list.length === 0 && (
           <div className="hist-none">{t('还没有历史。')}</div>
         )}
-        {list.map((e) => {
+        {!filtering && showHist && list.map((e) => {
           const g = groupOf(e.to || e.from);
           const head = g !== lastGroup;
           lastGroup = g;
@@ -227,7 +470,7 @@ export function HistRail({ panel }: { panel: Panel }) {
                   if (editing === e.key) return;
                   if (e.isCurrent) return;
                   // 就是这一下：中间的会话跳过去（跳走之前插件会把当前这段收进历史）
-                  void sendHistCmd(panel.id, { kind: 'jump', key: e.key });
+                  void sendCommand({ kind: 'jump', key: e.key });
                 }}
                 onContextMenu={(ev) => {
                   ev.preventDefault();
@@ -243,12 +486,55 @@ export function HistRail({ panel }: { panel: Panel }) {
                     className="hist-rename"
                     autoFocus
                     value={draft}
+                    readOnly={savingTitle}
                     onChange={(ev) => setDraft(ev.target.value)}
-                    onBlur={() => commitRename(e)}
+                    onCompositionStart={() => {
+                      composingRef.current = true;
+                    }}
+                    onCompositionEnd={(ev) => {
+                      /*
+                       * 组合结束：先把这一刻记下来（同拍那次 Enter/Escape 还要靠它认），
+                       * 再拿输入框的真值补一次 draft —— 最后一拍可能还没跑到 onChange。
+                       * 组合期间失焦的那次，等的是这里：只有到这会儿才有**完整**的标题，
+                       * 半个词、半句拼音都不许落盘。
+                       */
+                      composingRef.current = false;
+                      imeEndedRef.current = Date.now();
+                      setDraft(ev.currentTarget.value);
+                      if (pendingBlurRef.current === e.key) {
+                        finishRename(e, 'commit', ev.currentTarget.value);
+                      }
+                    }}
+                    onBlur={(ev) => {
+                      // 组合中失焦：先挂着，等 compositionend 拿完整标题再提交（半成品不落盘）
+                      if (composingRef.current) {
+                        pendingBlurRef.current = e.key;
+                        return;
+                      }
+                      finishRename(e, 'commit', ev.currentTarget.value);
+                    }}
                     onClick={(ev) => ev.stopPropagation()}
                     onKeyDown={(ev) => {
-                      if (ev.key === 'Enter') commitRename(e);
-                      if (ev.key === 'Escape') setEditing('');
+                      /*
+                       * 输入法还占着这一下（正在选词，或者候选刚在同一拍里确认完）→
+                       * 整个让给 IME：不提交、不关框，也不吃掉按键。判据在 imeKeys.ts；
+                       * `composingRef` 是第三路保险：某些输入法组合期发的 keydown 既不带
+                       * isComposing 也不带 229，只靠事件标记会漏。
+                       */
+                      if (composingRef.current || imeOwnsKey(ev, imeEndedRef.current)) {
+                        // "同拍那一只"只吃一次：紧接着的第二下 Enter 就是用户真的要提交了
+                        if (!composingRef.current && !isImeComposing(ev)) imeEndedRef.current = 0;
+                        return;
+                      }
+                      if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        finishRename(e, 'commit', ev.currentTarget.value);
+                        return;
+                      }
+                      if (ev.key === 'Escape') {
+                        ev.preventDefault();
+                        finishRename(e, 'cancel');
+                      }
                     }}
                   />
                 ) : (
@@ -274,7 +560,10 @@ export function HistRail({ panel }: { panel: Panel }) {
         })}
       </div>
 
-      {menu && (
+      {/* 只把当前面板的定时任务放在会话历史下方，空列表不渲染。 */}
+      <SchedCards items={scheds} width={width} />
+
+      {!filtering && menu && (
         <div
           className="hist-menu"
           ref={root}
@@ -283,8 +572,7 @@ export function HistRail({ panel }: { panel: Panel }) {
         >
           <button
             onClick={() => {
-              setDraft(menu.e.title || label(menu.e));
-              setEditing(menu.e.key);
+              beginRename(menu.e);
               setMenu(null);
             }}
           >

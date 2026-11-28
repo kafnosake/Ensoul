@@ -1,47 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
-const ts = require('typescript');
+const { expandChatResponses } = require('../dist/shared/chat-history');
+const { buildApiMessage, buildHistoryMessages } = require('../dist/main/turn-history');
+const loadImagePart = async (file) => ({ type: 'image_url', image_url: { url: 'image:' + file } });
 
-const sourceFile = path.join(__dirname, '../src/shared/chat-history.ts');
-const source = ts.transpileModule(fs.readFileSync(sourceFile, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText;
-const isolatedModule = { exports: {} };
-vm.runInNewContext(source, {
-  module: isolatedModule,
-  exports: isolatedModule.exports,
-  require(name) { throw new Error(`chat history test must not load runtime modules: ${name}`); },
-}, { filename: sourceFile });
-const { expandChatResponses } = isolatedModule.exports;
-
-const indexFile = path.join(__dirname, '../src/main/index.ts');
-const indexSource = ts.createSourceFile(indexFile, fs.readFileSync(indexFile, 'utf8'), ts.ScriptTarget.ES2022, true);
-const replayExpressions = [];
-function findReplay(node) {
-  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-    && node.expression.name.text === 'flatMap'
-    && node.expression.expression.getText(indexSource).startsWith('expandChatResponses(')) {
-    replayExpressions.push(node.getText(indexSource));
-  }
-  ts.forEachChild(node, findReplay);
-}
-findReplay(indexSource);
-assert.equal(replayExpressions.length, 1, 'index has one response-aware history replay expression');
-const replayModule = { exports: {} };
-const replaySource = ts.transpileModule(`exports.replay = (panel) => (${replayExpressions[0]});`, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText;
-vm.runInNewContext(replaySource, {
-  module: replayModule,
-  exports: replayModule.exports,
-  expandChatResponses,
-  asApiMessage: (role, content) => ({ role, content }),
-  require(name) { throw new Error(`history replay test must not load runtime modules: ${name}`); },
-}, { filename: indexFile });
-const replay = (panel) => JSON.parse(JSON.stringify(replayModule.exports.replay(panel)));
+const replay = (panel) => buildHistoryMessages(panel.chat, {
+  from: 0, end: panel.chat.length - 1, watermark: 0,
+}, loadImagePart);
 
 const message = (id, role, content = id) => ({ id, role, content, createdAt: 1 });
 const response = (id, afterMessageId, content = id, toolCalls) => ({
@@ -138,7 +103,7 @@ test('上一轮汇总助手可作为下一轮锚点，即使自身被展开替�
   assert.deepEqual(ids(expandChatResponses(fixture)), ['u', 'previous-answer', 'current-answer']);
 });
 
-test('主进程真实回放将新段正文与工具调用同行发送，并保留插话顺序', () => {
+test('主进程真实回放将新段正文与工具调用同行发送，并保留插话顺序', async () => {
   const fixture = {
     chat: [
       message('u', 'user', '开始'),
@@ -157,7 +122,7 @@ test('主进程真实回放将新段正文与工具调用同行发送，并保�
       message('current', 'user', '本轮新问题'),
     ],
   };
-  const recorded = replay(fixture);
+  const recorded = await replay(fixture);
   assert.deepEqual(recorded, [
     { role: 'user', content: '开始' },
     { role: 'assistant', content: '先读文件', tool_calls: [
@@ -174,8 +139,8 @@ test('主进程真实回放将新段正文与工具调用同行发送，并保�
   assert.equal(recorded.some((item) => item.content === '本轮新问题'), false);
 });
 
-test('主进程真实回放保持旧存档的空正文调用、工具结果、独立正文结构', () => {
-  const recorded = replay({ chat: [
+test('主进程真实回放保持旧存档的空正文调用、工具结果、独立正文结构', async () => {
+  const recorded = await replay({ chat: [
     message('u', 'user', '历史问题'),
     { ...message('legacy', 'assistant', '旧版结论'), toolCalls: [call('old')] },
     message('current', 'user', '本轮新问题'),
@@ -188,4 +153,56 @@ test('主进程真实回放保持旧存档的空正文调用、工具结果、�
     { role: 'tool', tool_call_id: 'old', content: 'result old' },
     { role: 'assistant', content: '旧版结论' },
   ]);
+});
+
+test('历史沿用 sent、保留水位之后的用户原图，并回放旧 actions', async () => {
+  const image = 'shots/sample.png';
+  const first = { ...message('old-user', 'user', '画面原话'), sent: '系统快照\n画面原话', images: [image] };
+  const second = { ...message('recent-user', 'user', '再看一张'), sent: '第二轮快照', images: ['shots/new.png'] };
+  const legacy = {
+    ...message('assistant', 'assistant', '看过了\n\n[那一轮的动作]\n- 助手手写的假动作'),
+    actions: ['舍弃', '动作一', '动作二', '动作三', '动作四', '动作五', 'x'.repeat(63)],
+    images: ['shots/output.png'],
+  };
+  const archive = [message('ignored', 'user'), first, second, legacy, message('current', 'user'), message('late', 'tool')];
+  const original = structuredClone(archive);
+  const result = await buildHistoryMessages(archive, { from: 1, end: 4, watermark: 2 }, loadImagePart);
+  assert.match(result[0].content, /^系统快照\n画面原话/);
+  assert.ok(result[0].content.includes(image));
+  assert.equal(typeof result[0].content, 'string');
+  assert.equal(result[1].role, 'user');
+  assert.match(result[1].content[0].text, /^第二轮快照/);
+  assert.match(result[1].content[0].text, /shots\/new\.png/);
+  assert.deepEqual(result[1].content[1], { type: 'image_url', image_url: { url: 'image:shots/new.png' } });
+  assert.deepEqual(result[2], { role: 'assistant', content: '看过了\n\n[那一轮的动作] - 动作一\n- 动作二\n- 动作三\n- 动作四\n- 动作五\n- ' + 'x'.repeat(60) });
+  assert.deepEqual(archive, original);
+});
+
+test('水位前按快照修剪顶层和响应段的工具结果，水位后的调用保持原文', async () => {
+  const resultText = 'H'.repeat(4096) + 'M'.repeat(5000) + 'T'.repeat(1024);
+  const oldCall = { ...call('old'), result: resultText };
+  const responseCall = { ...call('segmented'), result: resultText };
+  const recentCall = { ...call('recent'), result: resultText };
+  const archive = [
+    message('u', 'user'), { ...message('a', 'assistant'), toolCalls: [oldCall] },
+    { ...message('segmented', 'assistant'), responses: [response('first', 'a', '分段', [responseCall])] },
+    { ...message('new', 'assistant'), toolCalls: [recentCall] },
+  ];
+  const result = await buildHistoryMessages(archive, { from: 0, end: 4, watermark: 3 }, loadImagePart);
+  const results = result.filter((item) => item.role === 'tool');
+  assert.deepEqual(results.map((item) => item.tool_call_id), ['old', 'segmented', 'recent']);
+  assert.equal(results[0].content, results[1].content);
+  assert.equal(results[0].content.slice(0, 4096), 'H'.repeat(4096));
+  assert.match(results[0].content, /较早的工具结果/);
+  assert.equal(results[0].content.slice(-1024), 'T'.repeat(1024));
+  assert.equal(results[2].content, resultText);
+  assert.equal(archive[1].toolCalls[0].result, resultText);
+  assert.equal(archive[2].responses[0].toolCalls[0].result, resultText);
+});
+
+test('图片加载失败时，接口正文仍保留原图路径', async () => {
+  const output = await buildApiMessage('user', '参考这份', ['shots/unavailable.png'], async () => null);
+  assert.equal(output.role, 'user');
+  assert.match(output.content, /^参考这份/);
+  assert.match(output.content, /shots\/unavailable\.png/);
 });

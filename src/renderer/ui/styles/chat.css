@@ -14,7 +14,11 @@
      （SESSION_GUTTER，跟 useSessionWidth 里的拖动上限是同一个数），
      所以列再宽也压不到刻度、两条边也永远落在留白里。
      面板窄的时候列跟着窄，不会横着溢出去。 */
-  --col-w: min(var(--chat-w, 760px), calc(100% - 44px));
+  /* --col-w-pin 只在**拖右栏宽度的过程中**存在（由 ui/col-pin.ts 写在 .chatdock 的行内样式上）。
+     拖动那一栏时面板跟着变宽变窄，而下面这条式子里的 calc(100% - 44px) 会连累整列 ——
+     屏幕上每一条消息都要重新折行一次，拖起来就是幻灯片。钉住之后拖动中只有那一栏在动；
+     松手撤钉、按最终宽度重排一次。平时没有这个变量，式子原样不变。 */
+  --col-w: var(--col-w-pin, min(var(--chat-w, 760px), calc(100% - 44px)));
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--line-soft);
@@ -52,6 +56,29 @@
 
 .dock-head:hover {
   color: var(--dim);
+}
+
+.dock-find-button {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--dim);
+  background: transparent;
+  cursor: pointer;
+}
+.dock-find-button:hover,
+.dock-find-button[aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--tint-c);
+}
+.dock-find-button:focus-visible,
+.msg[data-find-result]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .dock-caret {
@@ -308,27 +335,86 @@
   border-color: var(--accent);
 }
 
-/* 「回到底部」：翻上去读旧内容时才浮出来（详见 ChatDock 里 away 那段）。
-   挂在 .chatdock 上（它是 position:relative），所以不会被消息区的滚动裁掉。
-   落在输入框上方一点，不压发送按钮。 */
+/* 虚拟列表的占位块：视口上方 / 下方没挂载的那两截，用一个纯高度的空盒子顶住。
+   它是「滚动条长度 = 整段对话」的唯一依据 —— 没有它，只挂十几条就等于把整段对话
+   压缩成十几条那么长，滚动条会缩、滚到一半就到底。
+   三点纪律：不参与 flex 压缩（父级 .dock-log > * 已经 flex:none）、不吃内边距、
+   不给它任何背景或边框（它不该被看见）。 */
+.dock-spacer {
+  flex: none;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  pointer-events: none;
+}
+
+/* 「回到最新」：翻上去读旧内容时才浮出来（详见 ChatDock 里 away 那段）。
+
+   按消息列右边缘定位按钮，避免宽面板将按钮与正文拉开。
+   列右边缘为 50% + col/2，扣除 14px 内边距和按钮宽度后即为定位点。
+   侧栏的 --col-w 是 100%，自然得到 14px 的右边距。
+
+   挂在 .dock-main 上（它是 position:relative，且不含输入框），所以
+   ① 不会被消息区的滚动裁掉；② bottom 从消息区底边算起，不用猜输入框多高。 */
 .dock-jump {
   position: absolute;
-  right: 18px;
-  bottom: 96px;
+  right: calc(50% - var(--col-w) * 0.5 + 14px);
+  bottom: 14px;
   z-index: 8;
-  padding: 5px 12px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-hi, var(--line));
+  border-radius: 16px;
   background: var(--card);
-  color: var(--dim);
+  color: var(--fg);
+  font: inherit;
   font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
   box-shadow: 0 4px 14px rgb(0 0 0 / 28%);
+  /* 出来的时候从下面淡上来一点点 —— 滚动时突然多一块东西很扎眼 */
+  animation: dock-jump-in 0.16s ease-out;
+}
+
+.dock-jump svg {
+  width: 16px;
+  height: 16px;
+}
+
+.dock-jump.has-new,
+.dock-jump:hover {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .dock-jump:hover {
-  color: var(--text);
-  border-color: var(--accent);
+  background: var(--panel);
+}
+
+.dock-jump:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-jump { animation: none; }
+}
+
+@keyframes dock-jump-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* 压缩分界（见 ChatDock 的 compact 条目）：嵌在对话流里的一条安静横线。
@@ -496,9 +582,9 @@ body.is-resizing .dock-edge::before {
   font-size: 11.5px;
 }
 
-/* 梯度展示改良：模式定制与 Codex 极简风格 */
+/* 按模式调整工具调用行的显示。 */
 
-/* 1. Codex 极简模式 (compact) */
+/* 紧凑模式（compact） */
 .tool-row.is-compact > summary {
   padding: 2px 6px;
   gap: 6px;
@@ -580,6 +666,100 @@ body.is-resizing .dock-edge::before {
 }
 
 /* 3. 完全展开模式 (expanded) */
+/* 展开后的这一步要是读图，就把图摆出来。定宽容器 + 自带上限，别让一张巨图把对话拽成两张屏 */
+.tool-shot {
+  margin: 6px 0 2px;
+  display: flex;
+  justify-content: flex-start;
+}
+
+.tool-shot img {
+  max-width: 320px;
+  max-height: 240px;
+  border-radius: 8px;
+  border: 1px solid var(--line-hi);
+  background: var(--code-bg);
+  cursor: zoom-in;
+  object-fit: contain;
+}
+
+/* 读文件那一步：文件名 / 行数 / 路径 一行头，下面是真正的正文。
+   以前整份信封（`<path>` `<content>`）连标签一起塞进 <pre>，
+   展开只看到一堆原始文字 —— “它到底读了什么”反而看不清。 */
+.tool-read {
+  margin: 4px 0 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--code-bg);
+}
+
+.tool-read-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  background: rgba(127, 127, 127, 0.06);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+/* 文件名本身是个入口：点它在查看器里打开这个文件 */
+.tool-read-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  font-family: var(--font-code);
+  font-weight: 600;
+  color: var(--code-fg);
+  cursor: pointer;
+  flex: none;
+}
+
+.tool-read-name:hover {
+  color: var(--accent);
+}
+
+.tool-read-note {
+  color: var(--faint);
+  flex: none;
+}
+
+/* 完整路径：有位置就摆，窄了它自己缩 —— 文件名已经不重复了 */
+.tool-read-path {
+  color: var(--faint);
+  font-family: var(--font-code);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.tool-read-body {
+  margin: 0;
+  padding: 9px 12px;
+  max-height: 320px;
+  overflow: auto;
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--code-fg);
+  white-space: pre;
+  user-select: text;
+}
+
+.tool-read-foot {
+  padding: 4px 12px 6px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 11px;
+  color: var(--faint);
+}
+
 .tool-row.mode-expanded .tool-out {
   max-height: 420px;
 }
@@ -605,6 +785,23 @@ body.is-resizing .dock-edge::before {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 本步指向的确实是个文件（读写、看、改）：那串路径变成能点的。
+   按钮默认长相全部抹平，看着还是那行灰字，只是鼠标上去会变。 */
+.tool-target.is-link {
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: var(--dim);
+  cursor: pointer;
+  text-align: left;
+}
+
+.tool-target.is-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 .tool-time {
@@ -888,7 +1085,23 @@ body.is-resizing .dock-edge::before {
   border-radius: 8px;
 }
 
-.shot button {
+.shot-preview-trigger {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.shot-preview-trigger:focus-visible,
+.shot-remove:focus-visible,
+.draft-image-preview-bar button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.shot-remove {
   position: absolute;
   top: -5px;
   right: -5px;
@@ -902,6 +1115,48 @@ body.is-resizing .dock-edge::before {
   background: var(--danger);
   border-color: transparent;
   border-radius: 50%;
+}
+
+.draft-image-preview-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  background: var(--panel);
+}
+
+.draft-image-preview-bar button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.draft-image-preview-position {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.draft-image-preview-stage {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  padding: 8px;
+}
+
+.draft-image-preview-stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
 }
 
 /* ---------------------------------------------------------------- 会话账（用量与花费） */
@@ -1173,6 +1428,120 @@ body.is-resizing .dock-edge::before {
   color: var(--accent);
 }
 
+/* ── 无痕开关（incognito 图标）─────────────────────────
+ *
+ * 跟浏览器地址栏那枚同理：**图标本身就是状态**。
+ *   熄灭 = 正常留痕（默认，极淡，靠近才亮）；
+ *   点亮 = 无痕模式（紫底 + 呼吸光晕，全窗口唯一“内容不落盘”的信号，必须一眼看见）。
+ * 住在 ChatDock 的头栏左侧（「对话」标题与 ☰ 中间，见 panel/chat/PrivacyChip.tsx），
+ * 不带字：它管的是整个会话留不留痕，一枚图标 + title 就够了。
+ */
+.privacy-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 24px;
+  width: 24px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  /* 转动的虚环（is-busy::after）拿它当定位框 */
+  position: relative;
+  color: var(--dim);
+  /* 头栏本身就淡，这里不能再淡到看不见 —— 0.7 是“在场但不抢眼” */
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.privacy-chip:hover {
+  opacity: 1;
+  background: var(--card);
+  color: var(--text);
+}
+
+/* 开着（无痕模式）：靛紫图标 + 底色 + 呼吸光晕 —— 一眼看出这个会话不落盘。
+   颜色故意跟“完全权限”的强调色分开：两件事别混。 */
+.privacy-chip.is-on {
+  opacity: 1;
+  color: #a78bfa;
+  border-color: rgba(124, 58, 237, 0.55);
+  background: rgba(124, 58, 237, 0.16);
+  animation: privacy-breathe 2.4s ease-in-out infinite;
+}
+
+.privacy-chip.is-on:hover {
+  color: #c4b5fd;
+  background: rgba(124, 58, 237, 0.26);
+}
+
+/* 正在切（请求没回来）：**图标仍是旧态**（值只跟随已确认的回执），
+   只多加一圈转动的虚环和 0.65 的淡化 —— 不靠变亮变紫来"预告"，那是提前宣称。
+   呼吸光晕这时候停掉：一边转一边呼吸，看着像两件事同时在发生。 */
+.privacy-chip.is-busy {
+  cursor: progress;
+  opacity: 0.65;
+  animation: none;
+}
+
+.privacy-chip.is-busy::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  border-top-color: var(--dim);
+  border-right-color: var(--dim);
+  animation: privacy-spin 0.9s linear infinite;
+  pointer-events: none;
+}
+
+/* 上一次没切成（原因在 title 与读屏播报里）：只留一道红边，**不改模式色** ——
+   状态仍是那句「仍是哪个模式」说的那个，红边说的是"这一下没成"，两件事分开看。 */
+.privacy-chip.is-failed {
+  border-color: var(--danger, #e5645f);
+}
+
+/* 键盘/读屏聚焦：描边跟着**当前**模式走（无痕时才用紫，否则用常规焦点色）——
+   焦点状态与模式状态是两个维度，必须同时看得见。鼠标点击不触发（focus-visible）。 */
+.privacy-chip:focus-visible {
+  outline: 2px solid var(--focus-line);
+  outline-offset: 1px;
+}
+
+.privacy-chip.is-on:focus-visible {
+  outline-color: #a78bfa;
+}
+
+@keyframes privacy-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(124, 58, 237, 0); }
+  50% { box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.18); }
+}
+
+@keyframes privacy-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* 切换中 / 没切成的读屏播报（PrivacyChip 里那个 role="status"）。
+   跟 .chat-live 同一套「1px + clip」：视觉上完全看不见，但留在无障碍树里 ——
+   用 display:none / visibility:hidden 会把整块从树上摘掉，读屏一个字都念不出来。 */
+.privacy-live,
+.msg-copy-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 图标仅 26px，任何宽度都装得下 —— 不做窄屏隐藏（隐了就没法开启无痕） */
+
 /* 模式卡片：**一行四个小胶囊**。说明不占卡片、进 title（悬停看得到）——
    摆成两行带注释就成了一张大卡片，工具条上没那个地方。 */
 .mode-menu {
@@ -1203,6 +1572,11 @@ body.is-resizing .dock-edge::before {
 .msg-shots {
   display: flex;
   flex-wrap: wrap;
+  /* 每张图按**自己**的高度站好，不许被同一行里更高的那张拉齐。
+     flex 默认 align-items: stretch —— 一行里只要有一张竖图，同一行别的壳子
+     就被拉到竖图的高度、图片底下留出一片空白，底部那 36px 的悬停渐变
+     正好画在那片空白上，看着就像图下面又长出来一截。 */
+  align-items: flex-start;
   gap: 6px;
   margin: 0;
 }
@@ -1244,6 +1618,127 @@ body.is-resizing .dock-edge::before {
   max-height: 340px;
   object-fit: contain;
   background: #000;
+}
+
+/* 视频卡：对话里发的视频摆成**一张能直接播的卡**（首帧封面 + 播放键），
+   不是一行文件名 —— 覆盖 send_video 发进来的那些。
+
+   三条定下来的事：
+   1. **不进 .msg-shots**。那一块是 `img` 专用（96px 方框、object-fit:cover），
+      视频塞进去会被裁成一小块，播放器还被量成 96×96。
+   2. 没点之前只画封面 jpg（零解码）；点了才换成真 <video>（见 Message.tsx 的 VideoCard）。
+   3. 宽高都封顶：一屏里可能好几段，放开就是一面墙。 */
+.msg-videos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.msg-video {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(100%, 420px);
+}
+
+/* 封面按 16:9 摆（大多数视频是这个比例）；竖屏的用 contain 兜住，不裁 */
+.msg-video-cover {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #000;
+  cursor: pointer;
+  line-height: 0;
+  transition: border-color 0.12s;
+}
+
+.msg-video-cover:hover {
+  border-color: var(--accent, #5b8cff);
+}
+
+.msg-video-cover > img,
+.msg-video-cover > video {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 260px;
+  object-fit: contain;
+  background: #000;
+}
+
+/* 播放键：压在封面上，白圈黑三角 —— 一眼看出"这里能点" */
+.msg-video-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  color: #fff;
+  font-size: 15px;
+  line-height: 1;
+  padding-left: 2px;
+  pointer-events: none;
+  transition: background 0.12s, transform 0.12s;
+}
+
+.msg-video-cover:hover .msg-video-play {
+  background: rgba(0, 0, 0, 0.72);
+  transform: scale(1.06);
+}
+
+/* 真播放器（点了之后）：同宽，高度按比例，不顶破一屏 */
+.msg-video-el {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #000;
+}
+
+.msg-video-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 文件名：点它就在右边那一栏里看（跟图同一套动作，不另开新面板） */
+.msg-video-name {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-video-name:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.msg-video-bad {
+  flex: none;
+  color: var(--danger, #e05353);
 }
 
 /* ------------------------------------------------ 这一轮正在发生的事 */
@@ -1543,9 +2038,31 @@ body.is-resizing .dock-edge::before {
   min-width: 0;
 }
 
+/* 请求正文本身最多两行 —— 这条横条是贴在输入框上的一道“要不要放行”的门，
+   不是读文档的地方。模型说长了就截断（后端也会先把它压成一句话），
+   细节看正文那段。错误提示单独一块，不跟着被截。 */
+.ask-bar-msg {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 .ask-bar-err {
   margin-top: 3px;
   color: var(--danger);
+}
+
+/* 「到点自动接受」那一行倒计时：它是**说明**不是警告 ——
+   用户什么都不做也会过，所以用暗色小字，不抢「接受」那颗按钮的注意力。 */
+.ask-bar-auto {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--dim);
+  opacity: 0.85;
 }
 
 .ask-bar-btns {
@@ -1567,6 +2084,15 @@ body.is-resizing .dock-edge::before {
 .ask-bar-ok {
   border-color: var(--warn);
   color: var(--warn);
+}
+
+/* 没有正文的那一种（换档申请：只有按钮、不解释）：按钮居中，左边不留空 ——
+   否则看着像漏了一句字。它也不该发出“要出事了”的黄光：提权是用户自己拍的板。 */
+.ask-bar.is-bare {
+  justify-content: center;
+  padding: 5px 10px;
+  border-color: var(--line);
+  background: var(--card);
 }
 
 /* 第三条：等所有会话结束再做。它不立刻动手，所以不给警告色 ——
@@ -1596,103 +2122,865 @@ body.is-resizing .dock-edge::before {
 
 /* ------------------------------------------------ 看图 */
 
-/* 对话里点任何一张图都开到这儿：铺满**这块面板**的一层。
-   以前它挂在根上（main.tsx）且 position: fixed; inset: 0 —— 一张图把整个窗口
-   连侧边栏带别的面板一起盖掉，而"我在看这张图"只跟这块面板有关。
-   现在它是 absolute，父级 .panel-surface 是 relative（见 panel.css），
-   几何上就出不去这块面板。
-   z-index 20：压得住面板自己的头栏，也越不过别的面板 —— 不需要跟标题栏比高低了。 */
+/*
+ * 看图 —— **对话里点任何一张图，都在这一块面板上就地铺开一层**（不开新面板、不动布局）。
+ *
+ * 原面板内的浮层可在查看图像时保留当前的停靠布局。
+ *
+ * 所以现在这一层里加入了：左列=当前会话发过的图（缩略图）、中间画布（笔 / 框选评论）、
+ * 底部工具条（标注 / 评论 / 撤销 / 清空 / 应用到对话 / 收藏）、
+ * 最底一行事实（尺寸 · 格式 · 工作流 · 种子 · 整段提示词）。
+ *
+ * ==z-index 必须是这块面板内部最高的==，不是"够压住头栏"的 20。
+ * 插件面板自己那套浮层（选项目录、CG 台、历史模态、画廊 dock…）在各自面板内用了
+ * 26 / 28 / 32 / 60 这些值，comfyui 灯箱 900、pixel-canvas 100、notes 气泡 10000、
+ * task-monitor 卡片 999999。取一个大值才能压过任何一个插件的浮层，
+ * 又不会越过全局的东西（浮窗、缩放 HUD、划词条仍在它们自己的层级上）。
+ * 这些值只在**同一块 .panel-surface 内部**比高低，所以放大不会外溢。
+ * 注意别给 .panel-surface 加 isolation 来"保证"这一点：面板里那些 fixed 的小条
+ * （划词工具条、引用卡预览）本来就要伸出面板边界，隔离了会被邻居面板盖住。
+ */
+/* ── 看图这一层 ─────────────────────────────────────────────────────
+ *
+ * 半透明浮层保留会话作为背景，图片列表和画布仍位于当前面板内。
+ *
+ *   1. **淡淡的半透明磨砂**：底色只有一点点，`backdrop-filter` 把底下的会话糊开，
+ *      还看得见后面写着什么 —— 只是不能点（那一层的意义就是"盖住让你专心看这张图"）；
+ *   2. **左侧图片列表默认就在那儿**，不用去边缘找、不用悬停展开；
+ *   3. 图按自己的像素摆，小图 1:1（`Math.min(1, …)` 在 ImageView.tsx），
+ *      大图等比缩到装得下 —— 不再把一张 140px 的小图拉满整屏、糊成色块。
+ *
+ * ==配色一律走主题变量，不许写死深色==：白天主题下写死 rgba(6,8,12) 会当场
+ * 变成一块黑玻璃。半透的"面"用 `--pop-*`（日夜两套本来就是为浮层准备的），
+ * 磨砂强度用 `--glass-blur`。
+ *
+ * ==z-index 必须是这块面板内部最高的==：插件面板自己的浮层在各自面板内用了
+ * 26/28/32/60，comfyui 灯箱 900、notes 气泡 10000、task-monitor 卡片 999999。
+ * 取一个大值才能压过任何一个插件的浮层，又不会越过全局的东西（浮窗、缩放 HUD）。
+ */
 .imgview {
   position: absolute;
   inset: 0;
-  z-index: 20;
+  z-index: 1000000;
   display: flex;
   flex-direction: column;
-  background: rgba(6, 8, 12, 0.9);
+  overflow: hidden;
+  /*
+   * 一层**薄**雾：底下的对话还要看得见（只是读不清、点不到）——
+   * 这层的意义是"把注意力收到这张图上"，不是"换一块新界面"。
+   * 上一版给到 0.75 的不透明度 + 18px 模糊，底下几乎全黑，跟新开一块面板没区别。
+   * 现在 0.32 左右、模糊 10px：字形还糊得出来，图的边上也不会脏。
+   * 白天那套在下面 html[data-theme='light'] 里另给一份（写死深色会当场变黑玻璃）。
+   */
+  background: rgba(12, 14, 18, 0.32);
+  backdrop-filter: blur(10px) saturate(1.08);
+  -webkit-backdrop-filter: blur(10px) saturate(1.08);
+  /* 容器查询要先声明容器。`container-name` 必须写上 —— 下面是**具名**查询，
+     只写 container-type 是匿名容器，`@container imgview` 匹配不到它（实测踩过）。 */
+  container-type: inline-size;
+  container-name: imgview;
 }
 
-/* 顶栏：文件名 + 两个"交给系统"的动作 + 关闭。
+html[data-theme='light'] .imgview {
+  background: rgba(248, 250, 252, 0.42);
+}
+
+/* 顶栏：**占自己的一条**（不浮在图上，不遮图）。
+   左边"这是什么图"，右边"能对它做什么" —— 一行排开，中间自动留空。
    点它自己不算点背景 —— 不然想按按钮，先被当成点背景关掉了。 */
 .imgview-bar {
   flex: none;
+  position: relative;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 10px 0 12px;
+  font-size: 11.5px;
+  color: var(--dim);
+  border-bottom: 1px solid var(--line-soft);
+  /*
+   * 工具栏用半透明的 --pop-a，使文字清晰并保留浮层透光效果。
+   * 不透明的 --panel 会遮挡会话背景。
+   */
+  background: var(--pop-a);
+}
+
+/* 左半边：这图叫什么、多大、什么格式、跑到哪一步了 —— 一律单行省略，
+   绝不给它们换行的机会（换行会把顶栏顶高）。==它必须是 min-width:0 的
+   flex 子项==：不写的话，长文件名会按内容撑开，把右边那组按钮顶出面板外。 */
+.imgview-id {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 36px;
-  padding: 0 12px;
-  font-size: 11.5px;
-  color: var(--dim);
-  background: rgba(0, 0, 0, 0.35);
-  border-bottom: 1px solid var(--line-soft);
+  overflow: hidden;
 }
 
-.imgview-name {
+/* 右半边：工具栏。按钮缩成图标，文字只在宽的时候露出来。**永不压缩、永不换行** */
+.imgview-acts {
   flex: none;
-  max-width: 34%;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 文件名：占剩下来的宽度，长了省略。上限交给 .imgview-id ——
+   它自己那一格有多少宽，文件名就最多用多少，不跟缩放那一组抢地方。 */
+.imgview-name {
+  flex: 0 1 auto;
+  min-width: 0;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.imgview-hint {
-  flex: 1;
+/* 尺寸 / 格式的小章：一眼看得到"这张多大、什么格式" */
+.imgview-chip {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--dim);
+  background: var(--tint-c);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 批注操作与收藏按钮之间的分隔线。
+   工具条现在是**内容宽**（不再被 max-width 拉满），所以它不能再靠 flex:1
+   撑开 —— 换成一条细细的竖线，观感一样，尺寸却稳定。 */
+.imgview-gap {
+  flex: none;
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 4px;
+  background: var(--line);
+}
+
+/* 缩放那一组：一颗连着的胶囊，− / 百分比 / + / 适应 —— 跟系统看图器一个手势顺序 */
+.imgview-zoom {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--tint-c);
+}
+
+.imgview-zoom button {
+  all: unset;
+  cursor: pointer;
+  padding: 1px 7px;
+  border-radius: 6px;
+  color: var(--dim);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 百分比那颗最宽也最常点：给个固定最小宽度，免得 100% → 8% 时整条左右跳 */
+.imgview-zoom button.pct {
+  min-width: 42px;
+  text-align: center;
+}
+
+.imgview-zoom button:hover {
+  background: var(--tint-d);
+  color: var(--text);
+}
+
+.imgview-zoom button.is-on {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+
+.imgview-zoom button:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.imgview-zoom button:disabled:hover {
+  background: transparent;
+  color: var(--dim);
+}
+
+/* 顶栏右半边那些"交给系统"的按钮：**图标 + 文字**，窄了就只剩图标。
+   为什么不再是四颗胶囊文字：它们平时不用，却占掉顶栏一半宽度、把文件名挤成省略号。 */
+.imgview-bar button.icon {
+  all: unset;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.imgview-bar button.icon:hover {
+  background: var(--tint-d);
+  color: var(--text);
+}
+
+.imgview-bar button.icon svg {
+  flex: none;
+  opacity: 0.9;
+}
+
+.imgview-x {
+  padding: 3px 7px !important;
+}
+
+/* 跟着生成一起长的那张：顶栏里那句状态 + 那颗转着的小圈。
+   为什么要有：点开之后图一直在换，但"它在动"和"它画完了"在这张脸上分不出来。 */
+.imgview-live {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--accent-fg);
+  background: var(--accent-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.imgview-live.is-done {
+  color: var(--dim);
+  background: var(--tint-c);
+}
+
+/* 采样进度：一条 2px 的细线，填到哪儿就是画到哪儿 —— 贴在**顶栏那颗胶囊的下沿**，
+   不是横贯整块面板（通栏那条细线会在图上切一刀，看着像图坏了）。
+   不知道进度（排队等 GPU）时它自己来回滚，不编一个假的百分比出来。 */
+.imgview-prog {
+  position: absolute;
+  top: 44px;
+  left: 12px;
+  right: 12px;
+  z-index: 6;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--tint-c);
+  overflow: hidden;
+}
+
+.imgview-prog i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease-out;
+}
+
+.imgview-prog.is-indet::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 30%;
+  background: var(--accent);
+  animation: imgview-indet 1.2s ease-in-out infinite;
+}
+
+@keyframes imgview-indet {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+/* ── 左列（这个会话发过的图）+ 舞台 ───────────────────────────────
+ *
+ * ==左侧图片列表是常驻的==：一打开就在那儿，不用去边缘找、不用悬停展开。
+ *
+ *
+ * 现在它是一列**真的占位**的缩略图（flex 子项，把画布往右挤，不压在图上），
+ * 这样任何一张图都不会被它盖掉一条边。
+ */
+.imgview-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+}
+
+/* 这一列的头要写明"是哪个会话的图" —— 不明说就会被当成"磁盘上所有图"。
+   只在真有图的时候才整列出现（由 JSX 判断 rail.length），所以这里不用再管空态。
+
+   ==底色用半透的 --pop-a，不用 --panel==：整层是磨砂玻璃，左边这一列也要透光，
+   否则它就是一竖条纯黑（深色主题下尤其像另一个界面）。
+   够读就行 —— 底下的对话被 10px 模糊糊掉了，不会有字透上来抢视线。 */
+.imgview-rail {
+  flex: none;
+  position: relative;
+  z-index: 5;
+  width: 104px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-right: 1px solid var(--line-soft);
+  background: var(--pop-a);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+}
+
+.imgview-rail::-webkit-scrollbar {
+  width: 6px;
+}
+
+.imgview-rail::-webkit-scrollbar-thumb {
+  background: var(--scroll);
+  border-radius: 6px;
+}
+
+.imgview-rail-head {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--faint);
+  line-height: 1.3;
+  padding: 0 2px 2px;
+  word-break: break-all;
+}
+
+.imgview-thumb {
+  all: unset;
+  flex: none;
+  cursor: pointer;
+  display: block;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  background: var(--tint-b);
+}
+
+.imgview-thumb img {
+  display: block;
+  width: 100%;
+  height: 58px;
+  object-fit: cover;
+}
+
+.imgview-thumb:hover {
+  border-color: var(--line-hi);
+}
+
+.imgview-thumb.is-on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+/* 舞台：一整片交给图。
+ *
+ * 居中用 `margin: auto` 而不是 `justify-content: center` —— 图比舞台大的时候
+ * flex 居中的那套会把左边/上边顶到外面去，滚到死也看不到那一条（经典坑）。
+ * margin:auto 在装得下时把两边分掉，装不下时自己退成 0，两个方向都对。
+ *
+ * 滚动条**只在真放不下时才出**。装得下却差一两像素（浮点/取整那点误差）就会
+ * 多出一条永远关不掉的滚动条，图上还凭空多一道灰边 —— 所以框的尺寸在
+ * ImageView.tsx 里是**向下取整**的，保证"装得下"这个判断不会差那 1px。
+ * 两个方向都得能滚：1:1 看一张 4000px 的大图，横竖都要挪。
+ * 上下留出的 12/12px 只是画布的呼吸边。==底部不再为浮 bar 留 68px==：
+ * 底部那一排（出图记录 / 批注 / 工具条）现在是**占位**的
+ * （见 .imgview-dock），图自己就停在那排上面，不会再被盖住。
+ */
+.imgview-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  /* 顶栏是**占位**的（flex 里自己一条），不用给它让位置。
+     ==这几个数必须和 ImageView.tsx 的 PAD_X / PAD_T / PAD_B 一模一样==，
+     stageBox 量的是 clientWidth/Height，里面含着 padding。 */
+  padding: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll) transparent;
+}
+
+.imgview-stage::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.imgview-stage::-webkit-scrollbar-thumb {
+  background: var(--scroll);
+  border-radius: 8px;
+}
+
+.imgview-stage::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 出图记录那一行现在是**占位的**（flex 里自己一条），舞台不用再替它让位了 ——
+   原来那条 padding-bottom 覆盖已经删掉，别再加回来。 */
+
+/* 小图不在画布正中上飘 —— 垂直方向略偏下一点点更顺眼（顶栏是空的，眼睛不往上看） */
+.imgview-stage > * {
+  margin: auto;
+}
+
+.imgview-blank {
+  color: var(--faint);
+  font-size: 12px;
+  text-align: center;
+  line-height: 1.7;
+  word-break: break-all;
+}
+
+/* 画布那一块：图与笔迹用**同一个盒子**，缩放/滚动只动这一层，
+   两边的坐标永远是同一套（标注存归一化坐标，换缩放不变形）。
+
+   盒子按算出来的像素尺寸撑开（ImageView.tsx 的 frameW/frameH），图填满它 ——
+   于是 1:1 时它就该是图自己的大小，不添一分。
+   那道细环是为了让图在画布底上还看得出边界，不加投影：
+   一加投影，140px 的小图也会显得像"贴了一张相框"，正是上一版讨厌的地方。 */
+.imgview-frame {
+  position: relative;
+  flex: none;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.imgview-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  user-select: none;
+  -webkit-user-drag: none;
+  cursor: zoom-in;
+}
+
+.imgview-draw {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.imgview-draw.is-drawing {
+  cursor: crosshair;
+}
+
+/* 拖框时那条实时虚线（canvas 之外画一块 div，省得为它重绘整块画布） */
+.imgview-band {
+  position: absolute;
+  border: 1px dashed #ff3b30;
+  background: rgba(255, 59, 48, 0.08);
+  pointer-events: none;
+  border-radius: 2px;
+}
+
+/* 评论输入：贴在被框那块的下方（window.prompt 在 Electron 里压根不弹） */
+.imgview-ask {
+  position: absolute;
+  z-index: 4;
+  width: 232px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--pop-a, var(--pop));
+  box-shadow: var(--shadow);
+  color: var(--text);
+}
+
+.imgview-ask textarea {
+  resize: none;
+  min-height: 52px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.imgview-ask textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.imgview-ask-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.imgview-ask-acts button {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.imgview-ask-acts .primary {
+  border-color: var(--accent);
+  color: var(--accent-fg, #a9c2ff);
+  background: var(--accent-soft);
+}
+
+/* 批注清单：每条一行，点 × 删 —— 框在图上的编号与这里对得上。
+   跟出图记录、工具条同在同一列里（占位，不压图），最多 76px 高，超出自己滚。 */
+.imgview-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: fit-content;
+  max-width: min(560px, 100%);
+  padding: 6px 10px;
+  max-height: 76px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--pop-a);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow);
+}
+
+.imgview-comment {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2, var(--text));
+  line-height: 1.4;
+}
+
+.imgview-comment .n {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: #ff6a52;
+  border: 1px solid #ff6a52;
+  font-variant-numeric: tabular-nums;
+}
+
+.imgview-comment .txt {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.imgview-comment .txt i {
+  font-style: normal;
+  color: var(--faint);
+}
+
+.imgview-comment .del {
+  all: unset;
+  cursor: pointer;
+  color: var(--faint);
+  padding: 0 2px;
+}
+
+.imgview-comment .del:hover {
+  color: var(--danger);
+}
+
+/* ── 底部那一排（出图记录 / 批注清单 / 工具条）─────────────
+ *
+ * ==这一排是**占位**的（flex 里自己一条），不再浮在图上。==
+ *
+ * 底部操作区按同一中心轴排列并在 flex 布局中占位，避免遮住图片。
+ * 图片区可以将 PAD_B 保持为零，见 ImageView.tsx。
+ *
+ * 居中轴让位给左侧缩略图列（`--rail-w`）：列在那儿是真占位的，如果这一排按
+ * 整块 overlay 居中，就会比图片的中线偏左半个列宽 —— 又是"歪的"。
+ * 所以 `.imgview-dock` 左边多让出一个 `--rail-w`，中线才跟图对齐。
+ *
+ * 变量挂在 **dock 自己**身上而不挂 `.imgview`：`.imgview` 是那个具名容器本身，
+ * @container 查询管不到容器自己，窄档改成 78px 就落不下来。
+ */
+.imgview-dock {
+  --rail-w: 0px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 10px calc(var(--rail-w) + 12px);
+}
+
+.imgview.has-rail .imgview-dock {
+  --rail-w: 104px;
+}
+
+/* 工具条本体：一颗胶囊，宽度随内容，落在这一列的正中 */
+.imgview-tools {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--pop-a);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.imgview-tools::-webkit-scrollbar {
+  height: 0;
+}
+
+.imgview-tool {
+  all: unset;
+  flex: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.imgview-tool:hover {
+  background: var(--tint-c);
+  color: var(--text);
+}
+
+.imgview-tool.is-on {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+
+.imgview-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.imgview-tool svg {
+  opacity: 0.85;
+}
+
+/* 笔色 / 笔粗：只在笔开着时露出来，省得平时占地方 */
+.imgview-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px;
+}
+
+.imgview-swatch {
+  all: unset;
+  cursor: pointer;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid var(--line-hi);
+}
+
+.imgview-swatch.is-on {
+  box-shadow: 0 0 0 2px var(--accent-soft), 0 0 0 1px var(--accent);
+}
+
+.imgview-size {
+  width: 62px;
+  accent-color: var(--accent);
+}
+
+/* ── 出图记录那一行（工作流 / 种子 / 提示词）────────────────────────
+ *
+ * 只在真有出图记录时才出现（由 JSX 判断）。
+ * ==它现在跟工具条同一个容器里、同一根居中轴==，不再自己 absolute 悬在图上。
+ */
+.imgview-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* ==宽度随内容，不拉满 620px==：拉满时盒子虽然居中，里面的字从盒子左边起排，
+     看着就是"分辨率贴在左角"。fit-content + max-width 两者都要：
+     内容短→盒子自己缩到内容宽（真居中）；提示词长→夹在 620 上走省略号。 */
+  width: fit-content;
+  max-width: min(620px, 100%);
+  padding: 4px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--pop-a);
+  backdrop-filter: var(--glass-blur);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.imgview-facts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.imgview-facts i {
+  font-style: normal;
+  color: var(--faint);
+}
+
+.imgview-warn {
+  color: var(--warn);
+}
+
+.imgview-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* ==工作流名和分辨率都不许折行==：原来「种子」那格在窄面板里被挤成
+   「种／子」两行 —— flex 子项窄到 1 个字时，CJK 是允许逐字断行的。
+   （提示词那格不在此列：它靠省略号收一行、点开才换行，规则在下面。） */
+.imgview-meta .wf,
+.imgview-res {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 分辨率那一格：取代原来种子那一格，尺寸一眼能认出 */
+.imgview-res {
+  color: var(--text-2, var(--text));
+  font-variant-numeric: tabular-nums;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--tint-c);
+}
+
+.imgview-meta .wf {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--tint-c);
+  color: var(--text-2);
+  font-size: 10.5px;
+  max-width: 32%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 提示词那一句：默认一行省略，点开看全 —— 它不是主菜，但少了它就"丢信息" */
+.imgview-prompt {
+  flex: 1 1 auto;
   min-width: 0;
   color: var(--faint);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
 }
 
-.imgview-bar button {
-  flex: none;
-  padding: 3px 10px;
-  font-size: 11.5px;
-  border-radius: 999px;
-  background: transparent;
-  border: 1px solid var(--line);
+.imgview-prompt.is-open {
+  white-space: pre-wrap;
+  max-height: 108px;
+  overflow-y: auto;
   color: var(--dim);
 }
 
-.imgview-bar button:hover {
-  color: var(--text);
-  border-color: var(--accent);
+.imgview-none {
+  color: var(--faint);
 }
 
-.imgview-x {
-  border-color: transparent !important;
+/* 窄面板按**它自己有多宽**换说法 —— 为什么不用媒体查询：面板被拖窄时变的是
+   这一条，窗口一点没变。（容器就是 .imgview 自己，见上面 container-type。）
+
+   窄面板中保留左侧图片列表，将其宽度从 104px 缩至 78px。 */
+@container imgview (max-width: 720px) {
+  .imgview-rail {
+    width: 78px;
+    padding: 10px 6px;
+  }
+
+  /* 缩略图列窄了，底部那一排的中线也要跟着挪 —— 两处必须同步 */
+  .imgview.has-rail .imgview-dock {
+    --rail-w: 78px;
+  }
+
+  .imgview-thumb img {
+    height: 44px;
+  }
+
+  /* 图标按钮只剩图标 —— 它们已经够认得出来（外链 / 文件夹 / ×） */
+  .imgview-bar button.icon .lbl {
+    display: none;
+  }
+
+  .imgview-bar button.icon {
+    padding: 3px 6px;
+  }
 }
 
-/* 图那一片：适应窗口时等比缩到看得见全图；双击换原始大小，那时整片可以滚 */
-.imgview-stage {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  overflow: auto;
+@container imgview (max-width: 520px) {
+  /* 更窄：顶栏的格式章让位（图本身才是主角）。
+     注意收的只能是**有图标的按钮的文字** —— 「撤销 / 清空」靠文字本身表态，
+     把它们一起点掉就是两颗空按钮（预览里实测过：那两个按钮整块消失了）。 */
+  .imgview-tool:has(svg) span,
+  .imgview-chip {
+    display: none;
+  }
+
+  /* 刻意**不改 .imgview-stage 的 padding**：那几个值在 ImageView.tsx 里也写了一份
+     （算 fit 时要扣掉），两处一旦不同步，图就会差几像素撑破、凭空长出滚动条。
+     窄面板少那点边距不值得为它冒这个险。 */
 }
 
-.imgview-stage img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: 8px;
-  background: #000;
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
-  cursor: zoom-in;
-}
+/* 最窄那一档（会话区停到侧面时约 260px）：文件名与"在文件夹里显示"让位，
+   留下的两个是"关掉"和"交给系统看" —— 挤成省略号就点不清了。 */
+@container imgview (max-width: 380px) {
+  .imgview-name {
+    display: none;
+  }
 
-.imgview.is-full .imgview-stage {
-  align-items: flex-start;
-  justify-content: flex-start;
-}
+  .imgview-bar button.reveal .lbl {
+    display: none;
+  }
 
-.imgview.is-full .imgview-stage img {
-  max-width: none;
-  max-height: none;
-  cursor: zoom-out;
+  .imgview-live:not(.is-done) {
+    display: none;
+  }
+
+  /* 顶栏那颗"这是什么图"的胶囊这时候只剩一颗尺寸章，干脆整个收掉，
+     把上面那一条完整让给按钮 —— 图本身在下面，一样看得到 */
+  .imgview-id {
+    display: none;
+  }
+
+  .imgview-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 /* -------------------------------- 用户消息操作栏与轻量脚部（参考主流应用极简排版） */
@@ -1709,7 +2997,8 @@ body.is-resizing .dock-edge::before {
   transition: opacity 0.15s ease;
 }
 
-.msg-user:hover .msg-foot-user {
+.msg-user:hover .msg-foot-user,
+.msg-user:focus-within .msg-foot-user {
   opacity: 1;
 }
 
@@ -1747,8 +3036,35 @@ body.is-resizing .dock-edge::before {
   transform: scale(1.08);
 }
 
-.msg-act-icon.is-copied {
+.msg-reply-actions {
+  display: flex;
+  margin-top: 3px;
+}
+
+.msg-act-icon.msg-copy-labeled {
+  width: auto;
+  min-height: 22px;
+  gap: 4px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.msg-act-icon:focus-visible {
+  outline: 1px solid var(--focus-line);
+  outline-offset: 2px;
+}
+
+.msg-act-icon.is-copied,
+.foot-bar button.msg-act-icon.is-copied {
   color: var(--accent, #5b8cff);
+  opacity: 1;
+}
+
+/* 复制失败：不显示对勾，给个红态（title 里写「复制失败，可重试」） */
+.msg-act-icon.is-copy-failed,
+.foot-bar button.msg-act-icon.is-copy-failed {
+  color: var(--danger, #e5645f);
   opacity: 1;
 }
 
@@ -1758,11 +3074,20 @@ body.is-resizing .dock-edge::before {
 }
 
 /* 用户消息内联编辑 */
+.msg-user .msg-main:has(.msg-user-edit) {
+  width: 34rem;
+}
+
+.msg-user .msg-body:has(> .msg-user-edit) {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .msg-user-edit {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-width: 240px;
+  min-width: 0;
   width: 100%;
 }
 
@@ -1781,8 +3106,14 @@ body.is-resizing .dock-edge::before {
   outline: none;
 }
 
+.msg-edit-error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
 .msg-user-edit-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
 }
@@ -1801,11 +3132,16 @@ body.is-resizing .dock-edge::before {
   transition: background 0.12s, color 0.12s;
 }
 
+.mue-btn:focus-visible {
+  outline: 2px solid var(--focus-line);
+  outline-offset: 2px;
+}
+
 .mue-btn.cancel {
   color: var(--faint);
 }
 
-.mue-btn.cancel:hover {
+.mue-btn.cancel:enabled:hover {
   color: var(--text);
   background: var(--line-soft);
 }
@@ -1815,7 +3151,7 @@ body.is-resizing .dock-edge::before {
   color: #fff;
 }
 
-.mue-btn.save:hover {
+.mue-btn.save:enabled:hover {
   opacity: 0.9;
 }
 
@@ -1824,14 +3160,22 @@ body.is-resizing .dock-edge::before {
   color: var(--text);
 }
 
-.mue-btn.resend:hover {
+.mue-btn.resend:enabled:hover {
   background: var(--line);
+}
+
+:is(.msg-shot-wrap, .tool-shot, .live-cell) > img[role="button"]:focus-visible {
+  outline: 2px solid var(--focus-line);
+  outline-offset: -2px;
 }
 
 /* 会话区图片引用按钮与左下角暗色微渐变层 */
 .msg-shot-wrap {
   position: relative;
   display: inline-block;
+  /* 图片容器与 img 使用相同的宽高上限，防止悬停渐变延伸到图片外。 */
+  max-width: min(100%, 260px);
+  max-height: 340px;
   line-height: 0;
   border-radius: 8px;
   overflow: hidden;
@@ -1899,6 +3243,82 @@ body.is-resizing .dock-edge::before {
   height: 14px;
 }
 
+/*
+ * 收藏 / 标记：装在一个**绝对定位的 flex 条**里，贴在图片左下角、
+ * 从引用按钮右边（6 + 20 + 6 = 32px）接着往右排。
+ *
+ * 为什么用 flex 而不是每个按钮手算 left：手算时图标尺寸一变、或者
+ * 多个 left 值可能重叠。交给 flex 统一定位可保持按钮可点击。
+ */
+.msg-shot-acts {
+  position: absolute;
+  left: 32px;
+  bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 2;
+}
+
+.msg-shot-act-btn {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.92);
+  transition: opacity 0.15s ease, transform 0.12s ease, color 0.12s;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
+}
+
+/*
+ * 图片操作只在悬停时显示。已收藏（.is-on）仅改变图标填充，
+ * 不影响按钮出现的时机。
+ */
+.msg-shot-wrap:hover .msg-shot-act-btn {
+  opacity: 0.9;
+  pointer-events: auto;
+  transform: scale(1);
+}
+.msg-shot-act-btn:hover {
+  opacity: 1 !important;
+  transform: scale(1.15) !important;
+}
+/*
+ * 收藏和标记的选中态填充白色描边图标，沿用未选中时的颜色与显隐规则。
+ */
+.msg-shot-act-fav.is-on { color: #fff; }
+
+.msg-shot-act-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* 收藏成功的短提示：浮在按钮上方 */
+.msg-shot-act-note {
+  position: absolute;
+  left: 6px;
+  bottom: 30px;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: #fff;
+  background: rgba(20, 22, 28, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 2px 7px;
+  pointer-events: none;
+}
+
 /* 划词悬浮微型工具条（Notion 风格胶囊浮窗） */
 .selection-toolbar {
   position: fixed;
@@ -1954,6 +3374,11 @@ body.is-resizing .dock-edge::before {
   color: var(--accent, #5b8cff);
 }
 
+/* 复制失败：浮窗留着（选区不动），这一格标红并写「复制失败，可重试」 */
+.st-btn.is-copy-failed {
+  color: var(--danger, #e5645f);
+}
+
 .st-btn svg {
   width: 12px;
   height: 12px;
@@ -2001,6 +3426,8 @@ body.is-resizing .dock-edge::before {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* min-width: 0 —— flex 子项默认 min-width:auto，不加这句 ellipsis 永远不生效 */
+  min-width: 0;
 }
 
 .quote-badge-thumb {
@@ -2075,6 +3502,21 @@ mark.hl {
   flex-direction: row;
 }
 
+/*
+ * ==组件面板（非对话面板）的会话区住在 .panel-col 里面，所以两层都要转==。
+ *
+ * 只把 .panel-surface 转成横排是不够的：.panel-col 自己还是 `flex-direction: column`
+ * （见 side-dock.css，它本来是"主体在上、会话区贴底"那一列的容器），而 ChatDock
+ * 是它的子项。因此仅更改外层方向会让会话区继续贴在组件底部。
+ *
+ * 一次对话面板不受影响：那种面板的 ChatDock 是 .panel-surface 的直接子项（full，
+ * side 恒为 null），压根不认 chatSide。
+ */
+.panel-surface.chat-side-left .panel-col,
+.panel-surface.chat-side-right .panel-col {
+  flex-direction: row;
+}
+
 /* 侧栏时不限高（原来按面板高度算 62%），改成定宽一栏 */
 .chatdock.is-side-left,
 .chatdock.is-side-right {
@@ -2115,9 +3557,7 @@ mark.hl {
 .chatdock.is-side-right .dock-log {
   max-height: none;
   flex: 1;
-  /* 窄栏里**不许出现横向滚动条**：它会在输入框正上方留一条能拖的小横杠
-     （用户原话："对话框上方还有个小横杠，似乎是能点的东西"）。
-     内容真撑宽了，让它自己换行 / 自己内部滚。 */
+  /* 窄栏不显示外层横向滚动条。超宽内容在内部换行或滚动。 */
   overflow-x: hidden;
 }
 
@@ -2247,7 +3687,7 @@ body.is-resizing .chatdock.is-side-right .dock-gutter::before {
   color: var(--accent);
 }
 
-/* ── Codex 极简工具组折叠卡 ───────────────────────── */
+/* ── 工具组折叠卡 ───────────────────────── */
 .tool-group-card {
   margin: 4px 0;
   border-radius: 8px;
@@ -2357,13 +3797,11 @@ body.is-resizing .chatdock.is-side-right .dock-gutter::before {
 
 /* ------------------------------------------------ 问题卡片（结构化问答）
 
-   位置：**占掉输入框的位置**（.composer 那一格）。dsh 的附着式卡片正是这么做的
-   —— 它自己的 README 写着「附着式卡片会暂时占用编辑器位置」。有题时 ChatDock 让
-   Composer 让位（见 hasQuestions），两者不会同时出现。
+   有待回答的问题时，ChatDock 让 Composer 将输入区让给问题卡（见 hasQuestions）。
 
    材质 = **本软件自己的输入框**（composer.css 里的 .composer）：--bg-soft 底、
    1px --line 边、18px 圆角、同一层投影。它坐在输入框那一格，就得像那一格。
-   布局 = 学 dsh 的 QuestionComposer：
+   问题卡布局
      · 眉题 + 题目，右上角「收起 ⌄ / 放弃 ✕」
      · 选项**一行行文字**（默认无框无底，hover / 选中才浮起来），序号是小方块
      · 「推荐」是标签后面的蓝色小徽标
@@ -2518,7 +3956,7 @@ body.is-resizing .chatdock.is-side-right .dock-gutter::before {
   border-color: var(--accent);
 }
 
-/* 序号：小方块（dsh 是 radius-xs 的方块，不是圆圈） */
+/* 选项序号使用方形标记。 */
 .ask-form-num {
   flex: 0 0 20px;
   width: 20px;
@@ -2749,4 +4187,313 @@ body.is-resizing .chatdock.is-side-right .dock-gutter::before {
   font-size: 11.5px;
   line-height: 16px;
   text-align: right;
+}
+
+/* 骨架屏占位 */
+.dock-skeleton-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px 16px;
+  width: 100%;
+  box-sizing: border-box;
+  animation: skeletonFadeIn 0.2s ease-out;
+}
+@keyframes skeletonFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.skeleton-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--faint);
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+.skeleton-spinner {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--tint-c);
+  border-top-color: var(--accent, #5b8cff);
+  border-radius: 50%;
+  animation: skeletonSpin 0.7s linear infinite;
+}
+@keyframes skeletonSpin {
+  to { transform: rotate(360deg); }
+}
+.skeleton-msg {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  width: 100%;
+}
+.skeleton-msg.is-user {
+  flex-direction: row-reverse;
+}
+.skeleton-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--tint-c);
+  flex-shrink: 0;
+  position: relative;
+  overflow: hidden;
+}
+.skeleton-lines {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 80%;
+}
+.skeleton-msg.is-user .skeleton-lines {
+  align-items: flex-end;
+}
+.skeleton-line {
+  height: 13px;
+  border-radius: 4px;
+  background: var(--tint-c);
+  position: relative;
+  overflow: hidden;
+}
+.skeleton-avatar::after,
+.skeleton-line::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
+  animation: skeletonShimmer 1.4s infinite;
+}
+@keyframes skeletonShimmer {
+  100% { transform: translateX(100%); }
+}
+
+/* ── 消息里那排「@ 到了哪块面板」徽章 ────────────────────────────
+   正文里那几段 `@面板:「标题」` 被剥掉，换成这一排 —— 用户看到的是自己挑的那块，
+   不是一串方括号。点一下切过去看（见 Message.tsx 的 mentionEl）。
+   样子贴着引用徽章（.quote-badge）走：同一类东西，不该长成两种样子。 */
+.msg-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 6px;
+}
+
+.msg-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  background: var(--accent-soft, rgba(91, 140, 255, 0.14));
+  border: 1px solid rgba(var(--accent-rgb, 91, 140, 255), 0.28);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--accent, #5b8cff);
+  max-width: 240px;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.msg-mention:hover {
+  background: rgba(var(--accent-rgb, 91, 140, 255), 0.22);
+  border-color: rgba(var(--accent-rgb, 91, 140, 255), 0.45);
+}
+
+.msg-mention .mm-icon {
+  font-size: 10px;
+  opacity: 0.7;
+  flex: none;
+}
+
+.msg-mention .mm-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 「这活交给谁」那一排（`.msg-mentions.is-assignees`）：
+   只显示、不可点 —— 人是一张角色卡，不是能切过去的面板，点它没有去处。
+   用琥珀色跟面板徽章分开：蓝色是"哪个东西"，琥珀是"谁来干"。 */
+.msg-mentions.is-assignees .msg-mention {
+  background: rgba(224, 163, 95, 0.14);
+  border-color: rgba(224, 163, 95, 0.3);
+  color: #e0a35f;
+  cursor: default;
+}
+
+.msg-mentions.is-assignees .msg-mention:hover {
+  background: rgba(224, 163, 95, 0.2);
+  border-color: rgba(224, 163, 95, 0.45);
+}
+
+/* 名单（输入框敲 # / @ 时那张）：只多两样东西 —— 空态一句、每行右侧一枚小标。
+   其余沿用引用选择器那套 .rp-row / .rp-list。 */
+.mention-picker .pp-empty {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  color: var(--faint);
+  text-align: center;
+}
+
+/* 抬头那两段：标题靠左、计数靠右 —— .rp-head 只管 button 的靠右，
+   这里两个都是 span，不补这一条两段会挤在左边 */
+.mention-picker .rp-head > span:last-child {
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.panel-picker .rp-row.is-sel {
+  background: var(--card);
+  color: var(--text);
+}
+
+.panel-picker .pp-tag {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(91, 140, 255, 0.14));
+  color: var(--accent, #5b8cff);
+  font-size: 9.5px;
+  flex: none;
+}
+
+.panel-picker .pp-kind {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--faint);
+  flex: none;
+}
+
+/* 会话中的子代理胶囊显示状态点、名称、状态词和相对时间。
+   多个胶囊沿消息列横排并换行，悬停时显示底色。 */
+.subagent-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 2px;
+  margin: 3px 0;
+}
+.subagent-chip {
+  /*
+   * ==两行一枚==：上面一行（状态点 + 名字 + 状态词 + 时间），下面一行是它的任务。
+   * 以前是单行 inline-flex，只塞得下名字 —— 派四件活就是四枚同名方块。
+   * 现在改成纵向 flex，高度不再钉死 21px（第二行有内容就高一截）。
+   */
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  /* 宽度随内容，但不许被长名字撑破 —— 名字与任务各自省略 */
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+/* 上面那一行：状态点 + 名字 + 状态词 + 时间，横着排 */
+.subagent-chip-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 15px;
+}
+/* 名字下面那一行任务：小一号、淡一档，省略号收尾 —— 它只说"在干什么"，不必读完 */
+.subagent-chip-task {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+.subagent-chip:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+.subagent-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.subagent-dot.is-live {
+  background: #4a9eff;
+}
+.subagent-dot.is-done {
+  background: #4caf7d;
+}
+.subagent-dot.is-bad {
+  background: #e0605f;
+}
+/* 名字：太长自己省略，胶囊宽度有上限 */
+.subagent-chip-name {
+  min-width: 0;
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+/* 状态词（已完成 / 进行中）—— 一行，不换行 */
+.subagent-chip-state {
+  flex: none;
+  color: var(--faint);
+}
+.subagent-chip-time {
+  flex: none;
+  color: var(--faint);
+  opacity: 0.75;
+}
+
+/* 点过确认已经回收的那种：标灰、不再装成能点开 */
+.subagent-chip.is-gone {
+  cursor: default;
+  opacity: 0.5;
+}
+.subagent-chip.is-gone:hover {
+  background: transparent;
+}
+
+/* 头栏「N 个任务 ▾」那个弹层。
+   **它是 portal 到 body 的**（见 ChatDock 里 AnchoredPopover 那段注释）：
+   .dock-head 自带 overflow:hidden，就地 absolute 会被裁成一条缝。
+   这里只管长相，位置和宽度由 AnchoredPopover 用行内样式算。 */
+.task-pop {
+  max-height: 380px;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  padding: 4px;
+}
+
+/* 读屏播报区（ChatDock 里那个 role="status" + aria-live="polite" 的 .chat-live）。
+   **视觉上完全看不见，但必须留在无障碍树里** —— 读屏读的是无障碍树，不是像素：
+   display:none / visibility:hidden 会把整块从树上摘掉，一个字都念不出来
+   （"加了 live region 却还是不播"最常见的原因就是这两个）。
+   所以走 1px + clip 那一套，absolute 出去，不占布局、不撑滚动区。 */
+.chat-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

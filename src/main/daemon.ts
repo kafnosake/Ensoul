@@ -100,7 +100,10 @@ function preferredShellExe(): string | null {
     const script = path.join(appDir(), 'scripts', 'brand-runtime.js');
     if (!fs.existsSync(script)) return null;
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const exe = require(script).brandExecutable?.();
+    // 导出名是 brandedExecutable（见 scripts/brand-runtime.js 第 83 行）。这里从前
+    // 写的是 brandExecutable —— 少一个 d，永远拿到 undefined，于是永远走"按原样
+    // 重启"，壳换代之后重启一万次也回不到新壳（与 2026-10-12 那次面板空白同源）。
+    const exe = require(script).brandedExecutable?.();
     return typeof exe === 'string' && exe && fs.existsSync(exe) ? exe : null;
   } catch {
     return null; // 算不出来就退回「按原样重启」，不比现在差
@@ -112,8 +115,7 @@ export function relaunchApp(): boolean {
   if (process.env.ENSOUL_NO_RELAUNCH === "1") return false;
   try {
     // 壳已经换代过（electron 升级、stamp 变了）时，按 process.execPath 原样复制
-    // 一份再拉起 = 永远回到旧壳，重启一万次也换不掉 —— 2026-10-12 的免费模型面板
-    // 空白就是这么卡住的。启动器（launch.js）算得出新壳，relaunch 这条路自己也算一遍。
+    // 一份再拉起会继续使用旧版本。启动器会查找可用的新版本，relaunch 也做同样的检查。
     const exe = preferredShellExe();
     if (exe && exe.toLowerCase() !== process.execPath.toLowerCase()) {
       console.log(`[relaunch] 换壳：${process.execPath} -> ${exe}`);

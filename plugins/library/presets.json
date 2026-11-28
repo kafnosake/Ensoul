@@ -1,0 +1,25 @@
+{
+  "note": "presets",
+  "items": [
+    {
+      "id": "panel-privacy-session",
+      "name": "隐私模式",
+      "note": "关闭面板后清除本次会话。",
+      "kind": "chat",
+      "title": "隐私会话",
+      "look": {
+        "accent": "#7c3aed",
+        "density": "normal",
+        "showChat": true
+      },
+      "spec": {
+        "body": "messages",
+        "systemPrompt": "",
+        "actions": [],
+        "fields": []
+      },
+      "privacy": true,
+      "at": 0
+    }
+  ]
+}

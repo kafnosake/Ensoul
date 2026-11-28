@@ -5,10 +5,60 @@ import { panelType } from '../panel/registry';
 import { useGlobalZoom } from '../ui/ZoomOverlay';
 import { THEME_COLORS, FONTS_UI, FONTS_CODE, ZOOM_STEPS, getThemeMode, getThemeColor, setTheme, setThemeColor, getFontUi, setFontUi, getFontCode, setFontCode, getMotion, setMotion, getGlass, setGlass, getToolStepMode, setToolStepMode, getCodeWorkView, setCodeWorkView, onAppearance, type FxMode, type ToolStepMode } from '../ui/theme';
 import { getSurfaceOpacity, setSurfaceOpacity } from '../ui/theme';
-import { type PluginInfo, type PluginParamDecl, type PluginSettingsRef, type PluginSettingsView } from '../../shared/types';
+import type { PluginSettingsRef, PluginSettingsView } from '../../shared/types';
 import { t, localeTag, LANGS, getLang, setLang, onLang } from '../core/i18n';
 import { placeSettingsSections } from '../../shared/settings-navigation';
-import { PluginResources } from './PluginResources';
+import { PluginRow, SkillRow } from './SettingsExtensionRows';
+import { useOpenKeys } from './useOpenKeys';
+import { ShortcutReference } from './ShortcutReference';
+
+/*
+ * 弹层栈 —— 只让「最上面那一层」响应 Escape 和 Tab。
+ *
+ * 从前是各自往 window 上挂一个 keydown、谁挂得早谁先响：设置里再开一层
+ * （比如模型选单）的时候，一按 Esc 两层一起关。这里改成挂载时 push、卸载时 pop，
+ * 按键那一下先比对自己是不是栈顶 —— 是才处理，不是就不吭声。
+ */
+const LAYERS: string[] = [];
+let layerSeq = 0;
+function pushLayer(): string {
+  const id = `dlg-${++layerSeq}`;
+  LAYERS.push(id);
+  return id;
+}
+function dropLayer(id: string): void {
+  const i = LAYERS.indexOf(id);
+  if (i >= 0) LAYERS.splice(i, 1);
+}
+/** 这一层现在是不是栈顶（不是的话，按键不归它管） */
+function isTopLayer(id: string): boolean {
+  return LAYERS[LAYERS.length - 1] === id;
+}
+
+const TITLE_ID = 'settings-dialog-title';
+const PANE_ID = 'settings-dialog-pane';
+const COMPACT_VIEW = '(max-width: 700px), (max-height: 460px)';
+const tabId = (page: string) => `settings-tab-${page}`;
+
+/**
+ * 「Tab 走得动」的那几样。口径照浏览器自己的 tab 序来：
+ * 禁用的、`tabindex="-1"` 的、隐藏的都不算，所以首尾循环不会停在一个按不到的东西上。
+ */
+const FOCUSABLE = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]',
+].join(',');
+
+/** 现在看得见、按得到的元素（`offsetParent === null` 的是 display:none 那一类） */
+function focusablesIn(box: HTMLElement): HTMLElement[] {
+  return Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.offsetParent !== null,
+  );
+}
 
 
 
@@ -30,22 +80,6 @@ import { PluginResources } from './PluginResources';
  * 收纳区和历史放这儿：它们是回头翻的东西，不是每时每刻要盯的。
  */
 /**
- * 一列可展开的行共用的一套状态：**开几条显示几条**，互不顶掉。
- * 以前是「一次只展开一个」，结果想对照两条说明就得来回点。
- */
-function useOpenKeys() {
-  const [keys, setKeys] = useState<string[]>([]);
-  return {
-    has: (k: string) => keys.includes(k),
-    toggle: (k: string) => setKeys((ks) => (ks.includes(k) ? ks.filter((x) => x !== k) : [...ks, k])),
-    drop: (k: string) => setKeys((ks) => ks.filter((x) => x !== k)),
-    /** 删掉第 i 条之后，比它大的下标整体上移一位 */
-    shiftAfterDrop: (i: number) =>
-      setKeys((ks) => ks.filter((k) => Number(k) !== i).map((k) => (Number(k) > i ? String(Number(k) - 1) : k))),
-  };
-}
-
-/**
  * 内置那几页，**顺序就是导航上的顺序**。
  *
  * 「通用设置」（原「外观」）摆在最前面：主题、字号这些是进来第一眼就要调的东西。
@@ -59,115 +93,59 @@ const PAGES = [
   { id: 'components', label: '组件', desc: '被声明过的面板都在这儿，关不关都在' },
   { id: 'closed', label: '历史会话', desc: '没被声明成组件的会话，关掉后落在这儿' },
   { id: 'skills', label: '技能', desc: '按需取用的说明，只带名字进提示' },
-  // 「更多」排在**插件分区之后**：它是外置资源那一堆（镜像、Python、离线套件），
-  // 跟 agent / MCP 这些"装上去才有"的分区是一家人，跟上面那几页内置的不是。
-  { id: 'more', label: '更多', desc: '扩展生态：安装外置包与精选离线模型套件' },
 ] as const;
 
 type PageId = (typeof PAGES)[number]['id'];
 
-/**
- * 侧栏里的一页，可能是内置的，也可能是**插件开的**。
- *
- * 插件开的那几页分两拨：跟着软件来的（原生插件，比如 agent）紧接在内置页后面；
- * **要下载外部资源**的（语音输入、MCP 这种）坠在最末，前面用一条分割线（`sep`）隔开 ——
- * 它们是后来装上去的，装一个、内置那几页就得整体往下挪一格，用惯的人每次都得重新找。
- * id 用 `plugin:插件名:分区id`：两种页共用一套"当前在哪一页"的状态，不用再分一个维度。
- */
+/** 设置导航同时收录内置页和插件声明的分区。 */
 type NavPage = {
   id: string;
   label: string;
   desc: string;
   plugin?: { plugin: string; section: string };
-  /** 这一条是分割线、不是页：内置那几页与插件分区之间那一道 */
-  sep?: true;
   /** 插件分区声明的锚点：想排在哪一页正下方（见 PluginSettingsRef.after） */
   after?: string;
 };
 
 const pluginPageId = (plugin: string, section: string) => `plugin:${plugin}:${section}`;
 
-/**
- * 切换分区时让整张卡片顺着新布局撑开 / 收起，而不是瞬间换一副骨架。
- *
- * 卡在哪一层：设置卡片的高是**由内容顶出来的**，所以让里面这一格动起来，卡片就跟着动。
- * 别只过渡 max-height —— **上界拦不住变矮**：内容一短当场就缩回去了，得动真正的高度。
- *
- * 高度从哪来：`height: auto` 插不了值，没法直接过渡；给死一个高度又会把内容硬裁进框里。
- * 所以每切一次量一对：**起点**在点导航那一刻量（那时 DOM 还停在旧页），
- * **终点**等新页落进 DOM、还没画到屏幕上时（useLayoutEffect）量。两个都是实实在在的像素值，
- * 浏览器才有得插值。量终点前要先把行内高度松开，不然量到的是上一次钉住的数。
- *
- * `ready` 是给**异步内容**留的（插件开的那些分区）：切过去的时候正文还没取回来，
- * 那一刻页是空的、矮的 —— 那不是它该有的高度。这时候别量也别过渡，就停在旧高度上等着；
- * 等内容到齐了再量一次、一口气撑开。不这么办的话，高度会被量两遍（先矮后高），
- * 看上去就是切过去以后又抽一下。
- *
- * 过渡跑完就撤掉行内高度、交回 auto：往后内容自己再长（展开一行、数据加载出来）
- * 不会被困在某个数字里。
- */
-function usePaneStretch(pageId: string, ready: boolean) {
-  const re = useRef<HTMLDivElement>(null);
-  /** 切换前那一刻量到的旧高度；`null` 表示这次切换没量过（比如刚打开） */
-  const fromRef = useRef<number | null>(null);
-  /** 松口的那一帧；切换再来一次之前先撤掉，免得上一次的回调把这一次改回去 */
-  const rafRef = useRef(0);
-
-  /**
-   * 点导航的那一刻调 —— **DOM 还停在旧页**，这时候量到的才是这次过渡的起点。
-   * 放到 effect 里去量就晚了：那时 React 已经把新页渲染进去了，量出来是新高度，
-   * 起点和终点一样，过渡自然一步都不动。
-   */
-  const capture = () => {
-    const el = re.current;
-    if (el) fromRef.current = el.offsetHeight;
-  };
-
-  useLayoutEffect(() => {
-    const el = re.current;
-    if (!el) return;
-
-    // 内容还没到齐：这一刻的矮不是真的矮，量了就跑偏。别动它，把高度停在切换前那个数上，
-    // 起点也留着别消费 —— 等内容到齐那一次，再从这个高度一口气撑到真正的高度
-    if (!ready) {
-      cancelAnimationFrame(rafRef.current);
-      if (fromRef.current != null) el.style.height = `${fromRef.current}px`;
-      return;
-    }
-
-    cancelAnimationFrame(rafRef.current);
-    const from = fromRef.current;
-    fromRef.current = null;
-    // 松开行内高度，量这一页的自然高度。中间会重排一下，但还没到画的那一步，屏幕上看不见
-    el.style.height = '';
-    const to = el.offsetHeight;
-
-    // 没有旧高度起点（如初次打开未点导航）或高度一致、以及开启了减弱动效偏好时不播放过渡
-    if (from == null || from === to || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-
-    // 起点钉在旧高度上，**并强制读一次**让浏览器认下这个值：
-    // 只设不读的话，它记着的起点还是刚才那个 auto，而 auto 插不了值，过渡压根不会开始
-    el.style.height = `${from}px`;
-    void el.offsetHeight;
-    // 下一帧再松到新高度 —— 两个像素值之间，浏览器才有得插值
-    rafRef.current = requestAnimationFrame(() => {
-      el.style.height = `${to}px`;
-    });
-  }, [pageId, ready]);
-
-  // 过渡一跑完就撤掉写死的高度，交回 auto：往后内容自己再长（展开一行、数据加载出来）
-  // 不会被困在某个数字里。只认自己这一格、只认 height —— 子元素上的过渡也会冒泡到这儿来
-  const settle = (e?: React.TransitionEvent<HTMLDivElement>) => {
-    if (e && (e.target !== e.currentTarget || e.propertyName !== 'height')) return;
-    if (re.current) re.current.style.height = '';
-  };
-  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
-
-  return { re, settle, capture };
+interface SettingsDialogProps {
+  onClose(): void;
+  /** 打开它的那颗按钮 —— 关掉之后焦点还给它（元素已经没了就静默作罢） */
+  returnFocusTo?: React.RefObject<HTMLElement | null>;
 }
 
-export function SettingsDialog({ onClose }: { onClose(): void }) {
-  const [page, setPage] = useState<string>('look');
+export function SettingsDialog({ workspace, initialPage = 'look', ...dialog }: SettingsDialogProps & { workspace: string; initialPage?: PageId }) {
+  const [builtinPage, setBuiltinPage] = useState<PageId>(initialPage);
+  // 工作区改变就重新读取所有来源，旧区的快照和迟到回执都留在原实例。
+  return <WorkspaceSettings
+    key={workspace}
+    {...dialog}
+    initialPage={builtinPage}
+    onPageChange={(id) => setBuiltinPage(PAGES.find((page) => page.id === id)?.id ?? 'look')}
+  />;
+}
+
+function WorkspaceSettings({
+  onClose,
+  returnFocusTo,
+  initialPage,
+  onPageChange,
+}: SettingsDialogProps & { initialPage: PageId; onPageChange(id: string): void }) {
+  /** 弹层本体（焦点锁和「第一个可聚焦元素」都从这儿找） */
+  const boxRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const navRef = useRef<HTMLDivElement>(null);
+  const [page, setPage] = useState<string>(initialPage);
+  const visit = useRef(0);
+  const [compact, setCompact] = useState(() => matchMedia(COMPACT_VIEW).matches);
+  useEffect(() => {
+    const media = matchMedia(COMPACT_VIEW);
+    const syncLayout = () => setCompact(media.matches);
+    media.addEventListener('change', syncLayout);
+    syncLayout();
+    return () => media.removeEventListener('change', syncLayout);
+  }, []);
   // 界面缩放：改一下就地落盘、所有窗口一起跟上（真值由主进程钳过再回来）
   const zoom = useGlobalZoom();
   /** 外观一改（本窗口、别的窗口、系统）就重渲染一次 —— 下面几样都从真源现读 */
@@ -187,9 +165,13 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
     configPath: string;
     model: ModelPick;
     providers: CatalogProvider[];
+    /** 新会话的默认权限（设置 → 通用设置 → 默认权限） */
+    defaultFullAccess?: boolean;
   } | null>(null);
   /** 展开着的提供方表单：点谁就落在谁自己那一行下面，想同时编辑几个都行 */
   const [editing, setEditing] = useState<ProviderDraft[]>([]);
+  const removeProviderRequest = useRef(false);
+  const [providerRemoval, setProviderRemoval] = useState<{ key: string; error: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const [presets, setPresets] = useState<ProviderDraft[]>([]);
   const [ext, setExt] = useState<ExtSnapshot | null>(null);
@@ -229,6 +211,8 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
    * 也就地点一下换过来，不用谁去翻文件。
    */
   const [selfWs, setSelfWs] = useState<{ dir: string; workspace: string } | null>(null);
+  const [switchingWorkspace, setSwitchingWorkspace] = useState(false);
+  const [workspaceSwitchError, setWorkspaceSwitchError] = useState('');
 
 
   /** 插件页里展开着的插件 —— 参数一摆开挺长，但开几个显示几个，互不顶掉 */
@@ -247,159 +231,35 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
    */
   const [inlineText, setInlineText] = useState<Record<string, string>>({});
   const [sectionError, setSectionError] = useState('');
-  /** 插件分区的内容取回来没有 —— 取回来之前那一页是空的，不该按那个高度去做过渡 */
-  const [sectionLoaded, setSectionLoaded] = useState(false);
-  /** 进这张卡要的那批数据拉齐了没有（齐了才把卡片摆出来，见 load 上面那段） */
+  /** 进这张卡要的那批数据拉齐了没有（齐了才显示完整导航） */
   const [booted, setBooted] = useState(false);
-  const [moreUrl, setMoreUrl] = useState('');
-  const [moreLoading, setMoreLoading] = useState(false);
-  const [moreFeedback, setMoreFeedback] = useState('');
+  const [unread, setUnread] = useState<string[]>([]);
+  const [reading, setReading] = useState(false);
+  const loadRevision = useRef(0);
+  const [packLoading, setPackLoading] = useState(false);
+  const [packFeedback, setPackFeedback] = useState('');
+  const packInput = useRef<HTMLInputElement>(null);
 
-  // 运行环境、多版本 Python 与网络镜像加速管理
-  const [envData, setEnvData] = useState<any>(null);
-  const [selectedMirror, setSelectedMirror] = useState('tsinghua');
-  const [customPypi, setCustomPypi] = useState('');
-  const [customNpm, setCustomNpm] = useState('');
-  const [pythons, setPythons] = useState<Array<{ id: string; name: string; path: string; version?: string; available?: boolean }>>([]);
-  const [activePythonId, setActivePythonId] = useState('py-default');
-  // 盘上躺着、名单里已经没有的解释器目录（删记录不清盘的旧账）
-  const [pyOrphans, setPyOrphans] = useState<Array<{ name: string; dir: string; bytes: number; files: number }>>([]);
-
-  // 添加 Python
-  const [showAddPy, setShowAddPy] = useState(false);
-  const [newPyName, setNewPyName] = useState('');
-  const [newPyPath, setNewPyPath] = useState('');
-
-  // 联网下载 Python 状态
-  const [downloadVer, setDownloadVer] = useState('3.10.11');
-  const [downloadingPy, setDownloadingPy] = useState(false);
-  const [pyAddTab, setPyAddTab] = useState<'download' | 'custom'>('download');
-
-  // 依赖安装与终端回显
-  const [envBusy, setEnvBusy] = useState(false);
-  const [envLog, setEnvLog] = useState('');
-  const [pipInput, setPipInput] = useState('');
-
-  const loadEnvData = async () => {
-    try {
-      const [saved, detected, orphans] = await Promise.all([
-        api.env?.get?.().catch(() => null),
-        api.env?.detect?.().catch(() => null),
-        // 盘上躺着、名单里已经没有的解释器目录：以前删记录不清盘，它们就永远悬在那儿
-        api.env?.listOrphans?.().catch(() => []) as Promise<Array<{ name: string; dir: string; bytes: number; files: number }>>,
-      ]);
-      setPyOrphans(Array.isArray(orphans) ? orphans : []);
-      if (saved) {
-        if (saved.mirror) setSelectedMirror(saved.mirror);
-        if (saved.customPypi) setCustomPypi(saved.customPypi);
-        if (saved.customNpm) setCustomNpm(saved.customNpm);
-        if (saved.activePythonId) setActivePythonId(saved.activePythonId);
-        if (Array.isArray(saved.pythons) && saved.pythons.length > 0) {
-          setPythons(saved.pythons);
-        } else if (detected?.python) {
-          const initList = [
-            {
-              id: 'py-default',
-              name: '系统默认 Python',
-              path: detected.python.activePath || 'python',
-              version: detected.python.version,
-              available: detected.python.available,
-            },
-          ];
-          setPythons(initList);
-          setActivePythonId('py-default');
-        }
-      }
-      if (detected) {
-        setEnvData(detected);
-      }
-    } catch (_) {}
-  };
-
-  const persistEnv = async (patch: any) => {
-    try {
-      const current = await api.env?.get?.().catch(() => ({}));
-      const next = { ...current, ...patch };
-      await api.env?.save?.(next);
-      await loadEnvData();
-    } catch (_) {}
-  };
-
-  useEffect(() => {
-    if (page !== 'more') return;
-    let disposed = false;
-    const timer = window.setInterval(() => {
-      void api.env.get().then(config => {
-        if (disposed) return;
-        if (Array.isArray(config?.pythons)) setPythons(config.pythons);
-        if (config?.activePythonId) setActivePythonId(config.activePythonId);
-      }).catch(() => {});
-    }, 3000);
-    return () => { disposed = true; window.clearInterval(timer); };
-  }, [page]);
-
-  /**
-   * 横线下面那一批（要下载外置资源的）—— 顺序按这张表来，不按插件目录的字母序。
-   *
-   * 为什么要有这张表：字母序会把它们排错位，插件页的顺序得由这张表说了算。
-   * 表里没写的排在后面。
-   */
-  const EXTERNAL_ORDER = ['mcp', 'computer-control', 'browser'];
-  const SECTION_EXTERNAL = new Set(EXTERNAL_ORDER);
-  /**
-   * 「要下载才有」的那几个 —— 跟上面那张**不是一回事**：
-   * 那张管的是"分区排在横线下面"，这张管的是"插件没部署就先别列进插件页"。
-   * 自带的分区排在横线下面，但**不该从插件页里消失**。
-   */
-  const DOWNLOADABLE = new Set(['computer-control', 'mcp', 'browser']);
-  const extRank = (p: string) => {
-    const i = EXTERNAL_ORDER.indexOf(p);
-    return i < 0 ? EXTERNAL_ORDER.length : i;
-  };
-  const sectionPages = (external: boolean) =>
-    sections
-      .filter((s) => !s.placement && (s.group ? s.group === 'extension' : SECTION_EXTERNAL.has(s.plugin)) === external)
-      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (external ? extRank(a.plugin) - extRank(b.plugin) : 0))
-      .map((s) => ({
-        id: pluginPageId(s.plugin, s.id),
-        label: s.label,
-        desc: s.hint || `${s.plugin} 插件开的设置页`,
-        plugin: { plugin: s.plugin, section: s.id },
-        after: s.after,
-      }));
-  const extPages = sectionPages(true);
-  const resourceSections = sections.filter((s) => s.placement === 'more');
-
-  /**
-   * 内置那几页 + 插件开的那些 —— 侧栏画的就是它。
-   *
-   * 「更多」的位置是**那条横线上方的最后一个**：它紧跟在 agent 后面、排在
-   * 分割线之前。横线下面那一批是"要下载外置资源的"（MCP 与扩展插件），
-   * 「更多」自己讲的是镜像 / Python / 离线套件，跟它们是同一类话题，
-   * 所以它守在横线上沿收尾 —— **不是整页最末**（那会被当成又一个外置分区）。
-   */
-  const builtinPages = PAGES.filter((p) => p.id !== 'more').map((p) => ({ id: p.id, label: p.label, desc: p.desc }));
-  const morePage = PAGES.find((p) => p.id === 'more')!;
-
-  /*
-   * 插件开的那些分区，怎么摆：
-   *
-   *   声明了 after 的      → **插到那一页的正下方**（如「模型」下面那个"桌面组件"，
-   *                        它跟模型一样属于"进来第一眼要调的东西"，不该隔着一整列）
-   *   没声明 / 认不出的     → **统一收尾**（在「更多」之后、横线之前）
-   *
-   * 收尾那一批为什么不按 id 的字母序散进去：它们是"装上去才有"的东西，用户不会去记
-   * 它在第几行；固定在末尾，位置就不随别处增删而漂。
-   */
-  const allSections = sectionPages(false);
-  const nav = placeSettingsSections<NavPage>(builtinPages, allSections);
-  nav.push({ id: morePage.id, label: morePage.label, desc: morePage.desc });
-  // 那条线只在**真有需要下载的插件分区**时才画：末了光秃秃挂一条线，看着像出错
-  if (extPages.length) nav.push({ id: 'sep', label: '', desc: '', sep: true as const });
-  nav.push(...placeSettingsSections<NavPage>([], extPages));
+  const sectionPages = [...sections]
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((section) => ({
+      id: pluginPageId(section.plugin, section.id),
+      label: section.label,
+      desc: section.hint || '',
+      plugin: { plugin: section.plugin, section: section.id },
+      after: section.after,
+    }));
+  const nav = placeSettingsSections<NavPage>(PAGES, sectionPages);
   const here = nav.find((p) => p.id === page) ?? nav[0];
-  /** 切分区时整张卡片的伸缩动画，见 usePaneStretch */
-  const stretch = usePaneStretch(page, !here.plugin || sectionLoaded);
+  useLayoutEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [here.id]);
+  useLayoutEffect(() => {
+    navRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [here.id, compact, booted]);
+  const pageCounts: Record<string, number | undefined> = {
+    components: cmps.length, closed: closed.length, skills: ext?.skills.length, plugins: ext?.plugins.length,
+  };
   /**
    * 插件分两拨摆：**声明了参数的一拨、没声明的另一拨**。
    *
@@ -407,39 +267,19 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
    * 分完在最上面就一眼看得见 —— 有参数的那组才是要进来动手的地方，
    * 其余的是纯后台插件，装在那儿不用管。
    */
-  const rawPlugins = ext?.plugins ?? [];
-  const allPlugins = rawPlugins;
-  const officialPlugins = allPlugins.filter((p) => p.source === 'app' || p.source === t('软件自带'));
-  const installedPlugins = allPlugins.filter((p) => p.source !== 'app' && p.source !== t('软件自带'));
+  const allPlugins = ext?.plugins ?? [];
   const tunable = allPlugins.filter((p) => p.params.length > 0);
   const fixed = allPlugins.filter((p) => p.params.length === 0);
-  const [showAddPluginModal, setShowAddPluginModal] = useState(false);
   const [packScope, setPackScope] = useState<import('../../shared/storage').ExtensionInstallScope>('user');
-  const [npmOrUrl, setNpmOrUrl] = useState('');
-  const [installMsg, setInstallMsg] = useState('');
-  const [installing, setInstalling] = useState(false);
 
   /** 当前这一页的开头那两行：分区名 + 一句话说明 */
   const pageHead = (
-    <div className="set-head">
-      <div className="set-head-title">{t(here.label)}</div>
-      <div className="set-head-desc">{t(here.desc)}</div>
-    </div>
+    <header className="set-head">
+      <h2 className="set-head-title">{t(here.label)}</h2>
+      {here.desc && <div className="set-head-desc">{t(here.desc)}</div>}
+    </header>
   );
 
-  /**
-   * 进这张卡要的那批数据 —— **一把取齐了才让卡片出场**。
-   *
-   * 插件在设置里开的那些分区（导航里的 agent 就在其中）也在这批里：它从前是坠在最后、
-   * 单独一个 await，于是卡片先按「没有那几条」的样子摆出来，等它回来导航中间才多出一项、
-   * 旁边几行的位置跟着挪一下 —— 看着就是后加载出来的。
-   *
-   * 现在不等齐不出场（见下面 booted）—— 但**七条必须并发**。
-   * 从前它们是七个串行 await：每条都要单独占一次 IPC 的来回，而主进程那边只要有人在
-   * 存盘 / 广播（十几 MB 的状态），后面六条就全排在队列里等 —— 串行七趟叠出来就是
-   * "点一下齿轮要等一秒"。并发发出去只占**一趟**来回，谁快谁先回来，总耗时以最慢那条为准。
-   */
-  
   /**
    * 装一个 .ensoulpack 扩展包。
    *
@@ -457,12 +297,12 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
     if (!file) return;
     const scope = packScope;
     try {
-      setMoreLoading(true);
-      setMoreFeedback(t("正在解析扩展包..."));
+      setPackLoading(true);
+      setPackFeedback(t("正在解析扩展包..."));
       const bytes = await file.arrayBuffer();
       const look = await api.ext.inspectPack(bytes, scope);
       if (!look.ok) {
-        setMoreFeedback(t("安装失败：") + (look.error || ""));
+        setPackFeedback(t("安装失败：") + (look.error || ""));
         return;
       }
       const files = (look.files || []).map((f) => "  • " + f).join("\n");
@@ -476,74 +316,94 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
         }),
       );
       if (!yes) {
-        setMoreFeedback(t("已取消安装"));
+        setPackFeedback(t("已取消安装"));
         return;
       }
       const r = await api.ext.installPack(bytes, scope);
       if (!r.ok) {
-        setMoreFeedback(t("安装失败：") + (r.error || ""));
+        setPackFeedback(t("安装失败：") + (r.error || ""));
         return;
       }
       await load();
-      setMoreFeedback(t("插件「{name}」安装成功！", { name: r.name || r.id || "" }));
+      setPackFeedback(t("插件「{name}」安装成功！", { name: r.name || r.id || "" }));
     } catch (err: any) {
-      setMoreFeedback(t("读取包失败：") + (err?.message || err));
+      setPackFeedback(t("读取包失败：") + (err?.message || err));
     } finally {
-      setMoreLoading(false);
+      setPackLoading(false);
     }
   };
-;
-
+  // 各来源并发读取。同一工作区重读时保留成功的结果，只接收最近一次读取。
   const load = async () => {
-    try {
-      const [infoV, extV, cmpsV, whereV, selfV, closedV, ws] = await Promise.all([
-        api.settings.get(),
-        api.ext.list(),
-        api.components.list(),
-        api.components.where(),
-        api.workspace.self(),
-        api.closed.list(),
-        api.workspace.get(),
-      ]);
-      setInfo(infoV);
-      setExt(extV);
-      setCmps(cmpsV);
-      setCmpWhere(whereV);
-      setSelfWs(selfV);
-      setClosed(closedV);
-      setPanels(Object.values(ws.panels));
-      // 插件分区单独一条（它要扫插件目录）—— 与上面那批同时在路上
-      setSections(await api.ext.sections());
-    } finally {
-      // 读失败了也得放卡片出来 —— 缺的那几页各有各的兜底，总比整张卡没入口强
-      setBooted(true);
-    }
+    const revision = ++loadRevision.current;
+    setReading(true);
+    const read = async <T,>(label: string, get: () => Promise<T>, apply: (value: T) => void) => {
+      try {
+        const value = await get();
+        if (revision === loadRevision.current) apply(value);
+        return '';
+      } catch {
+        return label;
+      }
+    };
+    const failures = await Promise.all([
+      read(t('设置'), () => api.settings.get(), setInfo),
+      read(t('插件和技能'), () => api.ext.list(), setExt),
+      read(t('组件库'), () => api.components.list(), setCmps),
+      read(t('组件目录'), () => api.components.where(), setCmpWhere),
+      read(t('工作区'), () => api.workspace.self(), setSelfWs),
+      read(t('历史会话'), () => api.closed.list(), setClosed),
+      read(t('面板'), () => api.workspace.get(), ws => setPanels(Object.values(ws.panels))),
+      read(t('插件设置'), () => api.ext.sections(), setSections),
+    ]);
+    if (revision !== loadRevision.current) return;
+    setUnread(failures.filter(Boolean));
+    setReading(false);
+    setBooted(true);
   };
 
-  /** 进一个插件分区 / 点完它的按钮之后：把这一页此刻的内容拉回来 */
-  const loadSection = async (plugin: string, section: string) => {
-    // 内容来之前先记住这一刻的高度，取回来以后再由它撑开（见 usePaneStretch 的 ready）
-    stretch.capture();
-    try {
-      setSectionView(await api.ext.section(plugin, section));
-    } finally {
-      // 拉失败也得放行，不然这一页会一直被"还没到齐"钉在旧高度上
-      setSectionLoaded(true);
-    }
-  };
-
-  const gotoPage = (id: string) => {
-    // 先量起点：这一刻 DOM 还停在旧页上，量到的才是这次过渡该从哪儿开始
-    if (id !== page) stretch.capture();
+  const gotoPage = async (id: string) => {
+    if (id === here.id) return;
+    const currentVisit = ++visit.current;
     setPage(id);
+    onPageChange(id);
     setSectionView(null);
     setSectionBusy('');
     setInlineText({});
     setSectionError('');
-    setSectionLoaded(false);
-    const p = nav.find((x) => x.id === id);
-    if (p?.plugin) void loadSection(p.plugin.plugin, p.plugin.section);
+    const plugin = nav.find((p) => p.id === id)?.plugin;
+    if (!plugin) return;
+    try {
+      const view = await api.ext.section(plugin.plugin, plugin.section);
+      if (currentVisit === visit.current) setSectionView(view);
+    } catch (error) {
+      if (currentVisit === visit.current) setSectionError(error instanceof Error ? error.message : String(error));
+    }
   };
+
+  function moveTabFocus(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (!(event.target instanceof HTMLButtonElement) || event.target.getAttribute('role') !== 'tab') return;
+    if (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      const destination = event.shiftKey ? boxRef.current?.querySelector<HTMLButtonElement>('.modal-x') : bodyRef.current;
+      if (destination) {
+        event.preventDefault();
+        event.stopPropagation();
+        destination.focus();
+      }
+      return;
+    }
+    const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const index = tabs.indexOf(event.target);
+    const forward = compact ? 'ArrowRight' : 'ArrowDown';
+    const backward = compact ? 'ArrowLeft' : 'ArrowUp';
+    let next: HTMLButtonElement | undefined;
+    if (event.key === 'Home') next = tabs[0];
+    if (event.key === 'End') next = tabs[tabs.length - 1];
+    if (event.key === forward) next = tabs[(index + 1) % tabs.length];
+    if (event.key === backward) next = tabs[(index - 1 + tabs.length) % tabs.length];
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+  }
 
   /** 导航上那个数字：分区有多少条（插件在 ext:sections 里顺手算好的） */
   const sectionCount = (plugin: string, section: string) =>
@@ -561,18 +421,27 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
 
   const runSectionAction = async (actionId: string, rowId: string) => {
     if (!here.plugin) return;
+    const currentVisit = visit.current;
     setSectionError('');
     setSectionBusy(`${actionId}:${rowId}`);
     try {
       const r = await api.ext.sectionAction(here.plugin.plugin, here.plugin.section, actionId, rowId);
-      if (r.view) setSectionView(r.view);
-      if (!r.ok) { setSectionError(r.error || r.reply || t('操作未完成。')); return; }
-      setInlineText(current => { const next = { ...current }; delete next[rowId]; return next; });
+      if (currentVisit === visit.current) {
+        if (r.view) setSectionView(r.view);
+        if (!r.ok) { setSectionError(r.error || r.reply || t('操作未完成。')); return; }
+        if (here.plugin.plugin === 'dispatch' && here.plugin.section === 'employees' &&
+            ['newEmployee', 'inspect'].includes(actionId)) {
+          onClose();
+          return;
+        }
+        setInlineText(current => { const next = { ...current }; delete next[rowId]; return next; });
+      }
+      if (!r.ok) return;
     } catch (error) {
-      setSectionError(error instanceof Error ? error.message : String(error));
+      if (currentVisit === visit.current) setSectionError(error instanceof Error ? error.message : String(error));
       return;
     } finally {
-      setSectionBusy('');
+      if (currentVisit === visit.current) setSectionBusy('');
     }
     // 这些动作多半动了面板（叫到岗、摆到布局）—— 顺手把下面几个下拉要的清单刷一遍
     setPanels(Object.values((await api.workspace.get()).panels));
@@ -592,37 +461,79 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
     void runSectionAction(`${a.id}:${raw}`, row.id);
   };
 
-  const reopen = async (id: string) => {
-    await api.panel.reopen(id);
-    setClosed(await api.closed.list());
-    setPanels(Object.values((await api.workspace.get()).panels));
+  const libraryAction = async (action: (current: () => boolean) => Promise<string | void>) => {
+    const currentVisit = visit.current;
+    const revision = loadRevision.current;
+    const current = () => currentVisit === visit.current && revision === loadRevision.current;
+    setSectionError('');
+    try {
+      const message = await action(current);
+      if (current() && message) setSectionError(message);
+      return current() && !message;
+    } catch (error) {
+      if (current()) setSectionError(error instanceof Error ? error.message : String(error));
+      return false;
+    }
   };
 
-  const forget = async (id: string) => setClosed(await api.panel.forget(id));
+  const componentAction = (change: () => Promise<unknown>, failure: string) => libraryAction(async (current) => {
+    const result = await change();
+    if (!result) return failure;
+    if (!current()) return;
+    const workspace = await api.workspace.get();
+    const list = workspace.componentRefs ?? (Array.isArray(result) ? result : await api.components.list());
+    if (current()) {
+      setCmps(list);
+      setPanels(Object.values(workspace.panels));
+    }
+  });
+
+  const reopen = (id: string) => libraryAction(async (current) => {
+    const restored = await api.panel.reopen(id);
+    const [list, workspace] = await Promise.all([api.closed.list(), api.workspace.get()]);
+    if (!current()) return;
+    setClosed(list);
+    setPanels(Object.values(workspace.panels));
+    if (!restored && !workspace.panels[id]) return t('未能恢复这份会话。请刷新历史列表后重试。');
+  });
+
+  /**
+   * 彻底删除：归档 + 它散在外面的全部配套数据（历史抽屉 / 便签 / 插件分槽）。
+   *
+   * 干完之后把清单报出来 —— 用户点一下只看到“已删除”是没法验收的，
+   * 到底清了几份、有没有没清掉的，得摆在眼前。
+   */
+  const forget = async (id: string) => {
+    const c = closed.find((x) => x.id === id);
+    const name = c?.title || id;
+    if (!window.confirm(`彻底删除「${name}」？\n\n会一并清掉：\n· 归档本体（closed/${id}.json）\n· 左侧历史抽屉里的会话\n· 它的便签、白板\n· 各插件为它存的分槽状态\n· 它自己跑出来的临时产物\n\n**不会**碰 ComfyUI 出的图、截图这些资产（它们在工作区里，不归面板管）。\n\n删了就找不回来。`)) return;
+    await libraryAction(async (current) => {
+      const { list, report } = await api.panel.forget(id);
+      if (!current()) return;
+      setClosed(list);
+      if (report.failed.length) {
+        return t('已清掉 {removed} 份，仍有 {failed} 份未能删除。解除占用或检查权限后可重试。', {
+          removed: report.removed.length, failed: report.failed.length,
+        });
+      }
+    });
+  };
 
   const saveCmp = async () => {
     if (!saveFrom) return;
-    await api.components.declare(saveFrom, saveName);
-    setSaveName('');
-    setSaveFrom('');
-    setCmps(await api.components.list());
-    // 面板继续开着（声明不从布局里摘东西），但标题/类型可能在别的窗口刚改过，顺手刷一遍下拉
-    setPanels(Object.values((await api.workspace.get()).panels));
+    if (await componentAction(() => api.components.declare(saveFrom, saveName), t('未能保存组件。'))) {
+      setSaveName('');
+      setSaveFrom('');
+    }
   };
 
-  const newFromCmp = async (id: string) => {
-    await api.components.create(id);
-    // 打开 = 把面板放回布局；条目是入口，一直留着（开着的高亮归条自己画，这里刷新面板下拉）
-    setCmps(await api.components.list());
-    setPanels(Object.values((await api.workspace.get()).panels));
-  };
+  const newFromCmp = (id: string) => componentAction(() => api.components.create(id), t('未能打开组件。'));
 
   /** 唯一的删除入口：真删（连对话记录一起），必须用户在这一页点头 */
   const delCmp = async (id: string) => {
     const c = cmps.find((x) => x.id === id);
     if (!window.confirm(`彻底删除组件「${c?.component || c?.name || id}」？\n这是真删 —— 它那份对话记录一起没了，放不回来。\n（只想让它从顶上那条收纳区撤下来、内容留着，用「从顶栏释放」；\n克隆出来的别的实例各是各的，不受影响。）`)) return;
-    setCmps(await api.components.remove(id));
-    setPanels(Object.values((await api.workspace.get()).panels));
+    await componentAction(() => api.components.remove(id), t('未能删除组件。'));
   };
 
   /** 点名字进改名 */
@@ -638,30 +549,12 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
     const next = renameText.trim();
     setRenaming('');
     if (!c || !next || next === (c.component || c.name)) return;
-    const ok = await api.components.rename(id, next);
-    if (!ok) {
-      window.alert('改名没写进去 —— 本体或做法文件写不了，名字还是原来的。');
-      return;
-    }
-    setCmps(await api.components.list());
-    setPanels(Object.values((await api.workspace.get()).panels));
+    await componentAction(() => api.components.rename(id, next), t('未能保存新名称。'));
   };
 
-  const pinCmp = async (id: string) => {
-    await api.components.pin(id);
-    setCmps(await api.components.list());
-  };
-  const unpinCmp = async (id: string) => {
-    await api.components.unpin(id);
-    setCmps(await api.components.list());
-  };
-
-  /** 克隆一块新的：新面板、新对话线程，原件一个字节不动 */
-  const cloneCmp = async (id: string) => {
-    await api.components.clone(id);
-    setCmps(await api.components.list());
-    setPanels(Object.values((await api.workspace.get()).panels));
-  };
+  const pinCmp = (id: string) => componentAction(() => api.components.pin(id), t('未能将组件加进收纳区。'));
+  const unpinCmp = (id: string) => componentAction(() => api.components.unpin(id), t('未能从收纳区释放组件。'));
+  const cloneCmp = (id: string) => componentAction(() => api.components.clone(id), t('未能克隆组件。'));
 
   /**
    * 把这一条**导出一个文件** —— 导的是做法，**对话不带**（那是这台机器上的工作记录）。
@@ -693,10 +586,17 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
   /** 工作区指的不是这份代码所在的目录：一把换过来（换完做法、插件、技能都跟着这个根走） */
   const useSelfWs = async () => {
     const d = selfWs?.dir;
-    if (!d) return;
-    const root = await api.workspace.open(d);
-    setPackMsg(`工作区已换成 ${root} —— 做法、插件、技能都跟着这个目录走了；下面这份清单重新扫过了。`);
-    await load();
+    if (!d || switchingWorkspace) return;
+    setSwitchingWorkspace(true);
+    setWorkspaceSwitchError('');
+    try {
+      await api.workspace.open(d);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setWorkspaceSwitchError(message.replace(/^Error invoking remote method 'ws:open': (?:Error: )?/, ''));
+    } finally {
+      setSwitchingWorkspace(false);
+    }
   };
 
 
@@ -720,14 +620,93 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
   };
 
   useEffect(() => {
-    // 拉齐了才开口（失败也算齐）—— 免得卡片先按「还没读到插件那几页」的样子摆出来
-    void load().finally(() => setBooted(true));
+    void load();
+    return () => { loadRevision.current++; };
+  }, []);
+
+  /*
+   * 这一层的身份、按键归属与焦点：
+   *
+   * - 挂载时进弹层栈、卸载时出栈 —— Escape 那一下先比对自己是不是栈顶，不是就不吭声，
+   *   所以设置里再开一层（模型选单那类）时，Esc 只关最上面那一层。
+   * - Tab / Shift+Tab 在弹层里首尾循环：走到第一格的上一格 = 最后一格，反之亦然，
+   *   焦点永远出不去（不靠 `role="dialog"` 这种"说了算"的语义，浏览器不会替你圈）。
+   * - 卸载时把焦点还给打开它的那颗按钮；那颗按钮已经不在了（比如窗口刚被切走）就静默作罢。
+   *
+   * 监听挂在 **window 的冒泡段**（不是捕获段）：这样里面更内层的东西（改名输入框、
+   * 模型选单）先处理自己的 Esc，处理过就 `preventDefault()`，这里看见 `defaultPrevented`
+   * 便不再当成"关设置"。剩下真正没人管的 Esc 才落到这一层，并且仍按栈判断该不该关。
+   */
+  useEffect(() => {
+    const id = pushLayer();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        // 内层（改名输入框这类）已经处理过这一下 —— 别当成"关设置"
+        if (e.defaultPrevented) return;
+        if (!isTopLayer(id)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      /*
+       * Tab 这一支**不看栈**：只要设置弹层开着，焦点就得留在里面 ——
+       * 甚至内层（模型选单）开着的时候也一样，因为那层本来就在这个弹层里。
+       * 栈只管 Escape（"关谁"），不管焦点能去哪。
+       */
+      const box = boxRef.current;
+      if (!box) return;
+      const items = focusablesIn(box);
+      if (items.length === 0) {
+        // 壳里还没有能聚焦的东西（慢加载那一壳）：焦点留在弹层上，别掉到下面去
+        e.preventDefault();
+        box.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const cur = document.activeElement as HTMLElement | null;
+      if (!cur || !box.contains(cur)) {
+        // 焦点在弹层外（刚打开、或点过遮罩）：先把它抓回来，再照 shift 的方向挑一头
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (e.shiftKey && (cur === first || cur === box)) {
+        e.preventDefault();
+        last.focus();
+        return;
+      }
+      if (!e.shiftKey && cur === last) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      dropLayer(id);
+      // 出栈之后再还焦点：这一层已经不在栈上了，还回去的那颗按钮才是"当前"的落点
+      const back = returnFocusTo?.current;
+      if (back && back.isConnected) back.focus();
+    };
   }, []);
+
+  /*
+   * 打开就把焦点搬进弹层，落在**弹层本身**（`tabIndex={-1}` 那一格）。
+   *
+   * 为什么不落到"第一个可聚焦元素"：这一层里按文档序第一个可聚焦的是右上角那颗关闭按钮
+   * （`modal-head` 在导航之前），落到它身上读屏器念的是「关闭，按钮」；
+   * 落在 `role="dialog"` 上念的才是「设置，对话框」—— 验收要的就是这一句。
+   * 焦点已经在里面，Tab 从这里走出去就是关闭按钮 → 导航第一项，顺序照旧。
+   *
+   * `booted` 一变（壳换成正文）再补一次：慢加载那一壳里没有正文可聚焦，
+   * 焦点别留在地上那层工作区。
+   */
+  useEffect(() => {
+    boxRef.current?.focus();
+  }, [booted]);
 
   /*
    * 语言一变就把清单重新拉一遍。
@@ -736,12 +715,6 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
    * 重挂完插件，这边不重拉就还是旧语言那批字（页面上看着像「切了没生效」）。
    */
   useEffect(() => onLang(() => void load()), []);
-
-  useEffect(() => {
-    if (page === 'more') {
-      void loadEnvData();
-    }
-  }, [page]);
 
   const startAdd = async () => {
     setPresets(await api.providers.presets());
@@ -777,9 +750,23 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
   const closeEdit = (key: string) => setEditing((es) => es.filter((e) => e.key !== key));
 
   const removeProvider = async (key: string) => {
-    const list = await api.providers.remove(key);
-    setInfo((v) => (v ? { ...v, providers: list } : v));
-    closeEdit(key);
+    if (removeProviderRequest.current) return;
+    removeProviderRequest.current = true;
+    setProviderRemoval({ key, error: '' });
+    try {
+      const list = await api.providers.remove(key);
+      if (!Array.isArray(list) || list.some(provider => !provider || typeof provider.key !== 'string' || provider.key === key)) {
+        throw new Error(t('未收到有效的提供方删除回执。'));
+      }
+      setInfo((v) => (v ? { ...v, providers: list } : v));
+      closeEdit(key);
+      setProviderRemoval(null);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '';
+      setProviderRemoval({ key, error: detail ? `${t('删除失败')} · ${detail}` : t('删除失败') });
+    } finally {
+      removeProviderRequest.current = false;
+    }
   };
 
   const savedProvider = async (list: CatalogProvider[], key: string) => {
@@ -788,51 +775,88 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
     setAdding(false);
   };
 
-  // 数据没拉齐就先不出场：卡片那 140ms 的弹出动画和这一批读取是同时开始的，
-  // 先摆出「内置那几条」的样子、等插件那几页回来再补进去，看着就是后加载出来的
-  if (!booted) return null;
-
-  return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+  /*
+   * 弹层的外壳：标题、对话框语义、关闭按钮。
+   *
+   * `role="dialog"` + `aria-modal="true"` + `aria-labelledby` 指到标题那个 id ——
+   * 打开时读屏器念的第一句就是「设置」；`tabIndex={-1}` 是为了里面还没有能聚焦的东西时
+   * （慢加载那一壳）焦点有个落点，否则焦点会留在下面的工作区上。
+   */
+  const shell = (body: React.ReactNode) => (
+    <div className="modal-mask settings-mask" onClick={onClose}>
+      <div
+        className={`modal settings-dialog${compact ? ' is-compact' : ''}`}
+        ref={boxRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={TITLE_ID}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head">
-          <span className="modal-title">{t('设置')}</span>
-          <button className="modal-x" onClick={onClose} title={t('关闭')}>
+          <span className="modal-title" id={TITLE_ID}>{t('设置')}</span>
+          <button className="modal-x" onClick={onClose} aria-label={t('关闭')} title={t('关闭')}>
             <IconClose />
           </button>
         </div>
+        {body}
+      </div>
+    </div>
+  );
 
-        <div className="settings" ref={stretch.re} onTransitionEnd={stretch.settle}>
-          <nav className="set-nav">
-            {nav.map((p) =>
-              p.sep ? (
-                <div key={p.id} className="set-nav-sep" />
-              ) : (
-                <button key={p.id} className={`set-nav-item${page === p.id ? ' is-on' : ''}`} onClick={() => gotoPage(p.id)}>
+  // 数据没拉齐：先出一层有名有姓的壳（标题「设置」+ 一句加载状态），别让点开就是空的。
+  // 从前这里是 `return null` —— 慢的时候那 140ms 动画跑完了界面还是什么都没有。
+  if (!booted) {
+    return shell(
+      <div className="set-loading" role="status">
+        {t('读取中…')}
+      </div>,
+    );
+  }
+
+  return shell(
+    <>
+        <div className="settings">
+          <div className="set-nav" ref={navRef} role="tablist" aria-label={t('设置')}
+            aria-orientation={compact ? 'horizontal' : 'vertical'} onKeyDown={moveTabFocus}>
+            {nav.map((p) => {
+              const selected = here.id === p.id;
+              const count = p.plugin ? sectionCount(p.plugin.plugin, p.plugin.section) : pageCounts[p.id];
+              return (
+                <button key={p.id} id={tabId(p.id)} className="set-nav-item" type="button"
+                  role="tab" aria-controls={PANE_ID} aria-selected={selected} tabIndex={selected ? 0 : -1}
+                  title={t(p.label)} onClick={() => void gotoPage(p.id)}>
                   <span className="set-nav-label">{t(p.label)}</span>
-                  {p.id === 'components' && <span className="set-nav-count">{cmps.length}</span>}
-                  {p.id === 'closed' && <span className="set-nav-count">{closed.length}</span>}
-                  {p.id === 'skills' && <span className="set-nav-count">{ext?.skills.length ?? 0}</span>}
-                  {p.id === 'plugins' && <span className="set-nav-count">{ext?.plugins.length ?? 0}</span>}
-                  {p.plugin && <span className="set-nav-count">{sectionCount(p.plugin.plugin, p.plugin.section)}</span>}
+                  {count ? <span className="set-nav-count" aria-hidden="true">{count}</span> : null}
                 </button>
-              ),
-            )}
-          </nav>
+              );
+            })}
+          </div>
 
-          <div className="set-body" data-page={page}>
+          <div className="set-main">
             {pageHead}
+            <div className="set-body" ref={bodyRef} id={PANE_ID} data-page={page}
+              role="tabpanel" aria-labelledby={tabId(here.id)} tabIndex={0}>
+            {unread.length > 0 && (
+              <div className="set-read-error">
+                <span role="alert">{t('部分设置未能读取：{items}', { items: unread.join(' / ') })}</span>
+                <button type="button" className="more-action-btn" disabled={reading} onClick={() => void load()}>
+                  {t('重试')}
+                </button>
+              </div>
+            )}
+            {sectionError && <div className="set-note" role="alert" style={{ color: 'var(--danger)' }}>{sectionError}</div>}
             {here.plugin && (
-              <section className="set-block">
+              <section className="set-section" aria-busy={!sectionView && !sectionError}>
                 {sectionView?.note && <div className="set-note">{sectionView.note}</div>}
                 {sectionView?.reply && <div className="set-note set-note-hi">{sectionView.reply}</div>}
-                {sectionError && <div className="set-note" role="alert" style={{ color: 'var(--danger)' }}>{sectionError}</div>}
                 <div className="ext-list">
-                  {(sectionView?.rows ?? []).map((r, i) => (
-                    <React.Fragment key={r.id}>
-                    <div className={r.role === 'control' ? 'ext-row is-control' : 'ext-row'}>
-                      <span className="ext-name">{r.title}</span>
-                      <span className="ext-desc">{r.desc || ''}</span>
+                  {(sectionView?.rows ?? []).map((r) => (
+                    <div key={r.id} className={r.role === 'control' ? 'ext-row is-control' : 'ext-row'}>
+                      <div className="set-section-row-main">
+                        <span className="ext-name">{r.title}</span>
+                        {r.desc && <span className="ext-desc">{r.desc}</span>}
+                      </div>
                       {r.meta && <span className="ext-size">{r.meta}</span>}
                       {/*
                         行内那一格：有些值只在“这一行”上有意义（员工用哪个模型）——
@@ -844,6 +868,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                           className="ext-inline"
                           value={r.value || ''}
                           disabled={Boolean(sectionBusy)}
+                          aria-label={r.title}
                           title={t('他干活用哪个模型')}
                           onChange={(e) => void runSectionAction(`setModel:${e.target.value}`, r.id)}
                         >
@@ -880,6 +905,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                         <input
                           className="ext-inline ext-inline-text"
                           type="text"
+                          aria-label={r.title}
                           value={inlineText[r.id] ?? r.value ?? ''}
                           placeholder={r.placeholder || ''}
                           disabled={Boolean(sectionBusy)}
@@ -900,7 +926,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                         <button
                           className={'fx-switch' + (r.value === 'on' ? ' is-on' : '')}
                           disabled={Boolean(sectionBusy)}
-                          title={r.value === 'on' ? '关掉' : '打开'}
+                          role="switch" aria-label={r.title} aria-checked={r.value === 'on'}
                           onClick={() => void runSectionAction(`set:${r.value === 'on' ? 'off' : 'on'}`, r.id)}
                         >
                           <i />
@@ -922,12 +948,11 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                         </button>
                       ))}
                     </div>
-                    </React.Fragment>
                   ))}
                   {sectionView && sectionView.rows.length === 0 && (
                     <div className="ext-blank">{sectionView.empty || '这一页现在是空的。'}</div>
                   )}
-                  {!sectionView && <div className="ext-blank">{t('正在读…')}</div>}
+                  {!sectionView && !sectionError && <div className="ext-blank" role="status">{t('正在读…')}</div>}
                 </div>
               </section>
             )}
@@ -977,12 +1002,15 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                     这份软件自己住在 <code>{selfWs.dir}</code>，工作区现在却指着{' '}
                     <code>{selfWs.workspace || '（还没选）'}</code>。个人组件与做法现在跨工作区保存；项目专属技能仍按工作区查找 ——
                     指着别处，这一页就是空的。
-                    <button onClick={() => void useSelfWs()} title={t('把这个目录设成工作区 —— 换完立刻重扫一遍')}>
+                    <button type="button" onClick={() => void useSelfWs()} disabled={switchingWorkspace} title={t('把这个目录设成工作区 —— 换完立刻重扫一遍')}>
                       {t('把工作区换成这份软件所在的目录')}
                     </button>
                   </div>
                 )}
 
+                {workspaceSwitchError && (
+                  <div className="set-read-error" role="alert">{t('无法切换工作区：{why}', { why: workspaceSwitchError })}</div>
+                )}
                 {packMsg && <div className="set-note set-note-hi">{packMsg}</div>}
 
                 <div className="ext-list">
@@ -999,6 +1027,8 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') e.currentTarget.blur();
                               else if (e.key === 'Escape') {
+                                // 这一下是"取消改名"，不该顺带把整个设置关掉
+                                e.preventDefault();
                                 cancelRename.current = true;
                                 e.currentTarget.blur();
                               }
@@ -1069,7 +1099,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
               </section>
             )}
 
-            
+
             {page === 'closed' && (
               <section className="set-block">
                 <div className="set-title">{t('历史会话')}</div>
@@ -1078,6 +1108,12 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                   {t('关掉不是删掉：连同它那整段对话记录一起留着，本体在')} <code>closed/&lt;id&gt;.json</code>{t('，重启也还在。')}
                   <strong>{t('不设条数上限、不会自动清理')}</strong>{t(' —— 想瘦身只能在这一页手动删除。')}
                   {t('（声明过的那些关闭时回组件库、不进这儿 —— 哪怕它没挂到顶栏。）')}
+                  <strong>{t('分身/夜班这类派生会话不在这儿')}</strong>
+                  {t(' —— 它们是别的面板派出去干活的隐藏会话，关掉不留档，也不列进这张表。')}
+                  <br />
+                  <strong>{t('「彻底删除」删的是整套：')}</strong>
+                  {t('归档本体、左侧历史抽屉、它的便签与白板、各插件为它存的分槽状态、它自己跑出来的临时产物 —— 一并清掉。')}
+                  <strong>{t('ComfyUI 出的图和截图不会动')}</strong>{t('（那是资产，落在工作区里，不归面板管）。')}
                 </div>
 
                 <div className="ext-list">
@@ -1108,7 +1144,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
 
             {page === 'model' && (
               <section className="set-block">
-                <div className="set-title">{t('模型')}</div>
+                <div className="set-title">{t('对话与推理')}</div>
             <div className="set-note">{t('填入各提供方的 API 密钥即可使用其模型。前台只负责在对话框上选。')}</div>
 
             <div className="pv-list">
@@ -1131,6 +1167,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                       </button>
                       <button
                         className="pv-del"
+                        disabled={providerRemoval !== null && !providerRemoval.error}
                         title={p.builtin ? '删掉这个内置提供方（想要再加回来，用下面的「添加提供方」）' : '删掉这个提供方'}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -1138,9 +1175,12 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                           void removeProvider(p.key);
                         }}
                       >
-                        删除
+                        {t('删除')}
                       </button>
                     </div>
+                    {providerRemoval?.key === p.key && providerRemoval.error && (
+                      <div className="set-read-error" role="alert">{providerRemoval.error}</div>
+                    )}
                     {open && (
                       <ProviderForm
                         draft={editing.find((d) => d.key === p.key) as ProviderDraft}
@@ -1272,6 +1312,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                   {LANGS.map((l) => (
                     <button
                       key={l.key}
+                      aria-pressed={getLang() === l.key}
                       className={getLang() === l.key ? 'is-on' : ''}
                       onClick={() => void setLang(l.key)}
                     >
@@ -1293,6 +1334,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                     <button
                       key={m.key}
                       className={'fx-mode' + (themeMode === m.key ? ' is-on' : '')}
+                      aria-pressed={themeMode === m.key}
                       onClick={() => setTheme(m.key)}
                     >
                       <span className={'fx-art ' + m.art} />
@@ -1349,6 +1391,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                   {ZOOM_STEPS.map((p) => (
                     <button
                       key={p}
+                      aria-pressed={Math.round(zoom.factor * 100) === p}
                       className={Math.round(zoom.factor * 100) === p ? 'is-on' : ''}
                       onClick={() => zoom.apply(p / 100)}
                     >
@@ -1357,6 +1400,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                   ))}
                 </div>
               </div>
+              {zoom.error && <div className="set-read-error" role="alert">{zoom.error}</div>}
               <div className="set-row-desc set-zoom-note">
                 {t('想只放大某一块面板？鼠标指着那块面板，按 Ctrl 滚轮 —— 那是这块面板自己的缩放，各块互不影响，也不会挤动旁边的布局。')}
               </div>
@@ -1367,7 +1411,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
               <div className="set-title">{t('排版')}</div>
               <div className="set-frow">
                 <div className="set-fk">{t('界面字体')}</div>
-                <select value={fontUi} onChange={(e) => setFontUi(e.target.value)}>
+                <select aria-label={t('界面字体')} value={fontUi} onChange={(e) => setFontUi(e.target.value)}>
                   {FONTS_UI.map((f) => (
                     <option key={f.key} value={f.key}>
                       {f.name}
@@ -1377,7 +1421,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
               </div>
               <div className="set-frow">
                 <div className="set-fk">{t('代码字体')}</div>
-                <select value={fontCode} onChange={(e) => setFontCode(e.target.value)}>
+                <select aria-label={t('代码字体')} value={fontCode} onChange={(e) => setFontCode(e.target.value)}>
                   {FONTS_CODE.map((f) => (
                     <option key={f.key} value={f.key}>
                       {f.name}
@@ -1399,6 +1443,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                   {(['system', 'on', 'off'] as FxMode[]).map((v) => (
                     <button
                       key={v}
+                      aria-pressed={motion === v}
                       className={motion === v ? 'is-on' : ''}
                       onClick={() => setMotion(v)}
                     >
@@ -1415,10 +1460,44 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                 <button
                   className={'fx-switch' + (glass ? ' is-on' : '')}
                   onClick={() => setGlass(!glass)}
-                  title={glass ? '关掉毛玻璃' : '打开毛玻璃'}
+                  role="switch" aria-label={t('界面内毛玻璃')} aria-checked={glass}
                 >
                   <i />
                 </button>
+              </div>
+            </section>
+
+            {/* 权限 —— 只决定**新建会话**的起点。已经开着的面板各有各的那一份，
+                改它们仍然走输入框上那枚盾牌（见 Composer 的 perm-chip） */}
+            <section className="set-block">
+              <div className="set-title">{t('权限')}</div>
+              <div className="set-frow">
+                <div className="set-fk">
+                  {t('默认权限')}
+                  <div className="set-row-desc">
+                    {t('以后新建的会话用哪一档。已经开着的会话不受影响 —— 它们各自记着自己那一份，在输入框左侧那枚盾牌上改。')}
+                  </div>
+                </div>
+                <div className="fx-seg">
+                  {([
+                    { on: false, name: t('工作区内'), desc: t('只能读写工作区目录里的文件') },
+                    { on: true, name: t('完全权限'), desc: t('任意路径 —— 够得到 ensoul 自己') },
+                  ]).map((o) => (
+                    <button
+                      key={o.name}
+                      title={o.desc}
+                      aria-pressed={Boolean(info?.defaultFullAccess) === o.on}
+                      className={Boolean(info?.defaultFullAccess) === o.on ? 'is-on' : ''}
+                      onClick={() => {
+                        void api.settings.setDefaultFullAccess(o.on).then((v) => {
+                          setInfo((cur) => (cur ? { ...cur, defaultFullAccess: v } : cur));
+                        });
+                      }}
+                    >
+                      {o.name}
+                    </button>
+                  ))}
+                </div>
               </div>
             </section>
 
@@ -1432,6 +1511,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                 </div>
                 <select
                   value={toolStepMode}
+                  aria-label={t('工作步骤展示')}
                   onChange={(e) => setToolStepMode(e.target.value as ToolStepMode)}
                 >
                   <option value="compact">{t('简洁')}</option>
@@ -1449,23 +1529,13 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                 <button
                   className={'fx-switch' + (codeWorkView ? ' is-on' : '')}
                   onClick={() => setCodeWorkView(!codeWorkView)}
-                  title={codeWorkView ? '关闭代码工作视图' : '开启代码工作视图'}
+                  role="switch" aria-label={t('显示代码工作视图')} aria-checked={codeWorkView}
                 >
                   <i />
                 </button>
               </div>
 
-              <div className="set-frow">
-                <div className="set-fk">
-                  {t('快捷键')}
-                  <div className="set-row-desc">{t('查看和编辑当前可用的快捷键和输入操作')}</div>
-                </div>
-                <button
-                  onClick={() => window.alert('常用快捷键：\n· Ctrl + Enter：发送消息 / 保存修改\n· Esc：取消编辑 / 关闭弹窗\n· Ctrl + 滚轮：针对单面板进行自由缩放\n· 双击会话边缘：复位会话宽度')}
-                >
-                  {t('查看快捷键')}
-                </button>
-              </div>
+              <ShortcutReference />
             </section>
           </div>
 
@@ -1475,7 +1545,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                 <div className="set-title">{t('插件')}</div>
             <div className="set-note">
               {t('给助手加工具的扩展：')}<code>plugins/&lt;{t('名字')}&gt;/index.js</code>
-              {t('，CommonJS。能注册新工具（todo / jobs / web 就是插件），也能挂在写文件之前 —— 内置的 file-backup 靠这一手，每次改写前自动留底。插件改完不用重启：下一次对话就会用新代码。')}
+              {t('，CommonJS。能注册新工具（todo / jobs 就是插件），也能挂在写文件之前 —— 内置的 file-backup 靠这一手，每次改写前自动留底。插件改完不用重启：下一次对话就会用新代码。')}
             </div>
             <div className="plg-list">
               {tunable.length > 0 && (
@@ -1524,888 +1594,25 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
                 <span>{t('打开')}</span>
               </button>
             </div>
+            <div className="set-line">
+              <label htmlFor="plugin-pack-scope" className="set-k">{t('安装位置')}</label>
+              <select id="plugin-pack-scope" className="set-v" value={packScope} disabled={packLoading}
+                onChange={(e) => setPackScope(e.target.value as import('../../shared/storage').ExtensionInstallScope)}>
+                <option value="user">{t('全局，所有工作区可用')}</option>
+                <option value="workspace" disabled={!info?.workspace}>{t('仅当前工作区')}</option>
+              </select>
+              <button type="button" disabled={packLoading} onClick={() => packInput.current?.click()}>
+                {t('📦 选择并安装 .ensoulpack 扩展包')}
+              </button>
+              <input ref={packInput} type="file" hidden accept=".ensoulpack,.zip" onChange={handleInstallEnsoulPack} />
+            </div>
+            {packFeedback && <div className="set-note mono" role="status">{packFeedback}</div>}
               </section>
             )}
-
-        {page === 'more' && (
-          <section className="set-block">
-            <div className="set-title">{t('扩展生态与运行环境')}</div>
-            <div className="set-note">
-              {t('配置下载镜像加速、管理本地多个 Python 解释器版本，并在各离线套件内按需下载依赖。')}
             </div>
-
-            {/* 1. 顶置：网络与下载镜像加速 */}
-            <div className="more-panel-section">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', width: '100%' }}>
-                <div>
-                  <div className="more-section-title" style={{ margin: 0 }}>{t('下载镜像源加速')}</div>
-                  <div style={{ fontSize: '12px', color: 'var(--dim)', marginTop: '2px' }}>
-                    {t('加速 pip 依赖安装、离线模型拉取与 npm 扩展包下载')}
-                  </div>
-                </div>
-                <select
-                  className="more-input-field mono"
-                  style={{ maxWidth: '300px' }}
-                  value={selectedMirror}
-                  onChange={async (e) => {
-                    const val = e.target.value;
-                    setSelectedMirror(val);
-                    await persistEnv({ mirror: val });
-                  }}
-                >
-                  <option value="tsinghua">{t('清华大学镜像站 (Tsinghua TUNA) [推荐]')}</option>
-                  <option value="aliyun">{t('阿里云开源镜像站 (Aliyun)')}</option>
-                  <option value="tencent">{t('腾讯云软件源 (Tencent Cloud)')}</option>
-                  <option value="huawei">{t('华为开源镜像站 (Huawei Cloud)')}</option>
-                  <option value="ustc">{t('中国科学技术大学 (USTC)')}</option>
-                  <option value="official">{t('官方源 (pypi.org / npmjs.org)')}</option>
-                  <option value="custom">{t('自定义镜像源')}</option>
-                </select>
-              </div>
-
-              {selectedMirror === 'custom' && (
-                <div style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
-                  <input
-                    type="text"
-                    className="more-input-field mono"
-                    placeholder={t('PyPI 镜像 URL，如 https://pypi.tuna.tsinghua.edu.cn/simple')}
-                    value={customPypi}
-                    onChange={(e) => setCustomPypi(e.target.value)}
-                  />
-                  <button
-                    className="more-action-btn"
-                    onClick={async () => {
-                      await persistEnv({ customPypi, customNpm });
-                      setMoreFeedback('自定义镜像地址已保存');
-                    }}
-                  >
-                    保存
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* 2. Python 解释器管理 */}
-            <div className="more-panel-section">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
-                <div style={{ flex: '1 1 240px' }}>
-                  <div className="more-section-title" style={{ margin: 0 }}>{t('Python 解释器管理')}</div>
-                  <div style={{ fontSize: '12px', color: 'var(--dim)', marginTop: '2px' }}>
-                    {t('管理本地多个 Python 版本，离线模型与脚本执行将调用当前激活的解释器')}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
-                  <button
-                    className="more-action-btn"
-                    style={{ fontSize: '12px', padding: '6px 14px', whiteSpace: 'nowrap' }}
-                    onClick={() => setShowAddPy((v) => !v)}
-                  >
-                    {showAddPy ? '取消添加' : '+ 添加 Python 版本'}
-                  </button>
-                </div>
-              </div>
-
-              {/* 添加 Python 面板：默认联网下载，支持切到指定本地路径 */}
-              {showAddPy && (
-                <div style={{ background: 'var(--panel)', border: '1px solid var(--line)', borderRadius: '6px', padding: '12px', marginTop: '12px' }}>
-                  <div style={{ display: 'flex', gap: '12px', borderBottom: '1px solid var(--line)', paddingBottom: '8px', marginBottom: '10px' }}>
-                    <button
-                      type="button"
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: '2px 6px',
-                        cursor: 'pointer',
-                        fontSize: '12px',
-                        fontWeight: pyAddTab === 'download' ? 600 : 400,
-                        color: pyAddTab === 'download' ? 'var(--accent)' : 'var(--dim)',
-                        borderBottom: pyAddTab === 'download' ? '2px solid var(--accent)' : '2px solid transparent',
-                        borderRadius: 0,
-                      }}
-                      onClick={() => setPyAddTab('download')}
-                    >
-                      联网快速下载 (推荐)
-                    </button>
-                    <button
-                      type="button"
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: '2px 6px',
-                        cursor: 'pointer',
-                        fontSize: '12px',
-                        fontWeight: pyAddTab === 'custom' ? 600 : 400,
-                        color: pyAddTab === 'custom' ? 'var(--accent)' : 'var(--dim)',
-                        borderBottom: pyAddTab === 'custom' ? '2px solid var(--accent)' : '2px solid transparent',
-                        borderRadius: 0,
-                      }}
-                      onClick={() => setPyAddTab('custom')}
-                    >
-                      指定本地已有路径
-                    </button>
-                  </div>
-
-                  {pyAddTab === 'download' ? (
-                    <div>
-                      <div style={{ fontSize: '12px', color: 'var(--dim)', marginBottom: '8px' }}>
-                        {t('通过上方已选镜像源高速下载官方便携免配置 Python，解压并自动隔离于工作区环境，不污染系统全局：')}
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        <select
-                          className="more-input-field mono"
-                          style={{ maxWidth: '240px', padding: '6px 10px', fontSize: '12px' }}
-                          value={downloadVer}
-                          onChange={(e) => setDownloadVer(e.target.value)}
-                        >
-                          <option value="3.10.11">{t('Python 3.10.11 (AI 离线库最佳推荐)')}</option>
-                          <option value="3.11.9">{t('Python 3.11.9 (标准稳定版)')}</option>
-                          <option value="3.9.13">{t('Python 3.9.13 (兼容老旧组件)')}</option>
-                        </select>
-                        <button
-                          className="more-action-btn"
-                          style={{
-                            background: 'var(--accent)',
-                            color: '#fff',
-                            border: 'none',
-                            padding: '6px 14px',
-                            fontSize: '12px',
-                            whiteSpace: 'nowrap',
-                          }}
-                          disabled={downloadingPy}
-                          onClick={async () => {
-                            setDownloadingPy(true);
-                            setEnvBusy(true);
-                            setEnvLog('正在通过镜像加速下载便携式 Python ' + downloadVer + '...\n请稍候，下载完成后将自动解压并加入解释器列表。\n');
-                            try {
-                              const res = await api.env.downloadPython(downloadVer);
-                              if (res.ok && res.path) {
-                                setEnvLog((prev) => prev + '\n[完成] 成功安装并就绪: ' + res.path + '\n');
-                                const newId = 'py-' + Date.now();
-                                const newEntry = {
-                                  id: newId,
-                                  name: 'Python ' + downloadVer + ' (便携隔离版)',
-                                  path: res.path,
-                                  version: res.version || ('Python ' + downloadVer),
-                                  available: true,
-                                };
-                                const updated = [...pythons.filter((p) => p.path !== res.path), newEntry];
-                                setPythons(updated);
-                                setActivePythonId(newId);
-                                await persistEnv({ pythons: updated, activePythonId: newId });
-                                await loadEnvData();
-                                setShowAddPy(false);
-                              } else {
-                                setEnvLog((prev) => prev + '\n[错误] 下载安装失败: ' + (res.error || '未知错误') + '\n');
-                              }
-                            } catch (err: any) {
-                              setEnvLog((prev) => prev + '\n[异常] ' + (err?.message || err) + '\n');
-                            } finally {
-                              setDownloadingPy(false);
-                              setEnvBusy(false);
-                            }
-                          }}
-                        >
-                          {downloadingPy ? '正在联网下载解压...' : '立即下载并设为激活'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr auto', gap: '8px', marginBottom: '8px' }}>
-                        <input
-                          type="text"
-                          className="more-input-field"
-                          style={{ fontSize: '12px', padding: '6px 8px' }}
-                          placeholder={t('环境标签，例如: Conda 3.10')}
-                          value={newPyName}
-                          onChange={(e) => setNewPyName(e.target.value)}
-                        />
-                        <input
-                          type="text"
-                          className="more-input-field mono"
-                          style={{ fontSize: '12px', padding: '6px 8px' }}
-                          placeholder={t('例如: D:\\Python310\\python.exe')}
-                          value={newPyPath}
-                          onChange={(e) => setNewPyPath(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="more-action-btn"
-                          style={{ fontSize: '12px', padding: '6px 12px', whiteSpace: 'nowrap' }}
-                          onClick={async () => {
-                            const picked = await api.env?.pickFile?.();
-                            if (picked) setNewPyPath(picked);
-                          }}
-                        >
-                          浏览...
-                        </button>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                        <button
-                          className="more-action-btn"
-                          style={{ fontSize: '12px', padding: '6px 14px', whiteSpace: 'nowrap' }}
-                          disabled={!newPyPath.trim()}
-                          onClick={async () => {
-                            const pathVal = newPyPath.trim();
-                            if (!pathVal) return;
-                            const nameVal = newPyName.trim() || pathVal.replace(/\\/g, '/').split('/').filter(Boolean).slice(-2, -1)[0] || 'Python';
-                            const check = await api.env.testPython(pathVal);
-                            const newEntry = {
-                              id: 'py-' + Date.now(),
-                              name: nameVal,
-                              path: pathVal,
-                              version: check.ok ? check.version : '不可用',
-                              available: check.ok,
-                            };
-                            const updated = [...pythons, newEntry];
-                            setPythons(updated);
-                            setActivePythonId(newEntry.id);
-                            await persistEnv({ pythons: updated, activePythonId: newEntry.id });
-                            await loadEnvData();
-                            setShowAddPy(false);
-                            setNewPyName('');
-                            setNewPyPath('');
-                          }}
-                        >
-                          保存并激活
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* 多版本卡片列表 */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
-                {pythons.map((item) => {
-                  const isActive = item.id === activePythonId;
-                  return (
-                    <div
-                      key={item.id}
-                      className={"py-version-card" + (isActive ? ' active' : '')}
-                    >
-                      <div className="py-version-left">
-                        <div className="py-version-title-row">
-                          <span className="py-version-name">{item.name}</span>
-                          {isActive && (
-                            <span className="env-status-badge ready">
-                              当前激活
-                            </span>
-                          )}
-                          <span className={"env-status-badge " + (item.available ? 'ready' : 'missing')}>
-                            {item.version || (item.available ? '可用' : '不可用')}
-                          </span>
-                        </div>
-                        <div className="py-version-path mono" title={item.path}>
-                          {item.path}
-                        </div>
-                      </div>
-
-                      <div className="py-version-actions">
-                        {!isActive && (
-                          <button
-                            className="more-action-btn"
-                            style={{ fontSize: '11px', padding: '4px 10px', whiteSpace: 'nowrap' }}
-                            onClick={async () => {
-                              setActivePythonId(item.id);
-                              await persistEnv({ activePythonId: item.id });
-                              await loadEnvData();
-                            }}
-                          >
-                            设为当前
-                          </button>
-                        )}
-                        <button
-                          className="more-action-btn"
-                          style={{ fontSize: '11px', padding: '4px 8px', whiteSpace: 'nowrap' }}
-                          onClick={async () => {
-                            const res = await api.env.testPython(item.path);
-                            const updated = pythons.map((p) =>
-                              p.id === item.id ? { ...p, available: res.ok, version: res.ok ? res.version : '不可用' } : p
-                            );
-                            setPythons(updated);
-                            await persistEnv({ pythons: updated });
-                          }}
-                        >
-                          检测
-                        </button>
-                        <button
-                          className='more-action-btn'
-                          style={{ fontSize: '11px', padding: '4px 8px', color: '#ef4444', whiteSpace: 'nowrap' }}
-                          onClick={async () => {
-                            // 以前这里只做 pythons.filter —— 名单干净了，磁盘上一个字节没动。
-                            // 现在先勘察：把「多大、几个文件、能不能真删、谁正抱着它」摆清楚，再决定怎么说。
-                            const info: any = await api.env.inspectPython({ id: item.id, path: item.path, name: item.name }).catch(() => null);
-                            if (!info || info.ok === false) {
-                              window.alert(`${info?.error || t('勘察失败')}\n（只是没看清，什么都没动）`);
-                              return;
-                            }
-
-                            const mb = (info.bytes / 1048576).toFixed(1);
-                            const sizeLine = info.canDelete
-                              ? `磁盘占用：${mb} MB（${info.fileCount} 个文件）`
-                              : t('这是你自己挑的解释器 —— 只会把它从名单里拿掉，磁盘上的东西一个字节都不动。');
-                            const users = (info.inUse || []).filter((x: any) => x.pid);
-                            const killLine = users.length
-                              ? `\n正被 ${users.length} 个进程占着（必须先把它们收掉，否则目录删不干净）：\n` +
-                                users.map((x: any) => `  · PID ${x.pid}（占内存 ${x.memMB} MB）`).join('\n')
-                              : '';
-
-                            // 既没记录要摘、盘上又没东西 —— 直说，别拿一个空确认框糊人
-                            if (!info.canDelete && !info.dirExists && users.length === 0) {
-                              const updated0 = pythons.filter((p) => p.id !== item.id);
-                              setPythons(updated0);
-                              const nextActive0 = isActive ? (updated0[0]?.id || 'py-default') : activePythonId;
-                              setActivePythonId(nextActive0);
-                              await persistEnv({ pythons: updated0, activePythonId: nextActive0 });
-                              await loadEnvData();
-                              return;
-                            }
-
-                            const title = info.canDelete ? t('删除解释器并清盘') : t('从名单里移除解释器');
-                            const ask = info.canDelete
-                              ? t('这会把上面这坨从磁盘上真删掉，放不回来。')
-                              : t('磁盘上的文件不动，只是不再让它出现在这份名单里。');
-                            const tail = users.length ? t('\n收掉这些进程会当场中断它们正在做的事（语音输入那类）。') : '';
-
-                            if (!window.confirm(`【${title}】${item.name}\n${item.path}\n\n${sizeLine}${killLine}\n\n${ask}${tail}`)) return;
-
-                            if (isActive && info.canDelete) {
-                              // 把当前正在跑东西的解释器抽走，脚本会当场没得用 —— 这是独立于「清盘」的一次点头
-                              if (!window.confirm(t('注意：它现在就是当前激活的解释器。删掉之后，正在用它跑的东西会断，得重选一个。'))) return;
-                            }
-
-                            const res: any = await api.env.removePython({ id: item.id, path: item.path }).catch(() => null);
-                            if (!res || res.ok === false) {
-                              window.alert(`${res?.error || t('删除失败')}\n（磁盘上什么都没动）`);
-                              return;
-                            }
-
-                            // 删完重新探一次：否则界面上的「当前激活」和主进程里真存的对不上
-                            await loadEnvData();
-                            await api.env.detect?.().then((d: any) => d && setEnvData(d)).catch(() => {});
-
-                            if (res.disk?.mode === 'refused') {
-                              window.alert(
-                                t('有文件还被占着，没删干净。\n登记已经摘掉了，剩下的残留在「残留解释器目录」里，可以在那儿重试。') +
-                                ((res.disk.leftovers || []).length ? `\n\n首先卡住的：\n${(res.disk.leftovers || []).join('\n')}` : '')
-                              );
-                            } else if (res.disk?.mode === 'deleted') {
-                              setEnvLog((prev) => prev + `\n[环境] 已删除解释器：${item.name}（清掉 ${mb} MB / ${info.fileCount} 个文件）\n`);
-                            }
-                          }}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              {/* 残留解释器目录：以前的「删除」只摘名单不清盘，这些就是那时候留下的账。
-                  只列出来、你点才清 —— 不替你做主。 */}
-              {pyOrphans.length > 0 && (
-                <div style={{ marginTop: '12px', border: '1px solid var(--line)', borderRadius: '6px', padding: '10px 12px' }}>
-                  <div className='more-section-title' style={{ margin: 0 }}>{t('残留解释器目录')}</div>
-                  <div style={{ fontSize: '12px', opacity: 0.75, margin: '4px 0 8px' }}>
-                    {t('这些解释器已经不在上面的名单里了，文件仍占着应用环境目录。清掉它们不影响任何已登记的解释器。')}
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    {pyOrphans.map((o) => (
-                      <div key={o.dir} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: '12px' }}>{o.name}</div>
-                          <div className='mono' style={{ fontSize: '11px', opacity: 0.6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={o.dir}>
-                            {(o.bytes / 1048576).toFixed(1)} MB · {o.files} {t('个文件')}
-                          </div>
-                        </div>
-                        <button
-                          className='more-action-btn'
-                          style={{ fontSize: '11px', padding: '4px 8px', color: '#ef4444', whiteSpace: 'nowrap' }}
-                          onClick={async () => {
-                            if (!window.confirm(`清掉这个残留目录？\n${o.dir}\n${(o.bytes / 1048576).toFixed(1)} MB · ${o.files} 个文件\n\n真删，放不回来。`)) return;
-                            const res: any = await api.env.removeOrphan(o.dir).catch(() => null);
-                            if (!res || res.ok === false) {
-                              window.alert(`${res?.error || t('清理失败')}`);
-                              return;
-                            }
-                            if ((res.leftovers || []).length) {
-                              window.alert(t('还有文件被占着，没删干净：') + '\n' + (res.leftovers || []).slice(0, 6).join('\n'));
-                            } else {
-                              setEnvLog((prev) => prev + `\n[环境] 已清理残留目录：${o.name}（${(res.bytes / 1048576).toFixed(1)} MB）\n`);
-                            }
-                            await loadEnvData();
-                          }}
-                        >
-                          清理
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              </div>
-            </div>
-
-            <PluginResources sections={resourceSections} />
-
-            {/* 3. 官方精选离线组件 */}
-            <div className="more-panel-section">
-              <div className="more-section-title">{t('官方精选离线组件')}</div>
-              <div className="more-section-desc">{t('本地离线 AI 推理与系统级功能，按需下载依赖并启用：')}</div>
-
-              <div className="more-cards-list">
-                {[
-                  {
-                    id: 'computer-control',
-                    name: '电脑控制套件 (OS Agent)',
-                    tag: '系统驱动',
-                    desc: '桌面高清视觉捕捉与键鼠控制，支持紧急制动。',
-                    size: '12 MB',
-                  },
-                  {
-                    id: 'mcp',
-                    name: 'MCP 核心套件',
-                    tag: '开放协议',
-                    desc: 'Anthropic 开源 MCP 生态支持，自动握手外部服务。',
-                    size: '5 MB',
-                  },
-                ].map((item) => {
-                  const targetPlg = (ext?.plugins || []).find((p: any) => p.name === item.id);
-                  const isInstalled = targetPlg ? !!targetPlg.enabled : false;
-                  
-                  const pkgs = envData?.python?.packages;
-                  // 这一格最要紧的是**别把"没查出来"画成"没安装"**：
-                  // 前者点一下重查就知道，后者会让人去做一次白装的 pip install。
-                  const pkgKnown = (envData?.python as any)?.packagesKnown !== false;
-                  const pkgLabel = (v?: boolean) => (v ? '已就绪' : pkgKnown ? '未安装' : '未检测到');
-
-                  return (
-                    <div className="more-card-item" key={item.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', flexWrap: 'wrap' }}>
-                            <span className="more-card-name">{item.name}</span>
-                            <span className="more-card-tag">{item.tag}</span>
-                            <span style={{ fontSize: '11px', color: 'var(--dim)' }}>{item.size}</span>
-                            
-                          </div>
-                          <div className="more-card-desc">{item.desc}</div>
-                        </div>
-                        <button
-                          className={'fx-switch' + (isInstalled ? ' is-on' : '')}
-                          disabled={moreLoading}
-                          onClick={async () => {
-                            setMoreLoading(true);
-                            setMoreFeedback('正在更新 ' + item.name + '...');
-                            try {
-                              const nextState = !isInstalled;
-                              if (nextState) {
-                                setMoreFeedback('正在部署 ' + item.name + '...');
-                                if (item.id) await toggleExt('plugin', item.id, true);
-                                setMoreFeedback(item.name + ' 已启用并就绪，已同步到插件列表。');
-                              } else {
-                                setMoreFeedback('正在停用 ' + item.name + '...');
-                                if (item.id) await toggleExt('plugin', item.id, false);
-                                setMoreFeedback(item.name + ' 已停用。');
-                              }
-                            } catch (err: any) {
-                              setMoreFeedback('操作失败: ' + (err?.message || err));
-                            } finally {
-                              setMoreLoading(false);
-                            }
-                          }}
-                        >
-                          <i />
-                        </button>
-                      </div>
-
-                                          </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 4. 安装外部扩展包 */}
-            <div className="more-panel-section">
-              <div className="more-section-title">{t('安装外部扩展包')}</div>
-              <div className="more-section-desc">{t('输入 npm 包名或 Git 仓库地址，直接拉取并加载：')}</div>
-              
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ marginRight: 12 }}>
-                  {t('安装位置')} {' '}
-                  <select value={packScope} disabled={moreLoading} onChange={(e) => setPackScope(e.target.value as import('../../shared/storage').ExtensionInstallScope)}>
-                    <option value="user">{t('全局，所有工作区可用')}</option>
-                    <option value="workspace" disabled={!info?.workspace}>{t('仅当前工作区')}</option>
-                  </select>
-                </label>
-                <label className="more-action-btn" style={{ display: 'inline-flex', alignItems: 'center', cursor: 'pointer', padding: '6px 14px' }}>
-                  {t('📦 选择并安装 .ensoulpack 扩展包')}
-                  <input type="file" accept=".ensoulpack,.zip" style={{ display: 'none' }} onChange={handleInstallEnsoulPack} />
-                </label>
-              </div>
-              <div className="more-input-group">
-                <input
-                  type="text"
-                  className="more-input-field mono"
-                  placeholder={t('例如：ensoul-plugin-terminal 或 https://github.com/...')}
-                  value={moreUrl}
-                  onChange={(e) => setMoreUrl(e.target.value)}
-                />
-                <button
-                  className="more-action-btn"
-                  disabled={!moreUrl.trim() || moreLoading}
-                  onClick={async () => {
-                    const target = moreUrl.trim();
-                    if (!target) return;
-                    setMoreLoading(true);
-                    setMoreFeedback('正在安装 ' + target + '...');
-                    try {
-                      const res = await api.command?.run?.('npm install ' + target + ' --no-audit') || '';
-                      await load();
-                      setMoreFeedback('安装成功: ' + (res.trim() || '完成'));
-                      setMoreUrl('');
-                    } catch (err: any) {
-                      setMoreFeedback('安装失败: ' + (err?.message || err));
-                    } finally {
-                      setMoreLoading(false);
-                    }
-                  }}
-                >
-                  {moreLoading ? '正在安装...' : '安装'}
-                </button>
-              </div>
-              {moreFeedback && <div className="more-feedback mono">{moreFeedback}</div>}
-            </div>
-          </section>
-        )}
           </div>
         </div>
-
-      </div>
-    </div>
-  );
-}
-
-/**
- * 一个插件在设置面板里的样子：一行标题（名字 + 一句说明 + 启用开关），点开是它的全部 ——
- * 参数就在里面就地改。
- *
- * 为什么要展开：一个插件声明的参数不展开就没地方看见；而"启用/停用"只是它的两个状态之一，
- * 不该占满整行 —— 参数、工具、面板类型、目录都是回头要查的东西，收在同一格里最省事。
- */
-/**
- * 一条技能在设置里的样子：一行标题，点开是它自己的详情。
- *
- * 详情**就地落在这一条下面**（说明全文 + 正文 + 它在哪个目录里），
- * 不再往页面下方摆一个"技能预览"窗口 —— 那种窗口一屏技能时跟哪一行都对不上号。
- * 正文按需读：没展开过就不去翻那个文件。
- */
-function SkillRow({
-  skill,
-  open,
-  onOpen,
-  onEnable,
-}: {
-  skill: ExtSnapshot['skills'][number];
-  open: boolean;
-  onOpen(): void;
-  onEnable(on: boolean): void;
-}) {
-  const [text, setText] = useState<string | null>(null);
-  const [err, setErr] = useState('');
-
-  useEffect(() => {
-    if (!open || text !== null) return;
-    let dead = false;
-    api.ext
-      .readSkill(skill.name)
-      .then((t) => {
-        if (!dead) setText(t);
-      })
-      .catch((e: any) => {
-        if (!dead) setErr(String(e?.message ?? e));
-      });
-    return () => {
-      dead = true;
-    };
-  }, [open, skill.name, text]);
-
-  const size = skill.bytes < 1024 ? `${skill.bytes}B` : `${(skill.bytes / 1024).toFixed(1)}k`;
-
-  return (
-    <div className={`ext-skill${skill.enabled ? '' : ' is-off'}${open ? ' is-open' : ''}`}>
-      <div className="ext-skill-head" onClick={onOpen} title={open ? '收起' : '展开：说明、正文、它在哪个目录'}>
-        <span className="plg-caret">▸</span>
-        <span className="ext-name">{skill.name}</span>
-        <span className="ext-desc" title={skill.description ? t(skill.description) : undefined}>
-          {t(skill.description) || t('（没写说明）')}
-        </span>
-        <span className="ext-src" title={skill.root}>
-          {skill.source}
-        </span>
-        <span className="ext-size">{size}</span>
-        <button
-          onClick={(e) => {
-            e.stopPropagation(); // 别顺手把这一行也展开了
-            onEnable(!skill.enabled);
-          }}
-        >
-          {skill.enabled ? '停用' : '启用'}
-        </button>
-      </div>
-
-      {open && (
-        <div className="ext-skill-body">
-          <div className="ext-skill-desc">{t(skill.description) || t('（没写说明）')}</div>
-          <div className="ext-skill-path mono">{skill.root}</div>
-          {err ? (
-            <div className="ext-blank">正文读不出来：{err}</div>
-          ) : text === null ? (
-            <div className="ext-blank">{t('读正文…')}</div>
-          ) : (
-            <pre className="ext-skill-pre">{text}</pre>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function PluginRow({
-  p,
-  open,
-  onOpen,
-  onEnable,
-  onParam,
-}: {
-  p: PluginInfo;
-  open: boolean;
-  onOpen(): void;
-  onEnable(on: boolean): void;
-  onParam(plugin: string, key: string, value: string | number | boolean | null): void;
-}) {
-  const changed = p.params.filter((d) => p.values[d.key] !== d.default).length;
-  /** 展开着的工具们 —— 工具各自一条，点开看它自己是干什么的，开几个显示几个 */
-  const openTool = useOpenKeys();
-  return (
-    <div className={`plg-row${p.enabled ? '' : ' is-off'}${open ? ' is-open' : ''}`}>
-      <div className="plg-head" onClick={onOpen} title={open ? '收起' : '展开：参数、工具、目录'}>
-        <span className="plg-caret">▸</span>
-        <span className="plg-name">{p.name}</span>
-
-        <span className="plg-desc">{p.error ? t('出错：{err}', { err: t(p.error) }) : t(p.description) || t('（没写说明）')}</span>
-        {p.params.length > 0 && (
-          <span className={`plg-badge${changed ? ' is-dirty' : ''}`} title={changed ? `改过 ${changed} 项` : '没改过'}>
-            {p.params.length} 项可调
-            {changed ? ` · 改了 ${changed}` : ''}
-          </span>
-        )}
-        <button
-          onClick={(e) => {
-            e.stopPropagation(); // 别顺手把这一行也展开了
-            onEnable(!p.enabled);
-          }}
-        >
-          {p.enabled ? '停用' : '启用'}
-        </button>
-      </div>
-
-      {open && (
-        <div className="plg-body">
-          <div className="plg-meta">
-            <span>面板：{p.panel ? `${p.panel.kind}（${p.panel.label}）` : '—'}</span>
-            <span className="mono">{p.dir}</span>
-          </div>
-
-          {/* 工具逐条列、逐条展开 —— 挤成一行「工具：a、b、c」的话，
-              每个工具自己干什么就永远看不见了（长了还会被切掉） */}
-          <div className="plg-tools">
-            <div className="plg-tools-title">工具{p.tools.length ? ` · ${p.tools.length} 个` : ''}</div>
-            {p.tools.length === 0 ? (
-              <div className="plg-none">{t('没注册工具 —— 纯后台插件。')}</div>
-            ) : (
-              p.tools.map((t) => (
-                <div className={`plg-tool${openTool.has(t.name) ? ' is-open' : ''}`} key={t.name}>
-                  <div
-                    className="plg-tool-head"
-                    onClick={() => openTool.toggle(t.name)}
-                    title={openTool.has(t.name) ? '收起' : '展开：这个工具是干什么的'}
-                  >
-                    <span className="plg-caret">▸</span>
-                    <span className="plg-tool-name mono">{t.name}</span>
-                    <span className="plg-tool-desc">{t.description || '（没写说明）'}</span>
-                  </div>
-                  {openTool.has(t.name) && (
-                    <div className="plg-tool-body">
-                      {t.description || '（这个工具没写说明 —— 模型看到的也只有名字）'}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-
-          {p.params.length === 0 ? (
-            <div className="plg-none">
-              {t('没有可调参数 —— 要么它没什么需要调的，要么该在插件的')} <code>params</code> {t('里声明出来。')}
-            </div>
-          ) : (
-            p.params.map((d) => (
-              <ParamField key={d.key} decl={d} value={p.values[d.key]} onSet={(v) => onParam(p.name, d.key, v)} />
-            ))
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
- * 一条参数控件。两个讲究：
- *
- *   · 开关和下拉**点下去就生效**（那一下就是决定）；文字和数字**离开这一格才提交**
- *     （onBlur / 回车）。因为改一条参数会让整个插件重新准备一次 —— 每敲一个字符来一次太吵。
- *   · 值跟默认不一样时右边冒出"恢复默认"：调过什么一眼看得见，也都回得去。
- */
-function ParamField({
-  decl,
-  value,
-  onSet,
-}: {
-  decl: PluginParamDecl;
-  value: string | number | boolean;
-  onSet(v: string | number | boolean | null): void;
-}) {
-  const [draft, setDraft] = useState(String(value ?? ''));
-  // 本地即时响应状态，用户点击选中那一毫秒立刻展示并锁定，绝不回弹
-  const [selectedVal, setSelectedVal] = useState<string>(String(value ?? decl.default ?? ''));
-  const [deviceOptions, setDeviceOptions] = useState<{ value: string; label: string }[]>(
-    () => (decl.options && decl.options.length ? decl.options : []),
-  );
-
-  useEffect(() => {
-    setDraft(String(value ?? ''));
-    if (value !== undefined && value !== null) {
-      setSelectedVal(String(value));
-    }
-  }, [value]);
-
-  const dirty = value !== decl.default;
-
-  /**
-   * 插件的参数里声明 `optionsFrom: 'audio-inputs'` 时，选项得**枚举这台机器的麦克风**。
-   * 这是核心给的通用机制（插件只说"选项从哪来"，枚举的事核心做）—— 从前那份枚举结果
-   * 存在一个**模块级**变量里，于是同一次会话里几块设置页会互相抢；现在归这块面板自己。
-   */
-  const audioScanned = useRef<{ value: string; label: string }[] | null>(null);
-  useEffect(() => {
-    if (decl.optionsFrom !== 'audio-inputs') return;
-    let alive = true;
-    const scan = async () => {
-      if (audioScanned.current) {
-        setDeviceOptions(audioScanned.current);
-        return;
-      }
-      try {
-        if (!navigator.mediaDevices?.enumerateDevices) return;
-        // 先要一次权限：没授权的设备名是一串空标签，选了也认不出是哪一只
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          stream.getTracks().forEach((track) => track.stop());
-        } catch {
-          /* 用户没给权限：照样列出来，标签差点也比空着强 */
-        }
-        const devs = await navigator.mediaDevices.enumerateDevices();
-        const list = devs
-          .filter((d) => d.kind === 'audioinput')
-          .map((d, i) => ({ value: d.deviceId || String(i), label: d.label || t('麦克风 {n}', { n: i + 1 }) }));
-        if (!list.length) return;
-        audioScanned.current = list;
-        if (alive) setDeviceOptions(list);
-      } catch {
-        /* 枚举不动就沿用声明里给的选项 */
-      }
-    };
-    void scan();
-    return () => {
-      alive = false;
-    };
-  }, [decl]);
-
-  const commit = () => {
-    if (decl.type === 'number') {
-      const n = Number(draft);
-      if (!Number.isFinite(n)) {
-        setDraft(String(value ?? ''));
-        return;
-      }
-      if (n !== value) onSet(n);
-      return;
-    }
-    if (draft !== String(value ?? '')) onSet(draft);
-  };
-
-  return (
-    <div className={'plg-param' + (dirty ? ' is-dirty' : '')}>
-      <span className="plg-param-label" title={decl.hint || ''}>
-        {decl.label}
-        <span className="plg-param-hint">{decl.hint || ''}</span>
-      </span>
-
-      <span className="plg-param-input">
-        {decl.type === 'bool' ? (
-          <input type="checkbox" checked={value === true} onChange={(e) => onSet(e.target.checked)} />
-        ) : decl.type === 'select' ? (
-          <select
-            value={selectedVal}
-            onChange={(e) => {
-              const val = e.target.value;
-              setSelectedVal(val);
-              onSet(val);
-            }}
-          >
-            {(() => {
-              const opts = ((decl as any).optionsFrom === 'audio-inputs' ? deviceOptions : decl.options) ?? [];
-              const hasCurr = opts.some((o) => o.value === selectedVal);
-              const finalOpts = hasCurr || !selectedVal ? opts : [...opts, { value: selectedVal, label: selectedVal }];
-              return finalOpts.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ));
-            })()}
-          </select>
-        ) : decl.multiline ? (
-          <textarea value={draft} rows={3} onChange={(e) => setDraft(e.target.value)} onBlur={commit} />
-        ) : (
-          <input
-            type={decl.type === 'number' ? 'number' : 'text'}
-            value={draft}
-            min={decl.min}
-            max={decl.max}
-            step={decl.step}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-            }}
-          />
-        )}
-      </span>
-
-      <span className="plg-param-tail">
-        {decl.type === 'number' && (decl.min !== undefined || decl.max !== undefined) && (
-          <span className="plg-param-range">
-            {(decl.min ?? '-∞')}–{(decl.max ?? '∞')}
-          </span>
-        )}
-        {dirty && (
-          <button className="plg-reset" onClick={() => { onSet(null); setSelectedVal(String(decl.default ?? '')); }} title={'恢复默认：' + String(decl.default)}>
-            恢复默认
-          </button>
-        )}
-      </span>
-    </div>
+    </>,
   );
 }
 
@@ -2634,9 +1841,11 @@ function ProviderForm({
   const [models, setModels] = useState<ModelDraft[]>(() => (draft.models.length ? draft.models.map(modelDraftOf) : [modelDraftOf()]));
   /** 展开着的价目们 —— 想同时看/改几个模型的价都行，开几个显示几个 */
   const openModels = useOpenKeys();
-  /** 「单价」按钮自己当浮层的锚点：浮层挂在 body 上，位置靠这个按钮的坐标算 */
-    const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [hasKey, setHasKey] = useState(false);
+  const saveRequest = useRef<symbol | null>(null);
+  const lookupRequest = useRef<symbol | null>(null);
   /** 正在问服务端要模型清单；fetched 是问完那句话（有几个，或哪儿不对） */
   const [fetching, setFetching] = useState(false);
   const [fetched, setFetched] = useState('');
@@ -2645,9 +1854,30 @@ function ProviderForm({
   /** 选单和那排按钮一起看：点到这外面就收起来 */
   const pickerRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    void api.providers.catalog().then((list) => setHasKey(Boolean(list.find((p) => p.key === draft.key)?.hasKey)));
+  useLayoutEffect(() => () => {
+    saveRequest.current = null;
+    lookupRequest.current = null;
   }, [draft.key]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const list = await api.providers.catalog();
+        if (!cancelled && Array.isArray(list)) setHasKey(Boolean(list.find(p => p?.key === draft.key)?.hasKey));
+      } catch {
+        // 密钥状态只用于占位提示，加载失败也可以继续编辑。
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [draft.key]);
+
+  const resetLookup = () => {
+    lookupRequest.current = null;
+    setFetching(false);
+    setPickable(null);
+    setFetched('');
+  };
 
   const setModel = (i: number, patch: Partial<ModelDraft>) =>
     setModels((ms) => ms.map((m, j) => (j === i ? { ...m, ...patch } : m)));
@@ -2655,6 +1885,11 @@ function ProviderForm({
   // 选单开着的时候：点别处或按 Esc 就收起来（按钮自己那一段不算"别处"）
   useEffect(() => {
     if (!pickable) return;
+    /*
+     * 选单也是一层：进栈，于是设置那一层的 Esc / Tab 判断会让位给它 ——
+     * 不然按一下 Esc 连同整个设置一起关掉，人只是想收起这张选单。
+     */
+    const lid = pushLayer();
     const onDown = (e: MouseEvent) => {
       if (!pickerRef.current?.contains(e.target as Node)) setPickable(null);
     };
@@ -2664,6 +1899,7 @@ function ProviderForm({
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
+      dropLayer(lid);
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
@@ -2674,30 +1910,51 @@ function ProviderForm({
    * 挑哪个加哪个 —— 一次拉回几十个模型全落进目录，那是给人添乱。
    */
   const fetchModels = async () => {
+    if (lookupRequest.current || saveRequest.current) return;
     if (pickable) {
       setPickable(null);
       return;
     }
+    const request = Symbol();
+    lookupRequest.current = request;
     setFetching(true);
     setFetched('');
-    const r = await api.providers.models({ key: draft.key, baseUrl: baseUrl.trim(), apiKey });
-    setFetching(false);
-    if (r.error) {
-      setFetched(`没拉到：${r.error}`);
-      return;
+    try {
+      const result = await api.providers.models({ key: draft.key, baseUrl: baseUrl.trim(), apiKey });
+      if (lookupRequest.current !== request) return;
+      if (result?.error) throw new Error(result.error);
+      if (!Array.isArray(result?.models) || result.models.some(model => !model || typeof model.id !== 'string' || typeof model.name !== 'string')) {
+        throw new Error(t('这个地址没给出模型列表'));
+      }
+      setPickable(result.models);
+      setFetched(t('服务端有 {count} 个', { count: result.models.length }));
+    } catch (error) {
+      if (lookupRequest.current !== request) return;
+      const detail = error instanceof Error ? error.message : '';
+      setFetched(detail ? `${t('拉取失败')} · ${detail}` : t('拉取失败'));
+    } finally {
+      if (lookupRequest.current === request) {
+        lookupRequest.current = null;
+        setFetching(false);
+      }
     }
-    setPickable(r.models);
-    setFetched(`服务端有 ${r.models.length} 个`);
   };
 
   /** 从选单里挑一个：只把这一条加进目录（价格照旧留空，点那一行再填） */
   const addFromPicker = (m: CatalogModel) => {
-    setModels((ms) => [...ms, { id: m.id, name: m.name || m.id, ctx: '', price: draftOfPrice(undefined) }]);
+    if (saveRequest.current) return;
+    const id = m.id.trim();
+    if (!id) return;
+    setModels(ms => ms.some(model => model.id.trim() === id) ? ms : [...ms, modelDraftOf({ id, name: m.name || id })]);
   };
 
   const save = async () => {
+    if (saveRequest.current) return;
+    const request = Symbol();
+    saveRequest.current = request;
     setBusy(true);
-    const list = await api.providers.save({
+    setSaveError('');
+    const submitted: ProviderDraft = {
       key: draft.key,
       label: label.trim() || draft.key,
       api: apiProto || 'openai-completions',
@@ -2710,19 +1967,41 @@ function ProviderForm({
           const ctx = Number(m.ctx.trim());
           return {
             id: m.id.trim(),
-            name: (m.name || m.id).trim(),
+            name: m.name.trim() || m.id.trim(),
             // 窗口填了才带上：留空就是「没填」，主进程那边按 128K 兜底，而不是存一个 0 进去
             ...(m.ctx.trim() && Number.isFinite(ctx) && ctx > 0 ? { contextWindow: Math.floor(ctx) } : {}),
             ...(price ? { price } : {}),
           };
         }),
-    });
-    setBusy(false);
-    onSaved(list);
+    };
+    try {
+      const list = await api.providers.save(submitted);
+      if (saveRequest.current !== request) return;
+      const saved = Array.isArray(list) ? list.find(provider => provider?.key === submitted.key) : undefined;
+      if (!saved || saved.label !== submitted.label || saved.api !== submitted.api || saved.baseUrl !== submitted.baseUrl
+        || (submitted.apiKey && saved.hasKey !== true) || !Array.isArray(saved.models) || saved.models.length !== submitted.models.length
+        || !submitted.models.every((model, index) => {
+          const returned = saved.models[index];
+          return returned?.id === model.id && returned.name === model.name && returned.contextWindow === model.contextWindow
+            && JSON.stringify(returned.price) === JSON.stringify(model.price);
+        })) {
+        throw new Error(t('未收到有效的提供方保存回执。'));
+      }
+      onSaved(list);
+    } catch (error) {
+      if (saveRequest.current !== request) return;
+      const why = error instanceof Error && error.message ? error.message : t('未收到有效的提供方保存回执。');
+      setSaveError(t('保存失败：{why}', { why }));
+    } finally {
+      if (saveRequest.current === request) {
+        saveRequest.current = null;
+        setBusy(false);
+      }
+    }
   };
 
   return (
-    <div className="pv-form">
+    <fieldset className="pv-form" disabled={busy} style={{ marginInline: 0, minInlineSize: 0 }} data-ensoul-refresh-draft="true">
       <div className="pv-form-head">{isNew ? '添加提供方' : `编辑 ${draft.label}`}</div>
 
       <label className="pv-field">
@@ -2735,7 +2014,7 @@ function ProviderForm({
         <input
           value={apiKey}
           type="password"
-          onChange={(e) => setApiKey(e.target.value)}
+          onChange={(e) => { setApiKey(e.target.value); resetLookup(); }}
           placeholder={hasKey ? '已配置 —— 输入新值可替换' : 'sk-...'}
         />
       </label>
@@ -2754,7 +2033,7 @@ function ProviderForm({
         <span>{t('API 地址')}</span>
         <input
           value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
+          onChange={(e) => { setBaseUrl(e.target.value); resetLookup(); }}
           placeholder="https://api.deepseek.com"
           spellCheck={false}
         />
@@ -2830,14 +2109,14 @@ function ProviderForm({
           onClick={() => void fetchModels()}
           title={t('用上面的地址和密钥问服务端有哪些模型')}
         >
-          {fetching ? '正在拉取…' : pickable ? '▾ 收起清单' : '▾ 列出可用模型'}
+          {fetching ? t('正在拉取…') : pickable ? t('▾ 收起清单') : t('▾ 列出可用模型')}
         </button>
-        {fetched && <span className="pv-fetch-state">{fetched}</span>}
+        {fetched && <span className="pv-fetch-state" role="status">{fetched}</span>}
         {pickable && (
           <div className="pv-picker">
             {pickable.length === 0 && <div className="pv-picker-note">{t('这个地址没给出模型列表')}</div>}
             {pickable.map((m) => {
-              const added = models.some((x) => x.id.trim() === m.id);
+              const added = models.some(x => x.id.trim() === m.id.trim());
               return (
                 <button
                   key={m.id}
@@ -2855,12 +2134,13 @@ function ProviderForm({
         )}
       </div>
 
+      {saveError && <div className="set-read-error" role="alert">{saveError}</div>}
       <div className="pv-form-actions">
-        <button onClick={onCancel}>{t('取消')}</button>
-        <button className="primary" disabled={busy} onClick={() => void save()}>
-          保存
+        <button type="button" onClick={onCancel}>{t('取消')}</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
+          {busy ? t('正在保存…') : t('保存')}
         </button>
       </div>
-    </div>
+    </fieldset>
   );
 }

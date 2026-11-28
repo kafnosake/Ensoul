@@ -1,8 +1,10 @@
 /// <reference types="vite/client" />
 import * as React from 'react';
 import { BUILTIN_KINDS, defaultLook, defaultSpec } from '../../shared/types';
-import type { PanelFaceProps, PluginInfo, PluginPanelDecl } from '../../shared/types';
+import type { PanelFaceProps, PluginPanelInfo, PluginPanelDecl } from '../../shared/types';
 import { api } from '../core/api';
+import { workspaceNow } from '../core/useWorkspace';
+import { lazyChunk } from '../core/lazy-chunk';
 import { panelType, registerPanelType, unregisterPanelType, type PanelTypeDef } from './registry';
 
 /**
@@ -28,33 +30,65 @@ import { panelType, registerPanelType, unregisterPanelType, type PanelTypeDef } 
  *   变成别的东西。撞上已经装了脸的别的插件，同样先到先得。
  */
 
-/** 插件目录里的脸：`plugins/<名>/panel.tsx` 的默认导出 */
-const faces = import.meta.glob('/plugins/*/panel.tsx', { eager: true }) as Record<
-  string,
-  { default?: React.ComponentType<PanelFaceProps> }
->;
+type Face = React.ComponentType<PanelFaceProps>;
+type BodyProps = Parameters<PanelTypeDef['body']>[0];
+const loaders = import.meta.glob<{ default: Face }>('/plugins/*/panel.tsx');
+// 部分插件样式也用于窗口外壳，继续按原顺序加载。
+import.meta.glob('/plugins/*/panel.css', { eager: true });
 
-/**
- * 插件目录里的皮。这里不看返回值 —— glob 到就等于"它会被打进包里"。
- * 顺序在建制上排在核心样式之后，所以插件想盖核心的样式盖得住。
- */
-const skins = import.meta.glob('/plugins/*/panel.css', { eager: true }) as Record<string, unknown>;
-void skins;
+function createFace(load: () => Promise<{ default: Face }>) {
+  let ready: Face | undefined;
+  let pending: ReturnType<typeof load> | undefined;
+  const preload = () => pending ??= load().then(mod => {
+    ready = mod.default;
+    return mod;
+  }).catch(error => {
+    pending = undefined;
+    throw error;
+  });
+  const Lazy = lazyChunk(preload);
+  function Component({ panel, setText, patchNote }: BodyProps) {
+    const id = panel.id;
+    const workspace = workspaceNow()?.workspace;
+    // 许多插件用 fs 订阅读数。面板和工作区不变时，外壳重绘不应重启订阅。
+    const fs = React.useMemo<PanelFaceProps['fs']>(() => ({
+      read: rel => api.fs.read(rel, id),
+      readJson: rel => api.fs.readJson(rel, id),
+      write: (rel, text) => api.fs.write(rel, text, id),
+      list: (rel, ...options) => api.fs.list(rel, id, ...options),
+    }), [id, workspace]);
+    const patch = React.useCallback<PanelFaceProps['patch']>(value => void api.panel.patch(id, value), [id]);
+    // 截图窗会预载面板。普通窗口首次挂载后保持同一组件，刷新属性不会重置插件的本地状态。
+    const [Mounted] = React.useState<Face>(() => ready ?? Lazy);
+    return <React.Suspense fallback={<div className="body-blank" aria-busy="true" />}>
+      <Mounted panel={panel} setText={setText} patch={patch} fs={fs} {...(patchNote && { patchNote })} />
+    </React.Suspense>;
+  }
+  return { Component, preload };
+}
 
-const faceOf = (plugin: string): React.ComponentType<PanelFaceProps> | undefined =>
-  faces[`/plugins/${plugin}/panel.tsx`]?.default;
+const faces = new Map<string, ReturnType<typeof createFace>>();
+function faceOf(name: string) {
+  const load = loaders[`/plugins/${name}/panel.tsx`];
+  if (!load) return;
+  let face = faces.get(name);
+  if (!face) faces.set(name, face = createFace(load));
+  return face;
+}
 
-/** kind → 装它的插件名；用来判断"该卸的卸、该换的换" */
-const installed = new Map<string, string>();
-/** kind → 声明的指纹；声明改了就重装一次 */
-const prints = new Map<string, string>();
+const installed = new Map<string, { name: string; signature: string; face: ReturnType<typeof createFace> }>();
 
-function makeDef(decl: PluginPanelDecl, face: React.ComponentType<PanelFaceProps>): PanelTypeDef {
-  const Face = face;
+/** 截图窗等目标面板的代码到齐，向用户显示的窗口则在面板内按需加载。 */
+export function preloadPanelFace(kind: string) {
+  return installed.get(kind)?.face.preload();
+}
+
+function makeDef(decl: PluginPanelDecl, Face: React.ComponentType<BodyProps>): PanelTypeDef {
   return {
     kind: decl.kind,
     label: decl.label,
     hint: decl.hint,
+    keepAlive: decl.keepAlive === true,
     floatBare: decl.floatBare === true,
     create: () => ({
       kind: decl.kind,
@@ -63,24 +97,7 @@ function makeDef(decl: PluginPanelDecl, face: React.ComponentType<PanelFaceProps
       look: { ...defaultLook(), showChat: false, ...decl.look },
       spec: { ...defaultSpec('chat'), body: decl.body ?? 'messages', text: decl.text ?? '' },
     }),
-    /**
-     * 给脸的东西就这四样：自己、改自己、读写文件。
-     * **不给全量 api** —— 脸跑在渲染进程，不该绕过停靠树/对话/持久化这些核心。
-     */
-    body: ({ panel, setText }) => (
-      <Face
-        panel={panel}
-        setText={setText}
-        patch={(p) => void api.panel.patch(panel.id, p)}
-        fs={{
-          read: (rel) => api.fs.read(rel),
-          readJson: (rel) => api.fs.readJson(rel),
-          write: (rel, text) => api.fs.write(rel, text),
-          // 要读可能很大的快照时先看大小：超过上限就别读（读回来是一句占位文字，不是 JSON）
-          list: (rel) => api.fs.list(rel),
-        }}
-      />
-    ),
+    body: props => <Face {...props} />,
   };
 }
 
@@ -88,8 +105,8 @@ function makeDef(decl: PluginPanelDecl, face: React.ComponentType<PanelFaceProps
  * 按插件清单装/卸面板类型。**幂等**：清单没变就什么都不做，返回这次动了几种。
  * 外壳挂载时、以及插件启停之后都可以放心调。
  */
-export function installPluginPanels(plugins: PluginInfo[]): number {
-  const want = new Map<string, { decl: PluginPanelDecl; face: React.ComponentType<PanelFaceProps>; name: string }>();
+export function installPluginPanels(plugins: PluginPanelInfo[]): number {
+  const want = new Map<string, { decl: PluginPanelDecl; face: ReturnType<typeof createFace>; name: string }>();
 
   for (const info of plugins) {
     const decl = info.panel;
@@ -101,8 +118,7 @@ export function installPluginPanels(plugins: PluginInfo[]): number {
     }
     // 主 kind + 它认的旧名，一起装 —— 老存档里存的是旧 kind，改名了也得开得出来
     for (const kind of [decl.kind, ...(decl.aliases ?? [])]) {
-      const owner = installed.get(kind);
-      if ((BUILTIN_KINDS as readonly string[]).includes(kind) || (panelType(kind) && owner !== info.name)) {
+      if ((BUILTIN_KINDS as readonly string[]).includes(kind) || want.has(kind) || (panelType(kind) && !installed.has(kind))) {
         console.warn(`[插件 ${info.name}] 面板类型 ${kind} 已被占用（内置或别的插件），这条声明忽略`);
         continue;
       }
@@ -116,16 +132,15 @@ export function installPluginPanels(plugins: PluginInfo[]): number {
     if (want.has(kind)) continue;
     unregisterPanelType(kind);
     installed.delete(kind);
-    prints.delete(kind);
     changed++;
   }
   // 再装：同一插件同样的声明就不重装（免得每轮都 emit 一次、把界面刷一遍）
   for (const [kind, w] of want) {
     const print = JSON.stringify(w.decl) + '|' + kind;
-    if (installed.get(kind) === w.name && prints.get(kind) === print) continue;
-    installed.set(kind, w.name);
-    prints.set(kind, print);
-    registerPanelType(makeDef(w.decl, w.face));
+    const current = installed.get(kind);
+    if (current?.name === w.name && current.signature === print) continue;
+    installed.set(kind, { name: w.name, signature: print, face: w.face });
+    registerPanelType(makeDef(w.decl, w.face.Component));
     changed++;
   }
   return changed;
@@ -134,8 +149,12 @@ export function installPluginPanels(plugins: PluginInfo[]): number {
 /** 外壳挂一次：拉插件清单 → 装配 */
 export async function refreshPluginPanels(): Promise<number> {
   try {
-    const snap = await api.ext.list();
-    return installPluginPanels(snap.plugins ?? []);
+    const navigation = globalThis.performance?.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+    let panels: PluginPanelInfo[] | undefined;
+    try {
+      panels = await api.ext.panels?.(navigation?.type === 'reload');
+    } catch { /* 旧主进程还没有这条通道。 */ }
+    return installPluginPanels(panels ?? (await api.ext.list()).plugins ?? []);
   } catch (e) {
     console.warn('插件面板装配失败：', e);
     return 0;

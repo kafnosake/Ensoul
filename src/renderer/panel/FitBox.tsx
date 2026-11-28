@@ -160,6 +160,15 @@ export function FitBox({ children }: { children: React.ReactNode }) {
 
     const run = () => {
       raf = 0;
+      /*
+       * 正在拖分割线 / 拖会话宽度：这一帧量了也没用。
+       *
+       * probe() 是这一层最贵的一段：遍历 stage 里所有元素读 getComputedStyle（强制样式
+       * 计算），第二趟还要改内联宽度再读一遍 rect（强制布局）。拖动中尺寸每帧都在变，
+       * ResizeObserver 于是每帧喊一次 —— 上千节点 × 每秒 144 次，就是"拖一下卡半天"。
+       * 拖动期间跳过，松手时 body 上的这个类一撤，尺寸稳定下来的那一次会正常量。
+       */
+      if (document.body.classList.contains('is-resizing')) return;
       const p = probe();
       // 会滚 = 弹性内容，自己不碰；量不到内容（还是空的、图没加载完）就按原尺寸
       if (!p || p.scrolling || !p.box.w || !p.box.h) {
@@ -182,10 +191,32 @@ export function FitBox({ children }: { children: React.ReactNode }) {
     // 图片、字体这些异步来的东西加载完，内容尺寸就变了，可 React 不会因此重渲染 ——
     // 靠 load 补一次（load 不冒泡，得用捕获）
     el.addEventListener('load', measure.current, true);
+    /*
+     * 拖动结束（body 上的 is-resizing 撤掉）补量一次。
+     *
+     * 拖动中上面那趟 run() 是直接跳过的，而尺寸在拖动里早就变完了 —— 不会再有一次
+     * ResizeObserver 回调把欠下的这一量叫醒。所以盯着那个类：一撤就重量一次。
+     * 只在类真的变了才触发，平时零代价。
+     */
+    let mo: MutationObserver | undefined;
+    if (typeof MutationObserver !== 'undefined') {
+      // 上一次看到的拖动状态。② 必须同步初始化：挂载时若正拖着（极少数），
+      // 也能在真松手那一帧认出那次翻转。
+      let wasResizing = document.body.classList.contains('is-resizing');
+      mo = new MutationObserver(() => {
+        const now = document.body.classList.contains('is-resizing');
+        // 只认「拖动中 → 拖动结束」这一次翻转。body 上的 class 还会为别的事变
+        // （主题切换、浮层加类…），那些跟尺寸无关，不该惊动最贵的 probe()
+        if (wasResizing && !now) measure.current();
+        wasResizing = now;
+      });
+      mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    }
     measure.current();
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro?.disconnect();
+      mo?.disconnect();
       el.removeEventListener('load', measure.current, true);
     };
   }, []);

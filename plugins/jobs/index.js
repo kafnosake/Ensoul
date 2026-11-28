@@ -217,6 +217,13 @@ module.exports = {
     api.addTool(
       {
         name: 'job_output', kits: ['ops'],
+        /*
+         * 执行器默认 60 秒就熔断，而这个工具 wait:true 最多要等 2 分钟（WAIT_MAX）。
+         * 不在这里显式声明 timeoutMs 的话，等待必然先被执行器杀掉 —— 模型拿到的是
+         * "TOOL_TIMEOUT（超过 60 秒无响应）"，看起来像工具坏了，实际是上限没对齐。
+         * 多留 10 秒余量给读日志和回执。
+         */
+        timeoutMs: WAIT_MAX + 10_000,
         description:
           t('读某个后台任务的输出。默认只给**上次读之后新增的**部分（不重复灌上下文）。')
           + t('wait: true 会等它结束（最多 2 分钟）—— 只有你真的被它挡住时才这么用。')

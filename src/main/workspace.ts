@@ -26,22 +26,30 @@ export function tabGroupsOf(node: DockNode): TabGroup[] {
   return [...tabGroupsOf(node.children[0]), ...tabGroupsOf(node.children[1])];
 }
 
+function findTab(node: DockNode, matches: (tab: TabGroup) => boolean): TabGroup | null {
+  if (isTabGroup(node)) return matches(node) ? node : null;
+  return findTab(node.children[0], matches) ?? findTab(node.children[1], matches);
+}
+
 export function tabById(node: DockNode, tabId: string): TabGroup | null {
-  return tabGroupsOf(node).find((t) => t.id === tabId) ?? null;
+  return findTab(node, tab => tab.id === tabId);
 }
 
 export function firstTabGroup(node: DockNode): TabGroup {
-  return tabGroupsOf(node)[0];
+  return isTabGroup(node) ? node : firstTabGroup(node.children[0]);
 }
 
 /** 面板落在哪个标签组里 */
 export function tabOfPanel(node: DockNode, panelId: string): TabGroup | null {
-  return tabGroupsOf(node).find((t) => t.panels.includes(panelId)) ?? null;
+  return findTab(node, tab => tab.panels.includes(panelId));
 }
 
 function mapTabs(node: DockNode, fn: (t: TabGroup) => TabGroup): DockNode {
   if (isTabGroup(node)) return fn(node);
-  return { ...node, children: [mapTabs(node.children[0], fn), mapTabs(node.children[1], fn)] };
+  const [left, right] = node.children;
+  const a = mapTabs(left, fn);
+  const b = mapTabs(right, fn);
+  return a === left && b === right ? node : { ...node, children: [a, b] };
 }
 
 /** 组的 active 要跟着面板的来去走 */
@@ -65,8 +73,22 @@ export function insertPanel(node: DockNode, tabId: string, panelId: string, inde
   });
 }
 
+/** 整组合并时，当前标签和面板次序随源组一起移动。 */
+export function mergeTabGroup(root: DockNode, tabId: string, moving: TabGroup): DockNode {
+  const moved = new Set(moving.panels);
+  return mapTabs(root, (tab) => tab.id === tabId
+    ? withActive(tab, [...tab.panels.filter((id) => !moved.has(id)), ...moving.panels], moving.active ?? undefined)
+    : tab);
+}
+
 export function removePanel(node: DockNode, panelId: string): DockNode {
-  return mapTabs(node, (t) => (t.panels.includes(panelId) ? withActive(t, t.panels.filter((p) => p !== panelId)) : t));
+  return mapTabs(node, (tab) => {
+    const index = tab.panels.indexOf(panelId);
+    if (index < 0) return tab;
+    const panels = tab.panels.filter((id) => id !== panelId);
+    const neighbor = tab.active === panelId ? panels[Math.min(index, panels.length - 1)] : undefined;
+    return withActive(tab, panels, neighbor);
+  });
 }
 
 /** 同组内往后挪时，索引要补掉自己占的那一格 */
@@ -161,9 +183,38 @@ export function pruneEmptyTabs(node: DockNode): DockNode {
   return walk(node).node;
 }
 
+/**
+ * 把**面板表里已经没有的 id**从树上摘掉（读盘后必须跑一次）。
+ * 按遍历顺序只保留同一 id 的第一个标签。主窗和浮窗读盘时共用 seen，把去重范围扩到所有窗口。
+ *
+ * 哪种情况会留下这种 id：不留痕会话在 load 里按规矩被丢弃（面板对象不进来），
+ * 但停靠树是原样读回来的，里面还留着它的格子；插件 / 旧版本留下的死引用同理。
+ *
+ * 为什么非清不可：渲染层是照着 `panels` 数组下标画标签的，没有面板对象的那几格会被跳过。
+ * 于是"数组第几格"和"第几个看得见的标签"从此差出一段 —— 拖标签排序时插入线整段偏左、
+ * 正好落在空格子上时什么都不画（看着就是"拖到这儿没反应"），松手的落点也跟着错。
+ */
+export function pruneMissingPanels(node: DockNode, alive: Set<string>, seen = new Set<string>()): DockNode {
+  const walk = (n: DockNode): DockNode => {
+    if (isTabGroup(n)) {
+      const panels = n.panels.filter((id) => {
+        if (!alive.has(id) || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      return panels.length === n.panels.length ? n : withActive(n, panels);
+    }
+    return { ...n, children: [walk(n.children[0]), walk(n.children[1])] };
+  };
+  return walk(node);
+}
+
 // ---------------------------------------------------------------- 跨宿主（主窗口 ↔ 浮窗）
 
-export function findPanel(ws: WorkspaceFull, panelId: string): { where: 'main'; tab: TabGroup } | { where: 'floating'; windowId: string; tab: TabGroup } | null {
+export function findPanel(
+  ws: Pick<WorkspaceFull, 'layout' | 'floating'>,
+  panelId: string,
+): { where: 'main'; tab: TabGroup } | { where: 'floating'; windowId: string; tab: TabGroup } | null {
   const inMain = tabOfPanel(ws.layout, panelId);
   if (inMain) return { where: 'main', tab: inMain };
   for (const win of ws.floating) {
@@ -171,6 +222,67 @@ export function findPanel(ws: WorkspaceFull, panelId: string): { where: 'main'; 
     if (tab) return { where: 'floating', windowId: win.id, tab };
   }
   return null;
+}
+
+/** 只改包含目标标签的分支。重复选中不算布局变更。 */
+export function activatePanel(ws: WorkspaceFull, id: string): WorkspaceFull {
+  const at = findPanel(ws, id);
+  if (!at || at.tab.active === id) return ws;
+  const select = (tab: TabGroup) => tab === at.tab ? { ...tab, active: id } : tab;
+  if (at.where === 'main') return { ...ws, layout: mapTabs(ws.layout, select) };
+  return { ...ws, floating: ws.floating.map(win =>
+    win.id === at.windowId ? { ...win, root: mapTabs(win.root, select) } : win) };
+}
+
+export interface ClosedTabPlacement {
+  tabId: string;
+  windowId?: string;
+  index: number;
+  previous?: string;
+  next?: string;
+}
+
+export function closedTabPlacement(ws: WorkspaceFull, panelId: string): ClosedTabPlacement | undefined {
+  const at = findPanel(ws, panelId);
+  if (!at) return;
+  const index = at.tab.panels.indexOf(panelId);
+  return {
+    tabId: at.tab.id,
+    windowId: at.where === 'floating' ? at.windowId : undefined,
+    index,
+    previous: at.tab.panels[index - 1],
+    next: at.tab.panels[index + 1],
+  };
+}
+
+/** 原标签组可以随拖放换窗；组已消失时才退回源窗口或主窗口。 */
+export function placeClosedPanel(ws: WorkspaceFull, panelId: string, placement?: ClosedTabPlacement): WorkspaceFull {
+  const originalWindow = ws.floating.find((win) => win.id === placement?.windowId);
+  const originalRoot = originalWindow?.root ?? ws.layout;
+  let window = originalWindow;
+  let tab = placement ? tabById(originalRoot, placement.tabId) : null;
+  if (placement && !tab) {
+    const movedToMain = tabById(ws.layout, placement.tabId);
+    const movedToWindow = movedToMain ? undefined : ws.floating.find((win) => tabById(win.root, placement.tabId));
+    if (movedToMain || movedToWindow) {
+      window = movedToWindow;
+      tab = movedToMain ?? tabById(movedToWindow!.root, placement.tabId);
+    }
+  }
+
+  const tabId = tab?.id ?? firstTabGroup(originalRoot).id;
+  const target: DockTarget = window
+    ? { where: 'floating', windowId: window.id, tabId, mode: 'center' }
+    : { where: 'main', tabId, mode: 'center' };
+  let index: number | undefined;
+  if (tab && placement) {
+    const beforeNext = placement.next === undefined ? -1 : tab.panels.indexOf(placement.next);
+    const afterPrevious = placement.previous === undefined ? -1 : tab.panels.indexOf(placement.previous);
+    if (beforeNext >= 0) index = beforeNext;
+    else if (afterPrevious >= 0) index = afterPrevious + 1;
+    else if (Number.isSafeInteger(placement.index)) index = placement.index;
+  }
+  return dockPanel(ws, panelId, target, index);
 }
 
 /** 把一个面板摘出它所在的树 */
@@ -186,22 +298,38 @@ export function removeEverywhere(ws: WorkspaceFull, panelId: string): WorkspaceF
 export function dockPanel(ws: WorkspaceFull, panelId: string, target: DockTarget, index?: number): WorkspaceFull {
   const root = target.where === 'main' ? ws.layout : (ws.floating.find((w) => w.id === target.windowId)?.root ?? null);
   if (!root) return ws;
+  const { mode } = target;
+  const merge = mode === 'center' || mode === 'tabs';
+  if ((merge || !target.root) && !tabById(root, target.tabId)) return ws;
 
   let next: DockNode;
-  if (target.mode === 'center' || target.mode === 'tabs') {
+  if (merge) {
     next = insertPanel(root, target.tabId, panelId, index);
   } else if (target.root) {
     // 根上的侧窗：不看树里已经分了几块，直接在最外层一分为二
     const freshId = newId('tabs');
-    next = insertPanel(insertRootBeside(root, target.mode, makeTabGroup(freshId)), freshId, panelId);
+    next = insertPanel(insertRootBeside(root, mode, makeTabGroup(freshId)), freshId, panelId);
   } else {
     const freshId = newId('tabs');
-    const split = splitTabGroup(root, target.tabId, target.mode, freshId);
+    const split = splitTabGroup(root, target.tabId, mode, freshId);
     next = insertPanel(split, freshId, panelId);
   }
 
   if (target.where === 'main') return { ...ws, layout: next };
   return { ...ws, floating: ws.floating.map((w) => (w.id === target.windowId ? { ...w, root: next } : w)) };
+}
+
+/** 创建面板时，原落点过期就选该窗口的第一组；窗口已关闭则放到主窗。 */
+export function placeNewPanel(ws: WorkspaceFull, id: string, target?: DockTarget, index?: number): WorkspaceFull {
+  if (target) {
+    const placed = dockPanel(ws, id, target, index);
+    if (placed !== ws) return placed;
+    if (target.where === 'floating') {
+      const win = ws.floating.find((item) => item.id === target.windowId);
+      if (win) return dockPanel(ws, id, { ...target, tabId: firstTabGroup(win.root).id, mode: 'center' });
+    }
+  }
+  return { ...ws, layout: insertPanel(ws.layout, firstTabGroup(ws.layout).id, id, target ? undefined : index) };
 }
 
 /** 面板表里所有面板的去处，用于找出孤儿（不在任何树里） */

@@ -67,11 +67,10 @@ const LEGACY_NOTE_PREFIX = t('【来自便签】');
 /**
  * 投递账本：**哪块白板的哪句话投给了谁**（渲染层写、这里读）。
  *
- * 为什么非要单独记一笔：用户要的是"除了固定前缀，别的都不许影响视线" ——
- * 来源白板、甲方是谁，一个字都不能混进员工看到的那句话里。
- * 于是"来源"只能存在这儿，回执时按员工当前面板反查，才知道该钉回哪块白板、双击该跳谁。
+ * 来源白板和发起方只写入投递账本。处理回执时据此查找对应白板和跳转目标。
  */
 const DROP_FILE = '.ensoul/state/notes.drop.json';
+const { createNoteDispatch } = require('./dispatch');
 
 /**
  * 员工名册 —— 头像 / 强调色的**唯一真源**（eschat 插件写的那份快照）。
@@ -127,10 +126,7 @@ function clean(raw, max = NOTE_MAX) {
 }
 
 /**
- * 用户说的短话也进便签。
- *
- * 他很少长篇大论，开口说的通常就是要点。太长的就不记了 —— 一条便签要能一眼看完，
- * 把整段长文记进去，等于又造了一份需要被压缩的历史，那就本末倒置了。
+ * 只将短用户消息收录为便签，保持条目便于扫读。
  */
 function fromUser(text) {
   const line = (String(text || '').trim().split('\n')[0] || '').trim();
@@ -157,6 +153,31 @@ function fromUser(text) {
 const MARK = /==([\s\S]{2,400}?)==/g;
 
 /**
+ * 这条是**人说的话**吗。
+ *
+ * chat 里 role:'user' 的不只有用户：每轮开头先塞两条机器铺垫 ——
+ * refs（本轮可用工具与技能清单）和 ctx（面板与插件上下文），还有 silent 的状态变更。
+ * 它们和用户消息长得一模一样（同一个 role），只有这三个标记分得开。
+ *
+ * 从前这里只判 role，于是便签上记下了一堆「（本轮可用工具与技能清单）」
+ * 「（面板与插件上下文 · 变更）」—— 用户回头翻便签，看到的是自己从没说过的话，
+ * 而真正那句话被淹在里面。
+ */
+function isHumanNote(m) {
+  return !!m && m.role === 'user' && !m.silent && !m.refs && !m.ctx;
+}
+
+/**
+ * 已经记下的那一条是不是**机器标签**（旧版本记的）。
+ * 旧账不会自己消失（ merge 按文本去重，没人删它）—— 读一次丢一次。
+ */
+const MACHINE_NOTE = /^（?(本轮可用工具与技能清单|可用工具与技能清单|工具与技能清单|面板与插件上下文)( · 变更)?）?$/;
+
+function isMachineNote(text) {
+  return MACHINE_NOTE.test(String(text || '').trim());
+}
+
+/**
  * 扫一遍对话，配成"我说的那一句 + 它下一轮回答里标出来的东西"。
  *
  * 一条便签 = 我说的那句话，下面挂着**紧接着那轮回答**里圈出来的信息；
@@ -171,6 +192,7 @@ function pairs(chat) {
   for (const m of chat) {
     if (!m || typeof m.content !== 'string') continue;
     if (m.role === 'user') {
+      if (!isHumanNote(m)) continue;
       // 太长的那句不记，这一轮的标记也就没有落脚处 —— 记半句不如不记
       const text = fromUser(m.content);
       cur = text ? { text, marks: [] } : null;
@@ -212,6 +234,14 @@ function merge(list, fresh) {
       }
     }
   }
+  // 旧版把机器标签当成 "我说的话" 记进来了（判据已修，见 isHumanNote）：
+  // 旧账不会自己消失（按文本去重，没人删它），每拍顺手清一次。
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (isMachineNote(list[i] && list[i].text)) {
+      list.splice(i, 1);
+      changed = true;
+    }
+  }
   if (list.length > NOTE_KEEP) {
     list.splice(0, list.length - NOTE_KEEP);
     changed = true;
@@ -231,6 +261,8 @@ function migrate(old) {
   for (const n of old) {
     const text = String((n && n.text) || '').trim().slice(0, NOTE_MAX);
     if (!text) continue;
+    // 老账里的机器标签一开头就别搬进来
+    if (isMachineNote(text)) continue;
     if (n && n.from === 'assistant') {
       const last = out[out.length - 1];
       if (last && last.marks.length < MARK_KEEP) last.marks.push(text);
@@ -243,15 +275,20 @@ function migrate(old) {
 
 /** 扫对话的那个定时器 —— 重载/停用时得收掉 */
 let timer = null;
+/** 倒计时便签那个定时器 —— 跟扫对话的分开：那个扫，这个发 */
+let dtimer = null;
+let inboxTimer = null;
+let noteDispatch = null;
 
 module.exports = {
   name: 'notes',
-  description: t('便签：随手便利贴速记、黄色专属输入框，回车直通无限画板，支持拖拽便签派发给AI员工'),
+  toolKit: { key: 'plugin.notes', type: t('知识与复用'), label: t('笔记') },
+  description: t('便签：随手便利贴速记、支持拖拽便签派发给AI员工'),
   panel: {
     kind: 'notes',
     aliases: ['sticker'],
     label: t('便签'),
-    hint: t('随手便利贴速记，回车直通无限画板，支持拖拽派发给AI'),
+    hint: t('随手便利贴速记，支持拖拽派发给AI'),
     title: t('便签'),
     body: 'messages',
   },
@@ -343,6 +380,26 @@ module.exports = {
 
       for (const p of api.panels()) {
         if (!p || !p.id) continue;
+        /*
+         * 不留痕会话：便签里那些“他说过的一句话 / 一句标记”同样是正文的拷贝，
+         * 不能因为“反正只是小段”就留下 —— 便签恰恰是最容易被翻出来的东西。
+         * 连已有的那份一起收掉（开关是中途拨上去的场合）。
+         */
+        if (p.privacy === true) {
+          if (state.panels[p.id]) delete state.panels[p.id];
+          try {
+            const f = bodyFile(p.id);
+            if (f && fs.existsSync(f)) fs.unlinkSync(f);
+            // 白板那份按同一套文件名规则算，不调 memoFileOf ——
+            // 它定义在下面（488 行），而 scan() 在 403 行就跑了，那时 const 还在死区
+            const slot = String(p.id || '').replace(/[^\w.-]+/g, '_');
+            const mf = path.join(root(), MEMO_DIR, `${slot}.json`);
+            if (slot && fs.existsSync(mf)) fs.unlinkSync(mf);
+          } catch (e) {
+            api.log(t('便签清不清掉：'), p.id, (e && e.message) || e);
+          }
+          continue;
+        }
         alive.add(p.id);
         if (!Array.isArray(p.chat)) continue;
 
@@ -556,11 +613,7 @@ module.exports = {
           /**
            * **只认便利贴派出去的单。**
            *
-           * 这一段原来没有判据，于是凡是"有文件交付的派单"都会在这儿长出一张便签 ——
-           * 美术组交一批头像、开源组交一份报告，白板上都会凭空多一张
-           * `[某某 交付] …`，跟便利贴一毛钱关系都没有（用户当场就问过
-           * "触手系二伯为什么贴便利贴过来"）。便签是"从白板投出去那件事"的账，
-           * 不是所有派单的流水。
+           * 只有从白板投出的任务才在白板上生成交付便签。普通派单的文件交付沿用对话回执。
            *
            * 认法两条，命中一条就算：投递账本里记着这张卡（noteId 对得上），
            * 或者正文就是便利贴投出去的那句话（前缀）。**两条都不中 = 不是便利贴的单**。
@@ -597,8 +650,26 @@ module.exports = {
       } catch {}
     };
 
-    const inboxTimer = setInterval(inboxCheck, 2000);
+    inboxTimer = setInterval(inboxCheck, 2000);
     if (inboxTimer.unref) inboxTimer.unref();
+
+    const delivery = createNoteDispatch(api, { memoFileOf, prefix: NOTE_PREFIX, stripPrefix, pinLimit: PIN_KEEP });
+    noteDispatch = delivery;
+    api.addSettingsSection({
+      id: 'note-dispatch',
+      label: t('便签派单'),
+      hidden: true,
+      view: () => ({ rows: [] }),
+      onAction: (action, raw) => {
+        const args = JSON.parse(raw);
+        switch (action) {
+          case 'assign': return JSON.stringify(delivery.assign(args));
+          case 'cancel': delivery.cancel(args); return '';
+          case 'edit': delivery.edit(args); return '';
+          default: throw new Error('未知的便签动作');
+        }
+      },
+    });
 
     // ── 注册便签 / 便利贴工具 ──────────────────────────────────────────
     // 让智能体可以直接往便利贴白板上钉便签（如交付回执、备忘总结等）
@@ -627,6 +698,19 @@ module.exports = {
               type: 'string',
               description: t('指定钉在哪个便利贴面板上（可选；默认钉在当前或最近使用的便利贴白板上）'),
             },
+            delayMin: {
+              type: 'number',
+              description:
+                t('倒计时：多少分钟之后再把这张便签发出去（配合 sendTo）；不填 = 只钉着记一笔，不外发'),
+            },
+            dueAt: {
+              type: 'number',
+              description: t('到点发送的绝对时间戳（毫秒）。要精确到某个整点（比如今天 18:00）就用它，比 delayMin 准'),
+            },
+            sendTo: {
+              type: 'string',
+              description: t('到点发给哪块面板的 id；不填 = 发给钉这张便签的那块面板'),
+            },
             receipt: {
               type: 'boolean',
               description:
@@ -643,8 +727,10 @@ module.exports = {
         const text = String(args?.text || '').trim();
         if (!text) return t('错误：便签内容不能为空。');
 
+        if (args?.receipt && ctx?.taskId) return delivery.receipt(ctx);
         const drops = readDrops();
         const myPanel = String((ctx && ctx.panelId) || '');
+        const sameText = (value) => stripPrefix(value).trim() === stripPrefix(text).trim();
 
         /*
          * 找「我该回的那一单」。
@@ -681,12 +767,12 @@ module.exports = {
         };
         const findMyDrop = () => {
           const direct = drops[myPanel];
-          if (direct && direct.noteId) {
+          if (direct?.noteId && sameText(direct.task)) {
             const found = findPinFile(direct.noteId);
-            return {
+            if (found && !found.pin.done && !found.pin.targetRequestId) return {
               ...direct,
-              boardId: direct.boardId || (found ? found.boardId : ''),
-              file: found ? found.file : '',
+              boardId: direct.boardId || found.boardId,
+              file: found.file,
             };
           }
           let names = [];
@@ -706,13 +792,13 @@ module.exports = {
           if (myTitle) {
             let latest = null;
             for (const v of Object.values(drops)) {
-              if (!v || !v.noteId || !v.empName) continue;
+              if (!v?.noteId || !v.empName || !sameText(v.task)) continue;
               if (String(v.empName).trim() !== myTitle) continue;
               if (!latest || (v.at || 0) > (latest.at || 0)) latest = v;
             }
             if (latest) {
               const found = findPinFile(latest.noteId);
-              if (found && !found.pin.done) {
+              if (found && !found.pin.done && !found.pin.targetRequestId) {
                 return { ...latest, boardId: found.boardId, file: found.file, task: found.pin.text || latest.task || '' };
               }
             }
@@ -722,7 +808,7 @@ module.exports = {
           for (const n of names) {
             const file = path.join(root(), MEMO_DIR, n);
             for (const p of readBoardPins(file)) {
-              if (!p || p.done) continue;
+              if (!p || p.done || p.targetRequestId || !sameText(p.text)) continue;
               const t = p.targetEmp;
               if (!t || String(t.panelId || '') !== myPanel) continue;
               if (!best || (p.at || 0) > (best.pin.at || 0)) {
@@ -796,11 +882,8 @@ module.exports = {
                 fs.writeFileSync(df, JSON.stringify(dlist, null, 2), 'utf8');
                 // 这一单回完了：账本里那条就此作废（**双键都要清** —— 写的时候写了两份，
                 // 只删一个键会让同一单被下一张便签再认领一次），免得误当成"又来了一单"。
-                delete drops[myPanel];
-                for (const [k, v] of Object.entries(drops)) {
-                  if (!v) continue;
-                  if (v.noteId && v.noteId === drop.noteId) delete drops[k];
-                  else if (drop.empId && k === drop.empId) delete drops[k];
+                for (const [key, value] of Object.entries(drops)) {
+                  if (value?.noteId === drop.noteId && (!value.boardId || value.boardId === drop.boardId)) delete drops[key];
                 }
                 writeDrops(drops);
                 return `已给便签「${stripPrefix(drop.task).slice(0, 30)}」盖上「已完成」章（${drop.empName || 'AI员工'} · ${fmtDone(at)}）。`;
@@ -811,6 +894,8 @@ module.exports = {
             /* 原卡被删了：落到下面的"钉一张新卡"，总比回执凭空消失强 */
           }
         }
+
+        if (args?.receipt) return t('找不到与这份回执对应的原便签。');
 
         targetPanelId =
           targetPanelId ||
@@ -838,18 +923,64 @@ module.exports = {
           isNew: true,
         };
 
+        /* 倒计时 / 定时任务：记一张「到点自己发」的账（由本插件每 2 秒扫一遍发出去） */
+        const delayMin = Number(args?.delayMin) || 0;
+        const dueAt = Number(args?.dueAt) || 0;
+        const sendTo = String(args?.sendTo || '').trim();
+        const due = dueAt > 0 ? dueAt : (delayMin > 0 ? Date.now() + delayMin * 60000 : 0);
+
+        // 如果指定了 sendTo，尝试反查目标员工名册以在卡片上显示头像小标
+        let destPanelId = sendTo || targetPanelId;
+        let targetEmpInfo = null;
+        if (sendTo) {
+          try {
+            const rosterRaw = fs.readFileSync(path.join(root(), ROSTER_FILE), 'utf8');
+            const rObj = JSON.parse(rosterRaw);
+            const contacts = Array.isArray(rObj?.contacts) ? rObj.contacts : [];
+            const hitEmp = contacts.find(
+              (c) => c && (c.id === sendTo || c.name === sendTo || c.panel === sendTo)
+            );
+            if (hitEmp) {
+              destPanelId = hitEmp.panel || hitEmp.id;
+              targetEmpInfo = {
+                id: hitEmp.id,
+                name: hitEmp.name,
+                avatar: hitEmp.avatar || '',
+                accent: hitEmp.accent || '#3b82f6',
+                panelId: destPanelId,
+              };
+            }
+          } catch {}
+        }
+
+        if (due > 0) {
+          newPin.delayMin = delayMin > 0 ? delayMin : Math.max(1, Math.round((due - Date.now()) / 60000));
+        }
+
         list.push(newPin);
         if (list.length > PIN_KEEP) list = list.slice(-PIN_KEEP);
 
         try {
           fs.mkdirSync(path.dirname(f), { recursive: true });
           fs.writeFileSync(f, JSON.stringify(list, null, 2), 'utf8');
+          if (due > 0 && destPanelId !== targetPanelId) {
+            const panel = api.panels().find((item) => item.id === destPanelId);
+            delivery.assign({
+              boardId: targetPanelId, noteId: newPin.id, requestId: newPin.id, text, dueAt: due,
+              target: targetEmpInfo || { id: destPanelId, panelId: destPanelId, name: panel?.title || destPanelId },
+            });
+          } else if (due > 0) {
+            delivery.appendTimer({ boardId: targetPanelId, panelId: destPanelId, noteId: newPin.id, due, sendText: text });
+          }
           return `成功将便签钉至便利贴白板（ID: ${newPin.id}）：\n"${text.slice(0, 50)}${text.length > 50 ? '...' : ''}"`;
         } catch (e) {
           return `便签写入失败：${(e && e.message) || e}`;
         }
       }
     );
+
+    dtimer = setInterval(() => { void delivery.fireDue(); }, 2000);
+    if (dtimer.unref) dtimer.unref();
 
     api.log(`便签就绪（正文 ${DIR}/<面板 id>.json；白板 ${MEMO_DIR}/<面板 id>.json）`);
   },
@@ -858,5 +989,11 @@ module.exports = {
   dispose() {
     if (timer) clearInterval(timer);
     timer = null;
+    if (dtimer) clearInterval(dtimer);
+    dtimer = null;
+    if (inboxTimer) clearInterval(inboxTimer);
+    inboxTimer = null;
+    noteDispatch?.dispose();
+    noteDispatch = null;
   },
 };

@@ -1,0 +1,361 @@
+/* side-dock.css —— 面板右边缘那条内置抽屉（浏览器 / 文件树 / 文件）
+   组件在 src/renderer/panel/SideDock.tsx，挂载点在 PanelSurface.tsx。
+
+   ── 三条硬规矩，改动前先读 ──────────────────────────────────────────────
+
+   1. **收起就完全不占位**：入口在面板顶那一行（见 side-head.css），
+      抽屉收着的时候这一栏整个不渲染，会话区该多宽就多宽。
+
+   2. **宽度只有一个真源：--side-w**（写在 .panel-surface 的行内样式上；
+      拖动时由 SideDock 直接改这个变量，不经过 React、不写盘）。这里只负责读它。
+
+   3. **不许动 .chatdock 的高度**。这一条是血债，见下面那段注释 ——
+      会话区的高度由它自己的 flex 链条算，这里插手就会把输入框挤出面板。
+*/
+
+/* ---------------------------------------------------------------- 布局
+   .panel-surface 默认竖排（主体在上、会话区贴底）。挂上抽屉之后转成**横排**：
+   左列是会话区（ChatDock），右列是抽屉。 */
+
+.panel-surface.has-pane {
+  flex-direction: row;
+}
+
+/*
+ * ==横向排列时，会话区只需一条：min-width: 0==。
+ *
+ * 必须写的理由：.chatdock 自己是 flex: none（见 chat.css），在横向容器里那就是
+ * “宽度按内容算”——内容一宽就把右边的抽屉挤出面板。min-width: 0 允许它被压窄。
+ *
+ * ==以下这些一个都不能写==（都是我们踩过的）：
+ *   flex / flex-basis   —— 横向容器里改的是宽度分配，一旦写成 1 1 0，
+ *                          高度就不再走 stretch，会话区改成按内容算高，
+ *                          八百多条消息直接把输入框顶到面板下方。
+ *   height / max-height —— 同上，一插手会话区就不再被拉伸到面板高。
+ *   max-width: calc(100% - var(--side-w)) —— 抽屉本身已经是 flex: none 的定宽子项，
+ *                          再扣一次等于扣两遍，会话区被压得比该有的还窄。
+ *
+ * 一句话：只允许写 min-width 和 min-height 这两个“解除约束”的，
+ * 其余任何尺寸都不要插手。
+ *
+ * 为什么 min-height: 0 必须写：flex 子项的 min-height 默认是 auto，意思是
+ * “不许比内容矮”。而纵向的 align-items: stretch 又想把高度设成容器高 ——
+ * 两者冲突时 min-height: auto 赢，于是八百多条消息把会话区撑到面板下方，
+ * 输入框就看不着了，而且容器不滚，**滑也滑不动**。
+ */
+.panel-surface.has-pane > .chatdock {
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 主体那一列（非对话面板）：占满抽屉之外的全部空间 */
+.panel-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------------------------------------------------------------- 抽屉（展开态）
+   定宽一栏。宽度跟着 --side-w 走（那个变量由面板写死）。 */
+
+.pane-drawer {
+  flex: none;
+  position: relative;
+  width: var(--side-w, 480px);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /*
+   * ==会话区与这一栏之间那道线==：竖轨撤掉之后，这条 1px 的线就是唯一的视觉边界，
+   * 也是拖动把手的落点（把手的 ::before 正好画在它上面）。
+   */
+  border-left: 1px solid var(--line-soft);
+  /* 那一栏自己比会话区稍暗一档 —— 两个区域挨着，靠底色就能分出边界 */
+  background: var(--panel-2);
+}
+
+/* 拉开的宽度上限：给会话区留至少 20% */
+.panel-surface.has-pane .pane-drawer {
+  max-width: 80%;
+}
+
+/* 头栏：页签栏 + 右边那个「全部关掉」。高度跟标签栏那一族对齐（32px） */
+.pane-drawer-head {
+  flex: none;
+  height: 32px;
+  /* 页签栏永远压在上面：嵌进来的那块再怎么定位也盖不住它 */
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel-2);
+}
+
+/*
+ * 页签栏本身是个**横向滚动条**。
+ *
+ * ==这一条是用户报"图片开多了标签挤成极小块、根本看不出哪张是哪张"的正解==：
+ * 以前页签直接排在这条 flex 里，每个都 `max-width:46%`、又能收缩 ——
+ * 开到十几页时每个只剩十几像素，名字全变成 "…"，等于没有标签栏。
+ *
+ * 现在页签**不许收缩**（下面 .pane-tab 的 flex:0 0 auto），装不下就让这一条滚，
+ * 每个页签保住自己的最小宽度。滚动条做得很细（3px），不占头栏那 32px。
+ */
+.pane-drawer-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* 滚动时把页签顶到边也不切一半 */
+  scroll-padding: 0 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-soft) transparent;
+}
+
+.pane-drawer-tabs::-webkit-scrollbar {
+  height: 3px;
+}
+
+.pane-drawer-tabs::-webkit-scrollbar-thumb {
+  background: var(--line-soft);
+  border-radius: 2px;
+}
+
+.pane-drawer-tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  /*
+   * ==不许收缩==：这是"标签挤成极小块"的直接对策。
+   * 最小宽度按"看得见开头几个字"定：92px（11.5px 字号下约 7 个字符）。
+   * 380px 的抽屉一行能看到 3~4 页，再多就让上面那条滚 —— 但**每一页都读得清**。
+   */
+  flex: 0 0 auto;
+  min-width: 92px;
+  max-width: 190px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color var(--ease), background var(--ease);
+}
+
+.pane-tab:hover {
+  color: var(--text);
+  background: var(--tint-b);
+}
+
+.pane-tab.is-on {
+  color: var(--text);
+  background: var(--tint-c);
+}
+
+.pane-tab-name {
+  /* 名字吃掉页签里的空档，把 ✕ 挤到最右边 */
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 页签栏把「+」顶到最右 */
+.pane-drawer-gap {
+  flex: 1;
+}
+
+/*
+ * 头栏最右那个「清理」—— 一次关掉这一栏里所有的**文件页**。
+ *
+ * 它长得比页签小一号，也不抢眼：它是"开太多了想一把收掉"时才去点的东西，
+ * 页签上一页一个的 ✕ 才是常态。放最右、不参与滚动，翻到第 20 页时够不着它就白搭。
+ */
+.pane-tab-clear {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color var(--ease), background var(--ease);
+}
+
+.pane-tab-clear:hover {
+  color: var(--text);
+  background: var(--tint-b);
+}
+
+/*
+ * 页签的 ✕ 关闭当前页。关闭最后一页后侧栏自动收起。
+ * 顶栏中对应的入口可收起侧栏并保留页签。
+ */
+.pane-tab-x {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-left: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* 平时藏起来（页签上不要常年一堆叉），hover 那一页才出现 */
+.pane-tab:hover .pane-tab-x,
+.pane-tab.is-on .pane-tab-x {
+  opacity: 1;
+}
+
+.pane-tab-x:hover {
+  background: var(--tint-c);
+  color: var(--text);
+}
+
+/* 抽屉身体：文件树 / 网页 / 文件都铺满这一格；滚动由它们自己管 */
+.pane-drawer-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  /*
+   * ==必须 relative==：嵌进来的那块用 absolute + inset:0 铺满这一格，
+   * 少了这一条它就往上找到 .pane-drawer 去定位，于是整块盖住页签栏 ——
+   * 连那个 ✕ 都压在底下，用户点了没反应（这不是猜的，是实测出来的）。
+   */
+  position: relative;
+}
+
+/* 文件树在抽屉里比在独立面板里要收一点边（那一栏窄） */
+.pane-drawer-body > .file-tree {
+  padding: 8px 8px 0;
+}
+
+/*
+ * 抽屉左缘那道线 ==就是拖动把手==。
+ *
+ * 竖轨撤掉之后，它是两块之间唯一的可视边界 —— 用户看着它拖，鼠标就一定进得来。
+ * 热区 10px（两边各 5px），平时它就是那道细线，悬停 / 拖动时变强调色加粗。
+ * 双击回到默认宽度。
+ *
+ * 为什么热区不更宽：这一栏本身常常只有 400~600px，热区再宽会挡住正文的点击。
+ */
+.pane-drawer-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -5px;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 3;
+}
+
+.pane-drawer-grip::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--line-soft);
+  transition: background var(--ease), width var(--ease);
+}
+
+.pane-drawer-grip:hover::before,
+body.is-pane-resizing .pane-drawer-grip::before {
+  left: 3px;
+  width: 4px;
+  background: var(--accent);
+}
+
+/*
+ * 嵌入面板那一页：把另一块面板画在抽屉里。
+ *
+ * 它自己也是 .panel-surface，所以这里只做两件事：撑满这块地、以及把
+ * **面板级缩放**关掉 —— 抽屉宽度本来就窄，里面再叠一层 zoom 只会让
+ * 内容比容器还小，看着像坏了。
+ */
+/*
+ * 嵌进来的那块面板：**正常参与 flex 布局**，不绝对定位。
+ *
+ * 这地方踩过：原先写的是 position:absolute + inset:0，看着也能铺满，
+ * 但那让它脱离了文档流 —— 页签栏那 32px 被它整块盖住，连 ✕ 都在它底下，
+ * 用户点关闭毫无反应（表现就是“关不掉”）。flex 子项不用定位也能铺满，
+ * 页签栏是它的兄弟、各自占各自那一行，谁也盖不着谁。
+ */
+.side-panel-host {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.side-panel-host > * {
+  flex: 1;
+  min-width: 0;
+}
+
+/*
+ * 嵌进来的那块，**看得出来是嵌进来的**：左缘一条细线、顶上不重复画标题行。
+ *
+ * 为什么不能让它长得跟一块完整面板一样：右栏本来就是“旁边的一小块”，
+ * 里面再出现一整套面板头（收缩箭头 + 对话 + 条数 + 工具入口），用户会以为
+ * 那是另一块独立面板，而它其实只是同一块工作面上的一个投影。
+ * 标签栏已经写了它叫什么（页签名），里面不必再写一遍。
+ */
+.side-panel-host .dock-head {
+  display: none;
+}
+
+.side-panel-host .panel-surface {
+  border-left: 2px solid var(--line-soft);
+}
+
+.side-panel-host .panel-zoom-inner {
+  zoom: 1 !important;
+}
+
+.side-panel-blank {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px 18px;
+  text-align: center;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.side-panel-blank-note {
+  color: var(--faint);
+  font-size: 11px;
+}

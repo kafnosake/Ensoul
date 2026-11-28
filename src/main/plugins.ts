@@ -1,32 +1,46 @@
+import { installedToolKits } from './agent';
+import type { KitDefinition, PluginKit } from './tool-kits';
+import { capturePluginDependencies, discoverPlugins, loadFreshPluginModule, pluginDependenciesChanged, type PluginCandidate, type PluginDependencies } from './plugin-discovery';
 import * as fs from 'fs';
 import * as path from 'path';
 import { appPath, userDataPath } from './paths';
-import { clearStorageRegistrations, migrateRuntimeData, registerProjectStorage, registerWorkspaceStorage, runtimePath } from './storage';
+import { isHeadlessHost } from './host';
+import { clearStorageRegistrations, hasMigratedRuntimeData, migrateRuntimeData, registerProjectStorage, registerWorkspaceStorage, runtimePath } from './storage';
 import { environmentDirectory, registerPythonEnvironment } from './environments';
-import { assertPanelActive, currentPanelSignal, workspaceRoot, safePath, writeText } from './fsapi';
+import { assertPanelActive, currentPanelSignal, workspaceRoot, safePath, selfRoot, writeText } from './fsapi';
 import { addSkillRoot as regSkillRoot, dropSkillRoots as unregSkillRoots } from './skills';
 import { store } from './store';
+import { publishPluginViews } from './plugin-views';
 import * as W from './workspace';
 import type {
   ComponentRef,
   LiveTask,
   Panel,
   PanelFloat,
+  PanelKind,
+  PanelSpec,
   PanelWidget,
   PluginInfo,
   PluginPanelDecl,
+  PluginPanelInfo,
   PluginParamDecl,
   PluginSettingsRef,
   PluginSettingsView,
   PluginSettingsInline,
   PythonEnvironmentRef,
   PluginStatusMenu,
+  PluginSpecView,
+  PluginProtocolDecl,
   PluginToolSpec,
+  MentionTarget,
 } from '../shared/types';
 import { MAIN_HOST } from '../shared/types';
+import type { NotePatchResult } from '../shared/desktop-note';
 import { t } from '../shared/i18n';
 import * as i18n from '../shared/i18n';
 import type { BuildTarget, BuildResult, BuildScope } from './project-build';
+import { shootPanel } from './shot';
+import type { PanelShotRequest, PanelShotResult } from './shot';
 import type { TaskApi } from '../shared/types';
 import { fileWrites, type FileWriteHook } from './file-writes';
 
@@ -55,7 +69,7 @@ import { fileWrites, type FileWriteHook } from './file-writes';
  *   onBeforeTool(fn)         挂在工具执行之前    restart-approval（重启之前先问用户）
  *   onReasoning(fn)          接住模型的思考流    thinking-log（思考链原样落盘）
  *   ask(spec)                请用户点个头才继续   restart-approval
- *   addPrompt(fn)            每轮往提示里加一段   todo（把当前任务清单摆回它面前）
+ *   addPrompt(fn)            每轮往上下文段加一段   todo（把当前任务清单摆回它面前）；走 syncContext，变了才追一条
  *   addSummaryNote(fn)       压缩时才问一次的快照   notes（便签要点进摘要；不实现就没有）
  *   state                    一小块持久状态      todo / jobs / web 都在用
  *   param / setParam         插件**自己声明**的可调参数   pomodoro / file-backup（见它们导出的 params）
@@ -96,6 +110,8 @@ export interface ToolContext {
 }
 
 export interface PluginTool {
+  pluginLabel?: string;
+  defaultKit?: PluginKit;
   spec: PluginToolSpec;
   handler: (args: any, ctx: ToolContext | null) => Promise<string> | string;
   plugin: string;
@@ -114,6 +130,8 @@ export interface SlashCommandReg extends SlashCommandView {
 }
 export type BeforeWrite = (rel: string, next: string) => void;
 export type PromptFn = (ctx: ToolContext | null) => string;
+/** 登记一份「敲 @ 能点名的人」—— 现算，广播时调一次（见 PluginHost.addMentions） */
+export type MentionFn = () => MentionTarget[];
 
 /**
  * 一条注册进来的提示片段，连同它认不认面板类型。
@@ -253,7 +271,7 @@ export interface SettingsSectionSpec {
   parent?: string;
   /** 同组的默认次序；用户拖过之后以拖动结果为准 */
   order?: number;
-  view: () => PluginSettingsView | Promise<PluginSettingsView>;
+  view: (query?: string) => PluginSettingsView | Promise<PluginSettingsView>;
   onAction?: (actionId: string, rowId: string) => string | void | Promise<string | void>;
 }
 
@@ -329,6 +347,21 @@ export interface AskSpec {
    * 用户提交之后答案从 then 那条路回到插件手里；不给就还是底下那两个按钮的老样子。
    */
   questions?: AskQuestionItem[];
+  /**
+   * 这条请求**在会话跑着的时候也能点**（核心那边的 running 守卫会放行它）。
+   *
+   * 换档申请用它：模型正卡在一次 request_mode 上等用户，拦下“等这轮跑完再点”
+   * 在界面上看着就是“点了没反应”。重启、改文件那类当然不能开这个口子 ——
+   * 它们真会把进程和内存里的回复一起收掉。
+   */
+  live?: boolean;
+  /**
+   * 到点**自动接受**的时限（毫秒），不写 = 一直等人点。
+   *
+   * 权限申请使用 120 秒的自动接受时限。
+   * 为什么换档敢自动、重启不敢：换档只改一个内存里的档位数字，不收进程、不碰没落盘的回复。
+   */
+  autoAcceptMs?: number;
   then: { tool: string; args?: any };
 }
 
@@ -382,7 +415,11 @@ export interface PluginParamView {
   values: Record<string, string | number | boolean>;
 }
 
+/** 插件对外的面板快照在 shared/types.ts（PluginSpecView）—— 这边不再复述一份 */
+
 export interface PluginHost {
+  /** 当前宿主没有桌面界面。桌面通知、声音、窗口等应在这里停用。 */
+  readonly headless: boolean;
   environments: {
     directory(name: string): string;
     registerPython(record: PythonEnvironmentRef): void;
@@ -390,6 +427,7 @@ export interface PluginHost {
   onFileWrite(fn: FileWriteHook): void;
   files: {
     write(path: string, text: string): boolean;
+    writeBatch(entries: Array<{ path: string; text: string; expected: string }>): void;
     revision(path: string): string;
     restore(path: string, before: string | null, expectedHash: string): void;
   };
@@ -424,6 +462,14 @@ export interface PluginHost {
   live: LiveSink;
   /** 挂到 write_file / edit 之前；写新文件不会触发，内容没变也不会 */
   onBeforeWrite(fn: BeforeWrite): void;
+  /**
+   * 此刻这条写入是**哪个面板、哪个工具调用**发起的。
+   *
+   * 为什么插件需要它：留底 / 流水 / 撤销都是"按谁干的"记账，而面板身份只活在
+   * 核心的 AsyncLocalStorage 里。不给这个口子，插件只能自己再记一套，两边一错位
+   * 就变成"撤销把别人的活撤了"。**不在工具调用里时返回 null**。
+   */
+  currentWrite(): { toolCallId: string; toolName: string; panelId: string } | null;
   /**
    * 挂到**任何工具执行之前**。返回一句话就拦下这次调用（那句话会成为工具结果）。
    * "先问用户、点了才放行"就用它配合下面的 ask()。
@@ -464,7 +510,8 @@ export interface PluginHost {
    * **不传 pick** = 这个面板自己选中的那个（跟会话区同一个选择器）；**传了 pick** = 软件里
    * 已配的任意一个。画布上"过 LLM 用哪个模型"走后面这条。两种情况下密钥都只在主进程。
    */
-  askModel(panelId: string, spec: { system?: string; user: string; maxTokens?: number; pick?: string; signal?: AbortSignal }): Promise<string>;
+  askModel(panelId: string, spec: { system?: string; user: string; maxTokens?: number; pick?: string; think?: string; signal?: AbortSignal }): Promise<string>;
+  streamModel(panelId: string, spec: { system?: string; messages: { role: string; content: string }[]; pick?: string; think?: string; onDelta?: (text: string) => void; onReasoning?: (text: string) => void; signal?: AbortSignal }): Promise<string>;
   /**
    * 软件里已配的模型清单（**脱敏**：提供方、显示名、配没配密钥，没有密钥本身）。
    * 插件想"让用户挑一个别的模型"就得先看得见有哪些 —— 清单在这儿，钥匙不在。
@@ -490,10 +537,28 @@ export interface PluginHost {
    * 空串表示删掉这一槽。
    */
   saveCredential(slot: string, value: string): void;
-  /** 每轮对话开始前调一次，返回的正文拼在**本轮用户消息的末尾**（见 index.ts 的 pluginExtras） */
+  /**
+   * 每轮对话开始前调一次，返回的正文进**上下文段**（index.ts 的 pluginExtras → ctxBody → syncContext）。
+   *
+   * 位置口径（2026-11-20 核过，以拼装点为准）：**不进系统提示，也不每轮都追加** ——
+   * 它跟面板事实一起走 `syncContext`，**只在内容真变了的时候往历史里追一条**。
+   * 稳定不动的那几轮直接命中缓存。所以插件拿它报进度是正当用法，
+   * 但别在里面塞"每轮都必然不同"的东西（那等于每轮付一次全价）。
+   */
   addPrompt(fn: PromptFn, opts?: { scope?: string[] }): void;
   /** 在输入框那一排挂一小块文字（用量、花费、连接状态……） */
   addStatusItem(item: StatusItem): void;
+  /**
+   * 登记「输入框里敲 `@` 能点名的人」—— 员工卡（dispatch）或分身预设（subagent）。
+   *
+   * 传进来的是一**个现算的函数**，不是一份清单：加人、改名字、删人之后不用重启，
+   * 下一次广播（`api.refresh()` 喊一声）就拿到新的那份。
+   *
+   * 这里**只交上屏要用的字段**（名字、一句话、归在哪）—— 角色卡全文与预设的工具子集
+   * 一个字都不要放进来：广播每次改动都发一遍，几千字的提示词会把它撑起来。
+   * 真派活要用的东西，由核心按 `kind` + `id` 回去找（见 index.ts 里 dispatch/subagent 那条线）。
+   */
+  addMentions(fn: () => MentionTarget[]): void;
   /**
    * 让界面重画一次。
    *
@@ -523,6 +588,10 @@ export interface PluginHost {
   tools(panelId: string): { name: string; description: string }[];
   /** 全部已注册的插件工具声明（含 kits 等元数据） */
   allPluginTools?(): PluginToolSpec[];
+  provideToolKits(read: () => KitDefinition[]): void;
+  resolveToolKits(rules: KitDefinition[]): KitDefinition[];
+  /** 每个插件**对外的那一面**：面板类型、工具签名、可调参数、状态/命令文件契约 —— 供 plugin_spec 按需取，不进系统提示 */
+  pluginSpecs(): PluginSpecView[];
   /**
    * 压缩历史时问一句："有什么是**进了摘要才不丢**的？"返回的正文拼进摘要请求，
    * 并标成"必须原样保留"。
@@ -604,6 +673,15 @@ export interface PluginHost {
   /** 打开收纳区里的一条（同一个面板、同一段对话；已经开着就切过去） */
   openComponent(id: string): Panel | null;
   /**
+   * 把一块**已关闭**的面板从归档（`userData/closed/<id>.json`）里放回来 —— 就是
+   * 界面上「最近关闭 → 打开」那一下，对话记录一并回来。
+   *
+   * 供 route 等插件恢复已归档的原面板及其会话。
+   *
+   * 已经开着就返回它自己（不重开、不覆盖）；归档读不出来返回 null。
+   */
+  openClosedPanel(panelId: string): Panel | null;
+  /**
    * 改一块面板自己的字段（标题、规格、外观……）。
    *
    * 为什么插件需要它：管理面板管的是**别人**那块面板 —— 改一个岗位的行为规范，
@@ -611,7 +689,33 @@ export interface PluginHost {
    * 提示词会跟名册漂开，而且漂了不报错。
    */
   patchPanel(id: string, patch: Partial<Panel>): Panel | null;
+  /**
+   * **定点**改一份桌面组件配置里某一张便签的文本（见 store.patchDesktopNote）。
+   *
+   * 为什么插件需要它：插件也得能改便签，而它拿到的 panel 快照与渲染层一样可能是旧的 ——
+   * 整份 `spec.text` 回写会盖掉别处改动。回 NotePatchResult：`ok:false` = 一个字都没写。
+   */
+  patchDesktopNote(panelId: string, path: number[], value: string, baseline?: string | null): NotePatchResult;
+  /**
+   * **只改点名的几格**替换一份桌面组件配置（`spec` 里没写的字段取当前真源）。
+   *
+   * desktop_ui 工具与生成流程走这条路 —— 它们要连 kind 一起写，且不该依赖
+   * "我在主进程里现拼的那份 spec 恰巧是真源"这个隐式前提。
+   */
+  replaceDesktopSpec(panelId: string, spec: Partial<PanelSpec>, kind?: PanelKind): Panel | null;
   /** 收纳区条目索引 —— 面板被收进组件后，手机端靠它才够得着 */
+  /**
+   * 把**任意一块面板 / 挂件 / 桌面组件**渲染成一张图 —— **不用切标签、不动布局**。
+   *
+   * 插件可直接截图指定面板，无需切换界面或调整其他窗口。
+   *
+   * 实现上它另开一扇**隐藏**窗，把那一块单独渲染一遍再 capturePage（见 main/shot.ts）：
+   * 停靠树只挂活动的那一块，后台面板在屏幕上根本不存在，所以这条路是唯一可行的。
+   *
+   * `chat: false` = **只要主体、不要会话框**（桌面组件那种"干净的卡面"）：
+   * 它改的是那一次渲染用的副本，真面板的 showChat 一个字节都不动。
+   */
+  shotPanel(req: PanelShotRequest): Promise<PanelShotResult>;
   /** 给一块面板**钉住模型**（`provider::model`）—— 员工面板的模型来自他的角色卡，不在会话里现挑。面板不存在返回 false */
   setModel(panelId: string, pick: string): boolean;
   modelPick(panelId: string): string;
@@ -630,8 +734,9 @@ export interface PluginHost {
    * 面板不存在就什么都不做。
    */
   setThink(panelId: string, level: string): void;
+  removeComponent(id: string): void;
   componentRefs(): ComponentRef[];
-  componentCrafts(): unknown[];
+  componentCrafts(id?: string): unknown[];
   panels(): Panel[];
   /**
    * **这一块此刻真的在跑吗** —— 只认主进程内存里那张运行表，**不认落盘的 status**。
@@ -661,9 +766,26 @@ export interface PluginHost {
    * 跟 showPanel 差在最后那一下 —— 摊位摆出来了、用户没看着，那也不算“打开”。
    */
   activatePanel(id: string): boolean;
+  /** 明确的用户跳转：选中面板并把它所在的窗口带到前台。 */
+  focusPanel(id: string): boolean;
   log(...args: any[]): void;
   /** 工作区根目录的绝对路径 */
   workspace: string;
+  /**
+   * **这份软件自己的源码树**（也就是"要检查、要构建的那个项目的根"）。
+   *
+   * 用户工作区与当前项目源码目录可能分开。
+   * 插件只认 workspace 的话，
+   * 体检/类型检查/路径审查这些"对着项目"的插件会去扫那个**没有 src/、没有 tsconfig**
+   * 的工作区 —— 症状是 `doctor_healthcheck` 报「已扫描 0 个插件」「dist 不存在」，
+   * `type_check` 报「没找到可用的诊断器」，全是**假阳性**，看着像项目坏了。
+   *
+   * 取值口径（跟核心的 fsapi.selfRoot 同一个真源，别在插件里另推一套）：
+   *   · 从源码树跑 → 源码树根；
+   *   · 打包版（没有源码树）→ 空串，宿主会退回 `workspace`。
+   * 所以插件里请写成 `api.codeRoot || api.workspace`，不要直接信它非空。
+   */
+  codeRoot: string;
   /** 固定应用数据根中的逻辑路径；项目声明按本实例的工作区隔离。 */
   dataPath(rel: string): string;
   /**
@@ -689,6 +811,22 @@ export interface PluginHost {
     load<T = any>(fallback?: T): T;
     save(value: any): boolean;
   };
+  /**
+   * **按面板分槽的状态** —— 同一份数据，每块面板各存一份。
+   *
+   * 为什么要有它：`state` 是一个插件一份，所有面板共用。凡是「属于这次会话」的东西
+   * （读过哪些文件、算到第几步、这块面板自己攒的清单）放进 `state` 就会被 N 块面板
+   * 混成一锅 —— 症状是 A 面板干着干着开始干 B 的活。判据很简单：
+   * 它**每块面板各有一份**就用这个，**全局只有一份**（分支、余额、目标项目）就用 `state`。
+   *
+   * 落盘位置 `.ensoul/state/<插件名>/<panelId>.json`，跟面板私有目录同一个思路。
+   * 不传 panelId 时它是**空的**（load 给 fallback、save 直接 false）—— 宁可这块面板
+   * 什么都没存下，也不许它悄悄写进别人的槽。
+   */
+  sessionState: {
+    load<T = any>(fallback?: T, panelId?: string): T;
+    save(value: any, panelId?: string): boolean;
+  };
 }
 
 /** 一次加载的全部产物 */
@@ -705,6 +843,8 @@ export interface LoadedPlugins {
   compactPicks: CompactPickFn[];
   /** 插件注册的斜杠命令（输入框敲 / 时的候选）—— handler 不过 IPC，广播里只有 id/label/hint */
   commands: SlashCommandReg[];
+  /** 插件登记的「敲 @ 能点名的人」（员工 / 分身预设）—— 现算函数，广播时调 */
+  mentions: MentionFn[];
   /** 插件挂在输入框那一排的状态部件 */
   status: StatusItem[];
   /** 插件在设置里开的分区（声明 + 取数函数）—— 设置页照着它列导航、画内容 */
@@ -714,17 +854,22 @@ export interface LoadedPlugins {
 }
 
 interface Instance {
+  kitDefinitions?: () => KitDefinition[];
+  disabled: boolean;
+  setupStarted: boolean;
   fileWrite: FileWriteHook[];
   /** 绝对目录 */
   dir: string;
   /** 显示用，形如 plugins/file-backup */
   label: string;
   name: string;
-  /** index.js 的修改时间 —— 变了就重载 */
-  mtime: number;
+  stamp: string;
+  dependencies?: PluginDependencies;
   mod: any;
   /** 这个插件注册的斜杠命令 */
   commands: SlashCommandReg[];
+  /** 这个插件登记的「敲 @ 能点名的人」（员工 / 分身预设） */
+  mentions: MentionFn[];
   /** 这一刻生效的参数值（声明里的默认值已填好）—— 插件的 setup 读的就是它 */
   paramValues: Record<string, any>;
   /** 压缩时想交一句快照的插件（`addSummaryNote`） */
@@ -745,6 +890,22 @@ interface Instance {
 }
 
 const instances = new Map<string, Instance>();
+
+function activeKitSources() {
+  return [...instances.values()].filter(i => !i.disabled && i.setupStarted && (!i.info.error || !!i.info.stale));
+}
+export function registeredKitDefinitions(): KitDefinition[] {
+  return activeKitSources().flatMap(i => {
+    try {
+      const rules = i.kitDefinitions?.();
+      return Array.isArray(rules) ? rules.filter(k => typeof k?.key === 'string' && typeof k.label === 'string'
+        && Array.isArray(k.tools) && k.tools.every(n => typeof n === 'string')) : [];
+    } catch (error) {
+      console.warn('[工具套件]', i.name, error);
+      return [];
+    }
+  });
+}
 
 /**
  * 把一份思考 delta 递给所有接了思考流的插件（`onReasoning`）。
@@ -783,12 +944,38 @@ export function emitReasoning(panelId: string, delta: string): void {
  * 位置**只认磁盘路径**：图塞进 workspace.json 会让它越滚越大（见 ChatMessage.images）。
  */
 export interface LiveSink {
-  show(panelId: string, task: LiveTask): void;
+  /**
+   * 摆出 / 更新一个容器。返回 false = **这一行已经被除名**（它所属的那一轮收场了），
+   * 调用方别再写、把自己那条定时器停掉。
+   *
+   * 为什么非要一个返回值：写这一行的是插件自己的定时器（每 2 秒一次、住在模块级），
+   * 清它的是核心的 liveClear —— 两边互不知道对方。只清不拒的话，清完两秒那条行又被
+   * 贴回来、秒数照它自己的起点涨，看着就是个死进程赖着不走。
+   */
+  show(panelId: string, task: LiveTask): boolean;
   hide(panelId: string, key?: string): void;
   image(panelId: string, file: string): void;
+  /**
+   * 把一段视频挂进这一轮的回答里（跟 image 同一个定位：跑完留在那条消息上）。
+   *
+   * 为什么单开一个口子、不复用 image：图是 `<img>` 直接画的，视频要分段读取 + 一张首帧封面。
+   * 混在 images 里，所有只认图的地方（侧栏缩略图、看图浮层、引用）都会拿它当图去解码，
+   * 出来一排裂框。
+   *
+   * 调用方可提供抽取的首帧封面供渲染器预览。
+   */
+  video(panelId: string, file: string, poster?: string): void;
+  /**
+   * 这一块面板眼下所有进行中的容器。
+   *
+   * 为什么要有这个读口子：写（show）一直有，读没有 —— 插件只能通过 api.panels()
+   * 去猜，而那张快照上贴的 live 是**上下文用量**（{used,window}），不是 LiveTask。
+   * 实测：模型用 progress 报了“正在核对进度”，浮窗死活读不到，永远显示“干活中”。
+   */
+  list(panelId: string): LiveTask[];
 }
 
-let liveSink: LiveSink = { show() {}, hide() {}, image() {} };
+let liveSink: LiveSink = { show: () => true, hide() {}, image() {}, video() {}, list: () => [] };
 
 export function setLiveSink(fn: LiveSink) {
   liveSink = fn;
@@ -803,7 +990,7 @@ export function setAskHandler(fn: (spec: AskSpec) => void) {
 /**
  * 把一句**外面来的话**送进某个面板、跑完整整一轮。跟 askUser 一个路子：
  * 对话本身是核心的活（压缩、权限、便签都在里面），插件碰不着，
- * 于是核心把"怎么发"塞进来，插件只管喊 send()。plugins/remote 用它。
+ * 于是核心把发送入口交给插件的 send()。
  */
 let chatSender: (
   panelId: string,
@@ -820,13 +1007,32 @@ let chatSender: (
  */
 let modelAsker: (
   panelId: string,
-  spec: { system?: string; user: string; maxTokens?: number; pick?: string; signal?: AbortSignal },
+  spec: { system?: string; user: string; maxTokens?: number; pick?: string; think?: string; signal?: AbortSignal },
 ) => Promise<string> = async () => {
   throw new Error(t('模型这条路还没接上'));
 };
 
 export function setModelAsker(fn: typeof modelAsker) {
   modelAsker = fn;
+}
+
+let modelStreamer: (
+  panelId: string,
+  spec: {
+    system?: string;
+    messages: { role: string; content: string }[];
+    pick?: string;
+    think?: string;
+    onDelta?: (text: string) => void;
+    onReasoning?: (text: string) => void;
+    signal?: AbortSignal;
+  },
+) => Promise<string> = async () => {
+  throw new Error(t('模型流式通道还没接上'));
+};
+
+export function setModelStreamer(fn: typeof modelStreamer) {
+  modelStreamer = fn;
 }
 
 /**
@@ -856,9 +1062,8 @@ export function setContextUsageSource(fn: (panelId: string) => { used: number; w
 /**
  * 插件要往模型选择器里塞自己那条线路时，交给核心的这个口子。
  *
- * **为什么不让插件自己写 providers.json**（free-model-provider 原来就是这么干的）：
- * 密钥会被它写进配置文件的明文里，而且和主进程互相覆盖。走这里，核心把配置写进
- * providers.json、把密钥转进独立的 credentials.json —— 插件不知道密钥住哪，也不用知道。
+ * 插件通过这个接口注册提供方，由主进程统一写入配置和凭据。
+ * 这样可避免把凭据写进普通配置文件，或与主进程的并发更新互相覆盖。
  */
 export interface PluginProviderDraft {
   key: string;
@@ -872,6 +1077,15 @@ export interface PluginProviderDraft {
   models: { id: string; name: string; contextWindow?: number }[];
   /** 一起登记的新密钥。留空 = 别动它现在那把（不是"删掉") */
   apiKey?: string;
+  /**
+   * 照我这份目录整份替换 —— 越过"用户在设置里改过就以他的为准"那条保护。
+   *
+   * 那条保护本该防止插件冲掉用户手加的模型，但它遇上"用户把目录删空了"就反噬：
+   * 删空后 models 是空数组，被判断成"用户的目录非空才算数"，于是插件那份全量清单
+   * 又把删掉的模型塞回来（"删了又全回来"就是这么来的）。面板上的勾选是用户自己点的，
+   * 它该说得上话，所以给它一个明确的"照办"信号。
+   */
+  replaceModels?: boolean;
 }
 
 let providerUpserter: (p: PluginProviderDraft) => boolean = () => false;
@@ -954,13 +1168,7 @@ let chatSteerer: (panelId: string, text: string) => Promise<{ ok: boolean; error
 export function setChatSteerer(fn: typeof chatSteerer) {
   chatSteerer = fn;
 }
-/**
- * **这一块此刻真的在跑吗** —— 核心把答案塞进来（跟 chatSteerer 一个路子）。
- *
- * 为什么必须由核心回答：真实运行态是主进程内存里那张表，**插件压根够不着**。插件只能
- * 读到落盘的 `panel.status`，而那个字段会在进程被杀时永久停在 working —— 拿它当守卫
- * 就会把用户的话静默吞掉（eschat 的谷谷就是这么卡死的）。
- */
+/** 运行态以主进程的任务表为准。异常退出后，落盘的 panel.status 可能仍为 working。 */
 let runningProbe: (panelId: string) => boolean = () => false;
 
 export function setRunningProbe(fn: typeof runningProbe) {
@@ -972,6 +1180,7 @@ export function setRunningProbe(fn: typeof runningProbe) {
  * 于是同 askUser、chatSender 一个路子：核心把 refresh 塞进来，这边只管喊一声。
  */
 let refresher: () => void = () => {};
+let panelFocuser: (id: string) => boolean = () => false;
 
 /** 浮成便签时位置给的是比例：夹到 0~1，脏值一律当 0（贴左上），别让它飘到画外 */
 const clamp01 = (n: unknown): number => {
@@ -992,6 +1201,10 @@ export function setRefresher(fn: () => void) {
   refresher = fn;
 }
 
+export function setPanelFocuser(fn: (id: string) => boolean) {
+  panelFocuser = fn;
+}
+
 export function pluginsDir(): string {
   return appPath(DIR);
 }
@@ -1005,9 +1218,8 @@ function pluginRoots(ws = workspaceRoot()): Array<{ dir: string; source: string 
   return out;
 }
 
-const preparedStorage = new Map<string, { stamp: number; mod: any }>();
+const preparedStorage = new Map<string, { stamp: string; mod: any }>();
 const preparedWorkspaces = new Map<string, string>();
-const migratedWorkspaces = new Set<string>();
 registerWorkspaceStorage('plugin-configuration', ['.ensoul/plugin-overrides.json']);
 
 function registerPluginStorage(dir: string, mod: any, workspace = workspaceRoot()): void {
@@ -1024,24 +1236,10 @@ function registerPluginStorage(dir: string, mod: any, workspace = workspaceRoot(
 }
 
 /** 在复制旧数据前只读取插件声明，不执行 setup。 */
-export function preparePluginStorage(workspace = workspaceRoot()): void {
+export function preparePluginStorage(workspace = workspaceRoot(), candidates = discoverPlugins(pluginRoots(workspace))): void {
   if (typeof (globalThis as any).t !== 'function') {
     (globalThis as any).t = t;
     (globalThis as any).__ensoulI18n = { t, getLang: () => 'zh', onLang: () => () => {} };
-  }
-  const claimed = new Set<string>();
-  const candidates: Array<{ dir: string; file: string; stamp: number; name: string }> = [];
-  for (const root of pluginRoots(workspace)) {
-    if (!fs.existsSync(root.dir)) continue;
-    for (const entry of fs.readdirSync(root.dir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith('.') || claimed.has(entry.name)) continue;
-      const dir = path.join(root.dir, entry.name);
-      const file = path.join(dir, 'index.js');
-      if (!fs.existsSync(file)) continue;
-      claimed.add(entry.name);
-      const stamp = fs.statSync(file).mtimeMs;
-      candidates.push({ dir, file, stamp, name: entry.name });
-    }
   }
   const key = workspace ? path.resolve(workspace) : '';
   const signature = JSON.stringify(candidates.map(candidate => [candidate.file, candidate.stamp]));
@@ -1049,17 +1247,20 @@ export function preparePluginStorage(workspace = workspaceRoot()): void {
   clearStorageRegistrations('plugin:', workspace);
   let complete = true;
   for (const { dir, file, stamp, name } of candidates) {
+    const previous = preparedStorage.get(file);
     try {
-      let cached = preparedStorage.get(file);
-      if (cached?.stamp !== stamp) {
-        delete require.cache[require.resolve(file)];
-        cached = { stamp, mod: require(file) };
-        preparedStorage.set(file, cached);
-      }
-      registerPluginStorage(dir, cached.mod, workspace);
+      const mod = previous?.stamp === stamp ? previous.mod : loadFreshPluginModule(file).exports;
+      registerPluginStorage(dir, mod, workspace);
+      if (previous?.stamp !== stamp) preparedStorage.set(file, { stamp, mod });
     } catch (error) {
       complete = false;
       console.error(`[插件 ${name}] 存储声明读取失败：`, (error as Error).message);
+      if (previous && previous.stamp !== stamp) {
+        try { registerPluginStorage(dir, previous.mod, workspace); }
+        catch (fallbackError) {
+          console.error(`[插件 ${name}] 恢复旧存储声明失败：`, (fallbackError as Error).message);
+        }
+      }
     }
   }
   if (complete) preparedWorkspaces.set(key, signature);
@@ -1071,11 +1272,67 @@ function stateFile(name: string, root = workspaceRoot()): string {
 }
 
 /**
- * 插件可以自带一种面板类型：读它的 `panel` 声明，并**当场做形状校验**。
+ * 按面板分槽的那一份：`.ensoul/state/<插件名>/<panelId>.json`。
  *
- * 声明是纯数据（要过 IPC，函数过不去），所以这里能做的就是校验它像不像话：
- * kind 必须是字符串、body 必须是核心认识的那几种。脏声明一律当"没有" ——
- * 一个插件的坏声明不该让整个注册表长出个畸形面板。
+ * 放进子目录而不是拼成一个长文件名（`名__panel__id.json`），是为了让「这个插件一共
+ * 攒了几块面板的状态」一眼看得见 —— 也方便真删面板时整个目录按 id 清。
+ */
+function sessionStateFile(name: string, panelId: string, root = workspaceRoot()): string {
+  const safe = String(name || 'plugin').replace(/[^\w.-]+/g, '_');
+  // panelId 可能带脏字符（手改过的状态文件里什么都有），跟插件名同一把尺子筛
+  const slot = String(panelId || '').replace(/[^\w.-]+/g, '_');
+  return runtimePath(`.ensoul/state/${safe}/${slot}.json`, root);
+}
+
+/**
+ * 插件对外的**接口契约**：读 module.exports.protocol，并当场做形状校验。
+ *
+
+
+ * 一个插件的坏契约不该长出一个假接口 —— 校验不过的字段一律丢掉，宁可缺，不能错。
+ */
+function readProtocolDecl(mod: any): PluginProtocolDecl | undefined {
+  const d = mod?.protocol;
+  if (!d || typeof d !== 'object') return undefined;
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const out: PluginProtocolDecl = {};
+  const summary = str(d.summary);
+  if (summary) out.summary = summary;
+  const state = str(d.state);
+  if (state) out.state = state;
+  const cmd = str(d.cmd);
+  if (cmd) out.cmd = cmd;
+  // 命令表：`{ toggle: {}, preset: { work: 'number' } }` —— 键是 cmd 名，值是参数名→类型
+  if (d.commands && typeof d.commands === 'object' && !Array.isArray(d.commands)) {
+    const cmds: Record<string, Record<string, string>> = {};
+    for (const [k, v] of Object.entries(d.commands)) {
+      const name = String(k || '').trim();
+      if (!name) continue;
+      const args: Record<string, string> = {};
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [ak, av] of Object.entries(v as Record<string, unknown>)) {
+          const key = String(ak || '').trim();
+          if (!key) continue;
+          args[key] = String(av ?? 'any');
+        }
+      }
+      cmds[name] = args;
+    }
+    if (Object.keys(cmds).length) out.commands = cmds;
+  }
+  // 说明性文字：一句一条，脏值丢掉 —— 契约宁可缺，不能错
+  const lines = (v: unknown) =>
+    Array.isArray(v) ? v.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+  const fields = lines(d.fields);
+  if (fields.length) out.fields = fields;
+  const notes = lines(d.notes);
+  if (notes.length) out.notes = notes;
+  return Object.keys(out).length ? out : undefined;
+}
+
+/**
+ * 插件可以自带一种面板类型：读它的 `panel` 声明，并当场做形状校验。
+ * 脏声明一律当"没有" —— 一个插件的坏声明不该让整个注册表长出个畸形面板。
  */
 function readPanelDecl(mod: any): PluginPanelDecl | undefined {
   const d = mod?.panel;
@@ -1098,6 +1355,7 @@ function readPanelDecl(mod: any): PluginPanelDecl | undefined {
     body: bodies.includes(d.body) ? (d.body as PluginPanelDecl['body']) : undefined,
     text: typeof d.text === 'string' ? d.text : undefined,
     look: d.look && typeof d.look === 'object' ? d.look : undefined,
+    keepAlive: d.keepAlive === true, /* 声明了才常驻：见 PluginPanelDecl.keepAlive */
     floatBare: d.floatBare === true,
   };
 }
@@ -1117,6 +1375,7 @@ function paramFile(): string {
 /** 参数值的内存副本 + 它是照哪一版文件读的（那一版的修改时间） */
 let paramStore: Record<string, Record<string, any>> = {};
 let paramStamp = -1;
+const paramsToRemount = new Set<string>();
 let projectParamStore: Record<string, Record<string, any>> = {};
 let projectParamStamp = -1;
 
@@ -1152,6 +1411,7 @@ function readProjectParamStore(): void {
  */
 let langStamp: string = String(i18n.getLang());
 let workspaceStamp = workspaceRoot();
+let mountedPanelScope: { workspace: string; disabled: ReadonlySet<string> } | undefined;
 
 function paramMtime(): number {
   try {
@@ -1191,6 +1451,10 @@ function safeReadJson<T = any>(filePath: string, fallback?: T): T {
  * 3. 成功后先留 .bak 副本，再原子重命名覆盖目标文件
  * 确保即使遇到断电、进程强杀或并发操作，目标文件永远保持完整合法的 JSON 格式。
  */
+/** 每个状态文件上一次留 .bak 的时刻 —— 密集心跳时不重复拷贝 */
+const lastBackupAt = new Map<string, number>();
+const BACKUP_MIN_GAP_MS = 10_000;
+
 function atomicWriteJson(filePath: string, value: any): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -1198,10 +1462,20 @@ function atomicWriteJson(filePath: string, value: any): void {
   const tmp = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs.writeFileSync(tmp, text, 'utf8');
+    /**
+     * 备份**限频**：原来每写一次就同步拷一份 .bak，等于一次心跳两次同步 IO。
+     * 2026-11-07 的 IO 探针里，那次 867ms 的 copyFileSync 就发生在这儿 ——
+     * SSD 上拷 9KB 只要 1ms，慢的是撞上了系统 IO 抖动。10 秒留一份足够回滚，
+     * 省下来的每一次同步 IO 都是主线程的响应速度。
+     */
     if (fs.existsSync(filePath)) {
-      try {
-        fs.copyFileSync(filePath, `${filePath}.bak`);
-      } catch {}
+      const last = lastBackupAt.get(filePath) || 0;
+      if (Date.now() - last >= BACKUP_MIN_GAP_MS) {
+        lastBackupAt.set(filePath, Date.now());
+        try {
+          fs.copyFileSync(filePath, `${filePath}.bak`);
+        } catch {}
+      }
     }
     try {
       fs.renameSync(tmp, filePath);
@@ -1219,6 +1493,19 @@ function atomicWriteJson(filePath: string, value: any): void {
   }
 }
 
+/**
+ * 插件状态落盘：**不让主线程等磁盘**。
+ *
+ * 插件的心跳很密：eschat 每 800ms 就 save 一次，每次都是同步的"写临时文件 + 拷贝 .bak
+ * + rename"。SSD 上通常 1–4ms，可系统 IO 一抖（杀毒在扫、别的进程在刷盘），单次就能到
+ * 600–1000ms —— 这段时间主进程被钉死，界面上就是"卡半秒"。2026-11-07 用探针抓到的
+ * 就是 copyFileSync 867ms、writeFileSync 1083ms 两次，都发生在一次心跳里。
+ *
+ * 现在从两头减：**写入方自己别每拍都变**（见 plugins/eschat 的指纹比较），
+ * 备份从"每次一份"降到 10 秒一份（见上面 atomicWriteJson）。不做成异步队列是因为
+ * `save()` 返回 true 在契约上就等于"已落盘"（运行时测试和别的插件都这么用）。
+ */
+
 function readParamStore(): Record<string, Record<string, any>> {
   const at = paramMtime();
   if (at === paramStamp) return paramStore;
@@ -1228,13 +1515,7 @@ function readParamStore(): Record<string, Record<string, any>> {
   return paramStore;
 }
 
-/**
- * 写一条参数（`value === null` = 删掉这条，回到默认）。
- *
- * **故意不更新 paramStamp**：下一次 loadPlugins 会看到"文件变了"，于是让插件重新 setup
- * 读一遍新值。这是参数生效的唯一路径 —— 插件手里那份永远是 setup 那一刻的快照，
- * 所以"改了要重来"是明说的语义，而不是靠插件到处轮询。
- */
+/** 写一条参数（`value === null` = 删掉这条，回到默认）。 */
 function writeParamValue(plugin: string, key: string, value: any): void {
   const all = { ...readParamStore() };
   const mine = { ...(all[plugin] || {}) };
@@ -1289,7 +1570,7 @@ function coerce(decl: PluginParamDecl, value: any): string | number | boolean {
  * 从前这里是 `execSync('powershell ... Win32_SoundDevice')`：**同步**起一个
  * PowerShell，实测 ~320 ms。而它挂在 `readParamDecls` 里，于是**每一个**走
  * `loadPlugins()` 的地方都得付这笔钱 —— 那是这个软件最热的函数：
- *   · 渲染层每次加载（Ctrl+R、刷新）→ `ext:list` → loadPlugins
+ *   · 渲染层显式重载（Ctrl+R、刷新）→ `ext:panels` → loadPlugins
  *   · 打开设置面板 → `ext:sections` → settingsSections → loadPlugins
  *   · **每一轮对话**（工具表要现算）→ loadPlugins
  *
@@ -1456,6 +1737,23 @@ function paramValues(name: string, decls: PluginParamDecl[]): Record<string, str
   return out;
 }
 
+/** 新窗口读取已经生效的面板声明。显式重载和未就绪的工作区走正常插件发现。 */
+export function pluginPanelList(force = false): PluginPanelInfo[] {
+  const disabled = store.disabledPlugins();
+  const scope = mountedPanelScope;
+  const names = new Set(disabled);
+  if (force || !scope || scope.workspace !== workspaceRoot() || String(i18n.getLang()) !== langStamp
+      || paramsToRemount.size || names.size !== scope.disabled.size || [...names].some(name => !scope.disabled.has(name))) {
+    loadPlugins(disabled);
+  }
+  const panels: PluginPanelInfo[] = [];
+  for (const { info, setupStarted, disabled } of instances.values()) {
+    if (!setupStarted || disabled || !info.enabled || (info.error && !info.stale) || !info.panel) continue;
+    panels.push({ name: info.name, enabled: true, panel: info.panel });
+  }
+  return panels.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** 所有插件的参数快照（只有声明了参数的插件在里面）—— plugins/plugin-kit 拿它给助手看 */
 export function pluginParamViews(): PluginParamView[] {
   return [...instances.values()]
@@ -1467,6 +1765,31 @@ export function pluginParamViews(): PluginParamView[] {
       params: i.info.params,
       values: i.info.values,
     }));
+}
+
+/**
+ * 所有插件对外那一面的快照 —— plugins/plugin-kit 的 plugin_spec 拿它给助手看。
+ *
+ * 为什么要单开一份、而不是让模型去翻 index.js：几十个插件里，工具签名在 addTool 里、
+ * 命令名在另一个常量里、状态结构在一个 normalize 里，外部模型根本找不到。
+ * 但也不能塞进系统提示（按轮计价 + 打掉缓存前缀），所以做成**按需取**的一份数据。
+ *
+ * 契约来源两条：插件自己在 module.exports.protocol 里写的（准），加上核心本来就知道的
+ * （工具名、参数声明、面板类型）。**不猜状态字段** —— 猜错比没有更坏。
+ */
+export function pluginSpecViews(): PluginSpecView[] {
+  return [...instances.values()].map((i) => ({
+    name: i.info.name,
+    description: i.info.description,
+    enabled: i.info.enabled,
+    dir: i.info.dir,
+    source: i.info.source,
+    panel: i.info.panel,
+    tools: i.info.tools,
+    params: i.info.params,
+    values: i.info.values,
+    protocol: i.info.protocol,
+  }));
 }
 
 /**
@@ -1514,9 +1837,29 @@ export async function settingsSections(): Promise<PluginSettingsRef[]> {
 /** 某一页此刻的内容。找不到这个分区就返回 null（插件被关了、改名了） */
 export async function settingsSectionView(plugin: string, id: string): Promise<PluginSettingsView | null> {
   const sec = findSection(plugin, id);
-  if (!sec) return null;
+  return sec ? readSettingsSection(sec) : null;
+}
+
+/** 轮询已生效的分区。页面只读取当前工作区的实例，无需触发插件加载。 */
+export async function mountedSettingsSectionView(plugin: string, id: string, query?: unknown): Promise<PluginSettingsView | null> {
+  if (query != null && (typeof query !== 'string' || query.length > 4096)) return null;
+  const registered = findRegisteredSection(plugin, id);
+  if (!registered || !isCurrentMountedInstance(registered.inst)) return null;
+  const { inst, section } = registered;
+  const data = await readSettingsSection(section, typeof query === 'string' ? query : undefined);
+  // 读取过程中可以切换工作区、停用插件，或者重新登记这条分区。
+  return isCurrentMountedInstance(inst) && inst.sections.includes(section) ? data : null;
+}
+
+function isCurrentMountedInstance(inst: Instance): boolean {
+  return workspaceRoot() === workspaceStamp && instances.get(inst.dir) === inst
+    && inst.setupStarted && !inst.disabled && inst.info.enabled && (!inst.info.error || !!inst.info.stale)
+    && !store.disabledPlugins().includes(inst.name);
+}
+
+async function readSettingsSection(sec: SettingsSectionReg, query?: string): Promise<PluginSettingsView> {
   try {
-    return await sec.view();
+    return await (query === undefined ? sec.view() : sec.view(query));
   } catch (e: any) {
     return { rows: [], empty: t('这一页读不出来：{e}', { e: e?.message ?? e }) };
   }
@@ -1542,18 +1885,23 @@ export async function runSettingsAction(
 
 function findSection(plugin: string, id: string): SettingsSectionReg | null {
   loadPlugins(store.disabledPlugins());
+  return findRegisteredSection(plugin, id)?.section ?? null;
+}
+
+function findRegisteredSection(plugin: string, id: string): { inst: Instance; section: SettingsSectionReg } | null {
   const name = String(plugin || '');
   const sid = String(id || '');
   for (const inst of instances.values()) {
     if (inst.name !== name) continue;
-    return inst.sections.find((s) => s.id === sid) ?? null;
+    const section = inst.sections.find((s) => s.id === sid);
+    return section ? { inst, section } : null;
   }
   return null;
 }
 
 /**
  * 改任意插件的参数 —— 设置面板和助手插件（plugin_params 工具）都走这一份校验。
- * value 传 null = 恢复默认。改完**不立刻重载**：下一次 loadPlugins 看到文件变了会重来一套。
+ * value 传 null = 恢复默认。视图立即取到新值，受影响的插件在下一次 loadPlugins 重新 setup。
  */
 export function setPluginParam(plugin: string, key: string, value: any): { ok: boolean; error?: string } {
   const inst = [...instances.values()].find((i) => i.name === plugin);
@@ -1562,26 +1910,22 @@ export function setPluginParam(plugin: string, key: string, value: any): { ok: b
   if (!decl) return { ok: false, error: `插件 ${plugin} 没有可调参数 ${key}` };
 
   const personal = readParamStore()[plugin]?.[key];
-  const before = personal === undefined ? decl.default : coerce(decl, personal);
-  const next = value === null ? decl.default : coerce(decl, value);
-  if (next !== before) writeParamValue(plugin, key, value === null ? null : next);
-  // 界面立刻看到新值，不用等下一次 loadPlugins 把插件装完
+  // 选择当前默认值也属于覆盖。恢复默认时则删掉覆盖，今后跟随插件声明。
+  const next = value === null ? undefined : coerce(decl, value);
+  if (next !== personal) writeParamValue(plugin, key, next ?? null);
+  const previous = inst.paramValues[key];
   inst.info.values = paramValues(inst.name, inst.info.params);
   inst.paramValues = inst.info.values;
+  // 参数读取会更新文件缓存的时间戳。单独记录受影响的实例，供下一次扫描重挂。
+  if (inst.paramValues[key] !== previous) paramsToRemount.add(inst.name);
   return { ok: true };
-}
-
-/** 参数动过：每个插件重新装一次（旧的先 dispose）—— 新参数只在新的一份实例里生效 */
-function remountAll(): void {
-  for (const [dir, inst] of [...instances]) {
-    instances.set(dir, mount(dir, inst.label, inst.info.source, inst));
-  }
 }
 
 function makeHost(inst: Instance): PluginHost {
   const tag = `[插件 ${inst.name}]`;
   const pluginWorkspace = workspaceRoot();
   return {
+    headless: isHeadlessHost(),
     environments: {
       directory: environmentDirectory,
       registerPython: record => registerPythonEnvironment(record, pluginWorkspace),
@@ -1589,6 +1933,10 @@ function makeHost(inst: Instance): PluginHost {
     onFileWrite(fn) { if (typeof fn === 'function') inst.fileWrite.push(fn); },
     files: {
       write: (rel, text) => writeText(rel, text),
+      writeBatch: (entries) => {
+        assertPanelActive();
+        fileWrites.writeBatch(entries.map((entry) => ({ ...entry, path: safePath(entry.path) })));
+      },
       revision: (rel) => fileWrites.revision(safePath(rel)),
       restore: (rel, before, expected) => fileWrites.restore(safePath(rel), before, expected),
     },
@@ -1610,14 +1958,28 @@ function makeHost(inst: Instance): PluginHost {
     addTool(spec, handler) {
       if (!spec?.name || typeof handler !== 'function') return;
       if (inst.tools.some((t) => t.spec.name === spec.name)) return; // 自己重名就忽略
-      inst.tools.push({ spec, handler, plugin: inst.name });
+      const kit = inst.mod?.toolKit;
+      const defaultKit = typeof kit?.key === 'string' && typeof kit.label === 'string'
+        ? { key: kit.key, label: kit.label, type: typeof kit.type === 'string' ? kit.type : undefined } : undefined;
+      inst.tools.push({ spec, handler, plugin: inst.name, pluginLabel: inst.info.description, defaultKit });
       // info.tools 是给设置面板看的，登记一次就够
       if (!inst.info.tools.some((t) => t.name === spec.name)) {
-        inst.info.tools.push({ name: spec.name, description: spec.description ?? '', kits: Array.isArray(spec.kits) ? spec.kits.map(String).filter(Boolean) : undefined });
+        // level / scope 也带上：外部模型要靠它判断"这块面板上能不能用它"
+        inst.info.tools.push({
+          name: spec.name,
+          description: spec.description ?? '',
+          kits: Array.isArray(spec.kits) ? spec.kits.map(String).filter(Boolean) : undefined,
+          level: spec.level,
+          scope: Array.isArray(spec.scope) ? spec.scope.map(String).filter(Boolean) : undefined,
+        });
       }
     },
     onBeforeWrite(fn) {
       if (typeof fn === 'function') inst.beforeWrite.push(fn);
+    },
+    currentWrite() {
+      const me = fileWrites.current();
+      return me ? { toolCallId: me.id, toolName: me.name, panelId: me.panelId } : null;
     },
     onBeforeTool(fn) {
       if (typeof fn === 'function') inst.beforeTool.push(fn);
@@ -1632,8 +1994,9 @@ function makeHost(inst: Instance): PluginHost {
       assertPanelActive();
       // 只说"请求谁提的"：核心那边不用认识插件，插件也不用认识界面
       if (!spec?.panelId || !spec?.then?.tool) return;
-      // questions 一起带过去：渲染层照着它画问题表单（见 ChatDock.tsx）
-      askUser({ ...spec, text: String(spec.text || '') });
+      // questions 一起带过去：渲染层照着它画问题表单（见 ChatDock.tsx）；
+      // live 也一起带 —— 它决定「会话正跑着的时候这张卡能不能点」（见 index.ts 的 chat:askConfirm）
+      askUser({ ...spec, live: Boolean(spec.live), text: String(spec.text || '') });
     },
     send: (panelId, text, images, opts) => {
       assertPanelActive();
@@ -1643,10 +2006,16 @@ function makeHost(inst: Instance): PluginHost {
         : chatSender(panelId, text, images, { ...opts, signal: opts?.signal ?? currentPanelSignal() });
     },
     // 三个都走 liveSink 转一手：真正干这件事的是 IPC 那边（它才够得着对话和窗口）
+    // **不过 assertPanelActive()**：这三个动作是"收拾现场"，不是"干活"。
+    // 一轮被停掉、或者工具被外层超时掐断之后，signal 已经 abort —— 这时插件
+    // 回头收自己那条进度行，若被断言拦下，那一行就永远挂在对话里转（看着像死进程，
+    // 其实早跑完了，见 plugins/comfyui 那段）。收尾动作必须无条件放行。
     live: {
-      show: (panelId, task) => { assertPanelActive(); liveSink.show(panelId, task); },
-      hide: (panelId, key) => { assertPanelActive(); liveSink.hide(panelId, key); },
-      image: (panelId, file) => { assertPanelActive(); liveSink.image(panelId, file); },
+      show: (panelId, task) => liveSink.show(panelId, task),
+      hide: (panelId, key) => liveSink.hide(panelId, key),
+      image: (panelId, file) => liveSink.image(panelId, file),
+      video: (panelId, file, poster) => liveSink.video(panelId, file, poster),
+      list: (panelId) => liveSink.list(String(panelId || '')),
     },
     addPrompt(fn, opts) {
       if (typeof fn === 'function') inst.prompts.push({ fn, scope: readScope(opts) });
@@ -1667,6 +2036,17 @@ function makeHost(inst: Instance): PluginHost {
         maxTokens: spec?.maxTokens,
         signal: spec?.signal,
         pick: spec?.pick ? String(spec.pick) : '',
+        think: spec?.think ? String(spec.think) : '',
+      }),
+    streamModel: (panelId, spec) =>
+      modelStreamer(String(panelId || ''), {
+        system: String(spec?.system || ''),
+        messages: Array.isArray(spec?.messages) ? spec.messages : [],
+        pick: spec?.pick ? String(spec.pick) : '',
+        think: spec?.think ? String(spec.think) : '',
+        onDelta: spec?.onDelta,
+        onReasoning: spec?.onReasoning,
+        signal: spec?.signal,
       }),
     models: () => modelCatalog(),
     contextUsage: (panelId) => contextUsageSource(String(panelId || '')),
@@ -1676,9 +2056,15 @@ function makeHost(inst: Instance): PluginHost {
     clearChat: (panelId) => chatClearer(String(panelId || '')),
     compressChat: (panelId) => chatCompressor(String(panelId || '')),
     tools: (panelId) => toolLister(String(panelId || '')),
+    provideToolKits: read => { inst.kitDefinitions = read; },
+    resolveToolKits: rules => installedToolKits(activeKitSources().flatMap(i => i.tools), rules),
     allPluginTools: () => [...instances.values()].flatMap((i) => i.tools.map((t) => t.spec)),
+    pluginSpecs: () => pluginSpecViews(),
     addStatusItem(item) {
       if (item?.id && typeof item.text === 'function') inst.status.push(item);
+    },
+    addMentions(fn) {
+      if (typeof fn === 'function') inst.mentions.push(fn);
     },
     /** 让界面重画一次 —— 状态部件是广播时现算的，插件数据变了得喊一声 */
     refresh: () => refresher(),
@@ -1760,10 +2146,10 @@ function makeHost(inst: Instance): PluginHost {
       const pid = String(id || '');
       if (!store.panel(pid)) return false;
       // store.activate 自己认“后台的先叫回来”，这里不再分一次
-      store.activate(pid);
-      refresher();
+      if (store.activate(pid)) refresher();
       return true;
     },
+    focusPanel: (id) => panelFocuser(String(id || '')),
     floatPanel: (id, host, anchor, box) => {
       const pid = String(id || '');
       if (!store.panel(pid)) return false;
@@ -1845,11 +2231,41 @@ function makeHost(inst: Instance): PluginHost {
       refresher();
       return p ?? null;
     },
+    /**
+     * 从归档里放回一块面板。**已经开着就原样返回** —— 用户可能只是从它自己那块面板
+     * 里点了一下，重开会把它上面的草稿、状态全盖成归档里那份旧快照。
+     */
+    openClosedPanel: (id) => {
+      assertPanelActive();
+      const pid = String(id || '');
+      if (!pid) return null;
+      const live = store.panel(pid);
+      if (live) return live;
+      if (!store.reopenPanel(pid)) return null;
+      refresher();
+      return store.panel(pid) ?? null;
+    },
+    removeComponent: (id) => {
+      store.removeComponent(id);
+      refresher();
+    },
     componentRefs: () => store.componentRefs(),
-    componentCrafts: () => store.componentCrafts(),
+    componentCrafts: (id) => store.componentCrafts(id),
     patchPanel: (id, patch) => {
       assertPanelActive();
       const p = store.patchPanel(String(id || ''), patch ?? {});
+      if (p) refresher();
+      return p ?? null;
+    },
+    patchDesktopNote: (id, path, value, baseline) => {
+      assertPanelActive();
+      const out = store.patchDesktopNote(String(id || ''), Array.isArray(path) ? path : [], String(value ?? ''), baseline ?? null);
+      if (out.ok && out.changed) refresher();
+      return out;
+    },
+    replaceDesktopSpec: (id, spec, kind) => {
+      assertPanelActive();
+      const p = store.replaceDesktopSpec(String(id || ''), spec ?? {}, kind ?? 'desktop-ui');
       if (p) refresher();
       return p ?? null;
     },
@@ -1862,6 +2278,7 @@ function makeHost(inst: Instance): PluginHost {
       return true;
     },
     modelPick: (id) => store.panel(String(id || '')) ? store.pickForPanel(String(id)) : '',
+    shotPanel: (req) => shootPanel(req),
     setThink: (id, level) => {
       const pid = String(id || '');
       if (!store.panel(pid)) return;
@@ -1883,7 +2300,37 @@ function makeHost(inst: Instance): PluginHost {
     get workspace() {
       return pluginWorkspace;
     },
+    /*
+     * 源码树根 —— 与 fsapi.selfRoot() 同源（index.ts 用 setSelfRootSource 接上 appDir）。
+     * 每次都现取：工作区可以在运行中换，源码树根不会变，但走同一个函数最省心。
+     */
+    get codeRoot() {
+      try {
+        return selfRoot() || '';
+      } catch {
+        return '';
+      }
+    },
     dataPath: rel => runtimePath(rel, pluginWorkspace),
+    sessionState: {
+      load<T = any>(fallback?: T, panelId?: string): T {
+        const pid = String(panelId || '');
+        if (!pid) return fallback as T;
+        return safeReadJson<T>(sessionStateFile(inst.name, pid, pluginWorkspace), fallback);
+      },
+      save(value: any, panelId?: string): boolean {
+        assertPanelActive();
+        const pid = String(panelId || '');
+        if (!pid) return false;
+        try {
+          atomicWriteJson(sessionStateFile(inst.name, pid, pluginWorkspace), value);
+          return true;
+        } catch (e: any) {
+          console.error(tag, t('面板状态原子写入失败：'), e?.message ?? e);
+          return false;
+        }
+      },
+    },
     state: {
       load<T = any>(fallback?: T): T {
         return safeReadJson<T>(stateFile(inst.name, pluginWorkspace), fallback);
@@ -1904,6 +2351,8 @@ function makeHost(inst: Instance): PluginHost {
 
 /** 关掉一个实例：插件可以导出 dispose() 收拾自己的摊子（外部进程、定时器……） */
 function dispose(inst: Instance) {
+  if (!inst.setupStarted) return;
+  inst.setupStarted = false;
   // 它自报的技能根跟着撤 —— 插件都歇了，它那本技能库不该还挂在清单上
   try {
     unregSkillRoots(`插件 ${inst.name}`);
@@ -1918,15 +2367,8 @@ function dispose(inst: Instance) {
 }
 
 /** 把一个插件目录装进来（或者因为文件变了重装） */
-function mount(dir: string, label: string, source: string, stale?: Instance): Instance {
-  const file = path.join(dir, 'index.js');
-  let mtime = 0;
-  try {
-    mtime = fs.statSync(file).mtimeMs;
-  } catch {
-    /* 下面 require 会报出来 */
-  }
-
+function mount({ dir, file, source, stamp }: PluginCandidate, label: string, disabled: boolean, stale?: Instance): Instance {
+  if (disabled && stale) dispose(stale);
   const info: PluginInfo = {
     name: path.basename(dir),
     description: '',
@@ -1938,10 +2380,12 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
     source,
   };
   const inst: Instance = {
+    disabled,
+    setupStarted: false,
     dir,
     label,
     name: info.name,
-    mtime,
+    stamp,
     mod: null,
     paramValues: {},
     summaryNotes: [],
@@ -1956,12 +2400,22 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
     prompts: [],
     status: [],
     commands: [],
+    mentions: [],
     /** 设置分区：setup 里 addSettingsSection 现注册，所以初始是空的 */
     sections: [],
   };
 
-  if (stale) dispose(stale);
-
+  /*
+   * **旧实例先别动 —— 等新代码 require 成功再 dispose。**
+   *
+   * 文件保存过程中可能暂时无法加载插件。若先 dispose 再 require，
+   * 失败后会丢失工具与路由注册并影响当前会话。
+   *
+   * 现在的规矩：require 失败就**继续跑上一版**（不 dispose、不换实例），只把差错标出来
+   * （info.stale + info.error 那句"沿用上一版"），文件一改好下一轮自动换新的。
+   * 坏文件 + 跑旧版，永远好过好文件 + 没有工具：前者顶多是旧行为，后者是"面板突然
+   * 不全能了"，而且用户完全看不出原因。
+   */
   /*
    * 插件里的 t() 取自**全局那一份**（见 lang.ts 的 installForPlugins：插件是外来的
    * CJS，不该自己去 import 核心内部路径）。可"插件什么时候被 require"只由这里决定 ——
@@ -1973,6 +2427,7 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
     (globalThis as any).t = t;
     (globalThis as any).__ensoulI18n = { t, getLang: () => 'zh', onLang: () => () => {} };
   }
+  let entry: NodeModule;
   try {
     /*
      * 插件自带的词典：`<插件目录>/locales/<lang>.json`。
@@ -1993,20 +2448,36 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
       console.warn(`[插件 ${info.name}] 词典读不出来（不影响装载）：`, e?.message ?? e);
     }
 
-    // 清掉缓存：改了插件文件就该拿到新代码，不然"改了没反应"又来了
-    delete require.cache[require.resolve(file)];
-    inst.mod = require(file);
+    entry = loadFreshPluginModule(file);
+    inst.mod = entry.exports;
+    inst.dependencies = capturePluginDependencies(entry, stale?.dependencies);
   } catch (err: any) {
+    // 上一版是好的：继续用它（它没被 dispose，还在正常干活），只标出"这次没换成"
+    if (stale && stale.setupStarted && !disabled) {
+      const msg = `重新加载失败（正在沿用上一版）：${err?.message ?? err}`;
+      // 文件一直是坏的时，每轮都会重试；同一条错只喊一次，别把日志刷爆
+      if (stale.info.error !== msg) console.warn(`[插件 ${info.name}] ${msg}`);
+      stale.info.stale = true;
+      stale.info.error = msg;
+      return stale;
+    }
+    if (stale) {
+      inst.name = stale.name;
+      Object.assign(info, stale.info, { tools: [], stale: undefined });
+    }
     info.enabled = false;
     info.error = `加载失败：${err?.message ?? err}`;
     return inst;
   }
 
+  // 新代码拿到了，这时候才让旧实例退场（它在此之前一直在正常干活）
+  if (stale) dispose(stale);
   inst.name = String(inst.mod?.name || path.basename(dir));
   info.name = inst.name;
   info.description = String(inst.mod?.description || '');
   try {
     registerPluginStorage(dir, inst.mod);
+    preparedStorage.set(file, { stamp, mod: inst.mod });
   } catch (error) {
     info.enabled = false;
     info.error = `存储声明无效：${(error as Error).message}`;
@@ -2020,7 +2491,14 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
   info.params = readParamDecls(inst.mod);
   info.values = paramValues(inst.name, info.params);
   inst.paramValues = info.values;
+  // 接口契约：插件自己在 `module.exports.protocol` 里写的那一份，原样留着（纯数据）。
+  // 不进系统提示 —— 只由 plugin_spec 按需取（见 PluginProtocolDecl 头注释）。
+  info.protocol = readProtocolDecl(inst.mod);
 
+  if (disabled) {
+    info.enabled = false;
+    return inst;
+  }
   if (typeof inst.mod?.setup !== 'function') {
     info.enabled = false;
     info.error = t('没有导出 setup 函数');
@@ -2028,6 +2506,7 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
   }
 
   try {
+    inst.setupStarted = true;
     const r = inst.mod.setup(makeHost(inst));
     // setup 可以返回一个 Promise：异步去连外部服务、准备好了再 addTool。
     // 不 await —— 一条消息不该为了插件连接停在那儿；工具准备好了自然会出现。
@@ -2041,29 +2520,23 @@ function mount(dir: string, label: string, source: string, stale?: Instance): In
     info.enabled = false;
     info.error = `setup 出错：${err?.message ?? err}`;
   }
+  // setup 中同步加载的模块也纳入基线，异步或工具中的 require 在下一轮检查。
+  inst.dependencies = capturePluginDependencies(entry, stale?.dependencies);
   return inst;
 }
 
 /**
- * 扫一遍两个插件根，需要装的装上、改过的重装、没了的扔掉，然后把产物汇总出来。
- * 每条消息都会调一次，所以它必须是便宜的：没变化的插件只做一次 stat。
+ * 汇总各层插件。稳定实例只检查入口和实际加载的本地依赖版本。
  */
 export function loadPlugins(disabled: string[] = []): LoadedPlugins {
   const nextWorkspace = workspaceRoot();
-  preparePluginStorage(nextWorkspace);
-  if (!migratedWorkspaces.has(nextWorkspace)) {
-    /*
-     * 迁移是**异步**的（见 storage.ts：它要按文件比对几万个文件，同步跑一趟就是把
-     * 主进程唯一的这条事件循环钉死几十秒，窗口在这期间画不出首帧）。
-     *
-     * 这里只**踢一脚**、不等它：这个函数每轮对话都要调一次，绝不能挂在上面。
-     * 真正需要"迁移完再读状态"的两条路（开机、换工作区）自己 await 同一趟
-     * —— 同一个工作区只会真跑一趟（storage.ts 里做了去重）。
-     */
+  const candidates = discoverPlugins(pluginRoots(nextWorkspace));
+  preparePluginStorage(nextWorkspace, candidates);
+  if (!hasMigratedRuntimeData(nextWorkspace)) {
+    // 开机和切换工作区会等待迁移完成。这里是兜底，复用正在跑的任务，失败后仍能重试。
     void migrateRuntimeData(nextWorkspace)
       .then((migration) => {
         if (migration.errors.length) console.error('[数据迁移] 部分文件未复制：', migration.errors);
-        else migratedWorkspaces.add(nextWorkspace);
       })
       .catch((error) => console.error('[数据迁移] 失败：', error?.message ?? error));
   }
@@ -2074,6 +2547,7 @@ export function loadPlugins(disabled: string[] = []): LoadedPlugins {
     paramStamp = -1;
     projectParamStamp = -1;
   }
+  mountedPanelScope = undefined;
   /*
    * 语言变了：插件声明里的 label / hint、工具描述、以及模块顶层的 t() 都是
    * **require 那一刻算死的** —— 界面重画多少遍都救不回来，值早从主进程送出去了。
@@ -2084,63 +2558,28 @@ export function loadPlugins(disabled: string[] = []): LoadedPlugins {
    * 表现成「中文界面配英文描述」。判据只是一次字符串比较，这一层每轮都会走到。
    */
   const curLang = String(i18n.getLang());
-  if (curLang !== langStamp) {
-    langStamp = curLang;
-    remountAll();
-  }
-  // 参数文件动过（用户在设置面板里改，或者助手用 plugin_params 改）→ 每个插件重新装一遍，
-  // 让它们读到新值。这是"参数生效"的唯一时机，所以放在扫目录之前：这一轮拿到的就是新配置。
-  if (paramMtime() !== paramStamp || projectParamMtime() !== projectParamStamp) {
-    readParamStore(); // 顺手把内存里那份换成新的（它内部会把 paramStamp 更新掉）
+  const paramsChanged = paramMtime() !== paramStamp || projectParamMtime() !== projectParamStamp;
+  const refreshMetadata = curLang !== langStamp || paramsChanged;
+  langStamp = curLang;
+  if (paramsChanged) {
+    readParamStore();
     readProjectParamStore();
-    remountAll();
   }
-  const out: LoadedPlugins = { tools: [], beforeWrite: [], beforeTool: [], afterTool: [], fileWrite: [], prompts: [], status: [], commands: [], summaryNotes: [], compactPicks: [], sections: [], info: [] };
+  const pendingParams = new Set(paramsToRemount);
+  paramsToRemount.clear();
+  const out: LoadedPlugins = { tools: [], beforeWrite: [], beforeTool: [], afterTool: [], fileWrite: [], prompts: [], status: [], commands: [], mentions: [], summaryNotes: [], compactPicks: [], sections: [], info: [] };
   const alive = new Set<string>();
-  /**
-   * 插件目录名 -> 赢的那个根。**先扫到的赢**，而 pluginRoots 是
-   * 工作区在前、软件自带在后 —— 于是「把 plugins/git 复制到 .ensoul/plugins/git 改一改」
-   * 就成了不用动源码的覆盖补丁：程序更新不会把你的改动冲掉。
-   *
-   * 以前这里两个根都收，同名插件的工具会各进一份（工具表里两个同名 schema，
-   * 执行时只有先扫到的那份真正被调用）—— 那是个静默的坏状态，一并修掉。
-   */
-  const claimed = new Set<string>();
-
-  for (const root of pluginRoots()) {
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(root.dir, { withFileTypes: true });
-    } catch {
-      continue; // 没有这个目录不是错误
-    }
-    for (const e of entries) {
-      if (!e.isDirectory() || e.name.startsWith('.')) continue;
-      const dir = path.join(root.dir, e.name);
-      const file = path.join(dir, 'index.js');
-      let mtime = 0;
-      try {
-        mtime = fs.statSync(file).mtimeMs;
-      } catch {
-        continue; // 目录里没有 index.js，不算插件
-      }
-      // 名字已被更高优先级的根占了：这一份整个跳过（连装都不装）——
-      // 工作区里的同名插件就是来顶替它的。次序要紧：得先确认这边真是个插件
-      // （有 index.js）再占名字，否则工作区里一个空目录就能把自带插件整个顶掉。
-      if (claimed.has(e.name)) {
-        // 这正是"补丁生效"的那一刻，说出来 —— 静默顶替是最难查的那种怪
-        console.log(`[插件] ${root.source} 的 ${e.name} 被更高优先级的同名插件顶替，跳过`);
-        continue;
-      }
-      claimed.add(e.name);
-      alive.add(dir);
-      const label = `${root.dir === pluginsDir() ? DIR : '.ensoul/plugins'}/${e.name}`;
-
-      const old = instances.get(dir);
-      if (!old || old.mtime !== mtime) {
-        instances.set(dir, mount(dir, label, root.source, old));
-      }
-    }
+  const disabledNames = new Set(disabled);
+  for (const candidate of candidates) {
+    const { dir, file, name, stamp } = candidate;
+    alive.add(dir);
+    const old = instances.get(dir);
+    const declaredName = preparedStorage.get(file)?.mod?.name || old?.name || name;
+    const off = disabledNames.has(declaredName);
+    if (old && old.disabled === off && old.stamp === stamp && !refreshMetadata && !pendingParams.has(declaredName)
+      && (!old.dependencies || !pluginDependenciesChanged(old.dependencies))) continue;
+    const prefix = path.dirname(dir) === pluginsDir() ? DIR : '.ensoul/plugins';
+    instances.set(dir, mount(candidate, prefix + '/' + name, off, old));
   }
 
   // 目录没了（被删、被改名，或者换了工作区）就把实例收掉
@@ -2151,9 +2590,13 @@ export function loadPlugins(disabled: string[] = []): LoadedPlugins {
     }
   }
 
-  for (const inst of instances.values()) {
-    const off = disabled.includes(inst.info.name);
-    inst.info.enabled = !off && !inst.info.error;
+  for (const inst of [...instances.values()]) {
+    if (inst.disabled) {
+      out.info.push(inst.info);
+      continue;
+    }
+    // stale = 重新加载失败、但**还在跑上一版**：它得继续出场（见 mount 里那段长注释）
+    inst.info.enabled = !inst.info.error || !!inst.info.stale;
     // 停用的插件**照样列出来** —— 不然设置面板里就找不到它，也就再也开不回来了
     out.info.push(inst.info);
     // 声明里带 optionsFrom 的那几条：选项是运行时的（模型清单随时会变），每次加载重算一遍 ——
@@ -2165,8 +2608,10 @@ export function loadPlugins(disabled: string[] = []): LoadedPlugins {
       inst.info.values = paramValues(inst.name, inst.info.params);
       inst.paramValues = inst.info.values;
     }
-    // 但它不许再贡献任何东西：工具、钩子、提示、状态部件，一样都不给
-    if (off || inst.info.error) continue;
+    // 出过错的不许再贡献任何东西：工具、钩子、提示、状态部件，一样都不给
+    // 真错的不许再贡献任何东西；stale 的照旧出场 —— 它手里的上一版代码是能跑的，
+    // 少它几十个工具比"跑旧版"糟糕得多（一次手滑保存不该让所有面板突然不全能）
+    if (inst.info.error && !inst.info.stale) continue;
     out.tools.push(...inst.tools);
     out.beforeWrite.push(...inst.beforeWrite);
     out.beforeTool.push(...inst.beforeTool);
@@ -2177,9 +2622,12 @@ export function loadPlugins(disabled: string[] = []): LoadedPlugins {
     out.summaryNotes.push(...inst.summaryNotes);
     out.compactPicks.push(...inst.compactPicks);
     out.commands.push(...inst.commands);
+    out.mentions.push(...inst.mentions);
     out.sections.push(...inst.sections);
   }
 
   out.info.sort((a, b) => a.name.localeCompare(b.name));
+  publishPluginViews(out);
+  mountedPanelScope = { workspace: nextWorkspace, disabled: disabledNames };
   return out;
 }

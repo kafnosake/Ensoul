@@ -187,9 +187,17 @@ export function t(zh: string, vars?: Record<string, string | number>): string {
   return out;
 }
 
-/** 有没有翻过这一条（界面可以拿它做"翻译覆盖率"，暂时没人用） */
+/**
+ * 有没有翻过这一条（界面可以拿它做"翻译覆盖率"，暂时没人用）。
+ *
+ * **查词口径必须和 `t()` 完全一致**（2026-11-20 修的）：`t()` 在查表前会把真换行
+ * 归一成 `\n` 两个字符，这里原来直接拿原文去 `in`，于是带换行的条目一律被判成
+ * "没翻过" —— 覆盖率统计偏低，而真正取词时又明明取到了。两边共用同一个 key 归一化。
+ */
 export function hasTranslation(zh: string): boolean {
-  return cur === 'zh' || zh in DICT[cur];
+  if (cur === 'zh') return true;
+  const key = zh.includes('\n') ? zh.replace(/\n/g, '\\n') : zh;
+  return DICT[cur]?.[key] !== undefined || DICT[cur]?.[zh] !== undefined;
 }
 
 /** 交给 Intl / toLocaleString 用的标签 */

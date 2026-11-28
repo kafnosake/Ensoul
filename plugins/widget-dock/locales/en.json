@@ -1,0 +1,15 @@
+{
+  "桌面组件": "Desktop Widgets",
+  "on = 打开；off = 关掉；status = 只看现在开着没有（缺省）": "on = enable; off = disable; status = check the current state (default)",
+  "把组件沉进桌面那一层 —— 在真实桌面上双击或框选，就地放一个": "Embed widgets into desktop layer — double click or drag to place",
+  "自己是一扇挂在屏幕上的挂件窗口": "It is itself a widget window pinned on the screen",
+  "背景透明": "transparent background",
+  "近黑卡面": "near-black card face",
+  "不置顶": "not always-on-top",
+  "常驻置顶": "always on top",
+  "（不在停靠树里；收回用 widget_dock action=off）": " (not in the dock tree; use widget_dock action=off to take it back)",
+  "沉入 Windows 桌面层；切到其他程序后会被盖住，不挡事": "Sink into the Windows desktop layer; hidden when you switch apps, never in the way",
+  "近黑卡面（桌面组件那种卡片外观）；与 transparent 二选一": "Near-black card face (the desktop-widget look); mutually exclusive with transparent",
+  "这块面板现在**沉在系统桌面层**：贴在壁纸上、压在所有图标和程序下面，": "This panel is now **sunk into the system desktop layer**: above the wallpaper, below every icon and app. ",
+  "切到别的程序它就看不见了 —— 这是它对的位置，不是被关掉了。收回用 widget_dock action=off。": "Switching to another app makes it vanish — that is where it belongs, it was not closed. Use widget_dock action=off to take it back."
+}

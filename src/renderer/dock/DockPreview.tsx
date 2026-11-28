@@ -1,5 +1,5 @@
 import React from 'react';
-import { isBarHit, previewRect, type ProbeHit } from './drag';
+import { isBarHit, probeRect, type ProbeHit } from './drag';
 
 /**
  * 落点预览：整个窗口只有这一层，fixed 定位。
@@ -28,7 +28,7 @@ export function DockPreview({
    *     那些落点松手之后什么都没发生，画个框出来就是空头承诺。
    */
   if (!hit || hidden || sameGroup) return null;
-  const r = previewRect(hit);
+  const r = probeRect(hit);
   return (
     <div
       // 收纳区那个落点也走这一层框：那一整段就是盒子，一眼看得出收到哪儿去

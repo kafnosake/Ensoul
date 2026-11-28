@@ -1,6 +1,6 @@
 # 开发规范与最短验证路径
 
-2026-10-05。适用于 ensoul 自身开发，配合根目录 `AGENTS.md` 使用。本文是工作规范；标为“目标”的机制尚未实现。当前实现与限制见 [runtime-hardening.md](runtime-hardening.md)。核心工作准则和 prompt-manager 预览已按范围验证；旧技能中的重复规则仍需后续同步。
+本指南适用于 Ensoul 自身开发。代码边界和验证入口可与根目录 `AGENTS.md` 一起查阅。运行时机制与限制见 [运行时加固](runtime-hardening.md)。
 
 ## 1. 从任务入口定位
 
@@ -30,8 +30,8 @@
 
 | 层 | 负责 | 约束 |
 |---|---|---|
-| `src/shared/` | IPC/RPC 数据契约、面板数据、纯函数 | 不依赖 Electron、DOM、文件系统；不是放杂项逻辑的目录 |
-| `src/main/` | 面板身份、存储、agent 循环、工具管线、通用生命周期与执行仲裁 | 不硬编码番茄钟、桌宠、计费等业务规则 |
+| `src/shared/` | IPC 数据契约、面板数据、纯函数 | 不依赖 Electron、DOM、文件系统；不是放杂项逻辑的目录 |
+| `src/main/` | 面板身份、存储、agent 循环、工具管线、通用生命周期与执行仲裁 | 不硬编码便签、计费等业务规则 |
 | `src/preload/` | 有类型的 IPC 桥 | 不承载业务流程，不暴露任意主进程对象 |
 | `src/renderer/` | 外壳、停靠、通用面板容器、会话和渲染适配 | 不直接读写 Node 文件；不复制主进程状态真源 |
 | `plugins/<名>/` | 功能、工具、面板内容、设置、状态和可替换策略 | 通过宿主契约接入，不直接导入主进程内部单例 |
@@ -91,6 +91,8 @@ type StateEnvelope<T> = {
 
 首次环境准备使用根目录的 `安装.cmd` / `安装.command`：bootstrap 复用 Node.js 22+，缺少时下载官方便携版本到 `.runtime/<平台>-<架构>/`，核对 SHA256，然后运行 `scripts/setup.js` 安装依赖、严格准备 Electron、构建。全部成功才调用 `launch.js --no-build`。已安装 Node.js 的命令行用户可用 `npm run setup`。
 
+需要代理时，在运行安装器前设置 `HTTPS_PROXY`。Electron 也支持通过 `node scripts/ensure-electron.js --proxy=...` 显式指定下载代理。
+
 日常 `启动.cmd` / `启动.command` 仅选择 Node.js 并调用同一份 `scripts/launch.js`；不会安装 npm 依赖。`启动.cmd` 保持一行纯 ASCII。npm 优先通过当前 Node.js 配套的 `npm-cli.js` 执行，便携环境只影响当前进程 PATH。首次安装会修改 `node_modules` 和构建产物，不能拿真实共享工作区反复安装来做脚本自检；应在独立副本验证。仅改安装脚本不需重启正在使用的 ensoul。
 
 启动器使用带 ensoul 进程身份的应用壳；`npm start` / `npm run app` 也走这个入口。首次生成需要安装入口准备 `@electron/packager`，后续复用 `.electron/brand` 缓存。应用壳通过 `ENSOUL_SOURCE_ROOT` 加载当前源码目录，插件和自我开发路径保持指向该 checkout。进程身份与图标更新见 [application-identity.md](application-identity.md)，完整素材说明见 [assets/brand/README.md](../assets/brand/README.md)。
@@ -103,9 +105,9 @@ type StateEnvelope<T> = {
 | 插件 `index.js` / 后端 JS | `node --check` 修改的 JS 文件；只审计该插件；一个对应行为检查 | 单改入口确认重挂；改已缓存依赖文件当前须真正重启，或显式清依赖缓存并验证 | 工具 / 钩子契约改动时检查调用方 |
 | 插件 UI、renderer TSX | `node scripts/check-types.js`；渲染构建；一次目标界面检查 | renderer reload | 改注册表、CSS 公共类、容器时覆盖嵌入布局 |
 | 纯 CSS / HTML / 资源 | 渲染构建；目标界面检查 | renderer reload | 全局样式变化时看另一种面板 |
-| main / preload | `node node_modules/typescript/bin/tsc -p tsconfig.main.json --noEmit`；对应行为检查 | 主进程构建后真正重启 | 涉及 RPC / 宿主边界时补解耦检查 |
+| main / preload | `node node_modules/typescript/bin/tsc -p tsconfig.main.json --noEmit`；对应行为检查 | 主进程构建后真正重启 | 涉及 IPC / 宿主边界时补解耦检查 |
 | shared 运行时代码 | 主进程类型检查 + 渲染类型门禁；对应纯函数或边界检查 | 构建两端并重启 | 同时改变持久化格式时验证迁移 |
-| `.ensoulpack` 格式 / library 导入导出 | 先 `npm run build:main` 更新测试依赖的 dist，再 `node scripts/test-ensoulpack.js` | 按涉及的前后端分别应用 | 契约变更时跑完整往返 |
+| `.ensoulpack` 格式 / 通用组件包装载 | 先 `npm run build:main` 更新测试依赖的 dist，再 `node scripts/test-ensoulpack.js` | 按涉及的前后端分别应用 | 契约变更时跑完整往返 |
 | agent 循环 / 取消 / 队列 / 调度 | 类型检查；隔离的时序与并发检查 | 构建后重启 | 必须覆盖停止、超时、重复交付、恢复 |
 
 常用命令均从项目根目录执行：
@@ -125,9 +127,8 @@ npm run build
 
 - `scripts/check-types.js` 放行存量类型债，退出 0 不等于所有类型错误为零；`--update` 会写基线，不能作为验证命令。
 - `scripts/audit-plugins.js` 是启发式扫描。告警需复核作用域，不证明一定串面板。
-- `scripts/check-skills.js` 是技能可发现性诊断，默认工作区为 `D:\WORK`，不是技能格式门禁；调用时显式传项目路径。
-- `scripts/selftest.js` 依赖编译产物，还原地改写真实 `plugins/jobs/index.js`、加载全部插件并执行网络 / 子进程操作。修好隔离性之前只在专门测试环境运行。
-- `scripts/test-notes.js` / `test-pomodoro.js` 的 mock 和当前插件契约不同步，不能作为已可靠的默认验收。
+- 从项目根目录运行技能诊断。若需从其他目录调用，请显式传入项目路径。
+- `scripts/selftest.js` 依赖主进程编译产物。它在系统临时目录建立独立工作区和配置进行检查。
 - `scripts/test-ensoulpack.js` 删除并重建固定 `.ensoul/tmp/pack-test` 且依赖 dist；同一工作区不要并发跑。`--noEmit` 不更新产物，验证前需要主进程构建。
 - `scripts/check-decouple.js` 是编译模块加载冒烟，require 成功不能证明整条依赖链没有 Electron；需要时另做静态依赖约束与宿主替身检查。
 - `npm run test:runtime` 先编译主进程，再在系统临时目录检查租约、取消、PTC、构建协调和分身执行；不加载全部插件、不访问模型服务、不改真实源码。

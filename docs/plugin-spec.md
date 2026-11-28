@@ -69,11 +69,14 @@ module.exports = {
 | `addSummaryNote(fn)` | 压缩历史时被问一次：有什么不能丢的 | notes |
 | `addCompactPick(fn)` \* | 压缩那一刻决定这次用哪个模型写纪要 | —— |
 | `ask(spec)` | 请用户点个头才继续 | restart-approval |
+| `headless` | 宿主以后台模式运行时为 true，桌面插件据此跳过开窗、通知和声音 | run-hud / desk-notify |
+| `focusPanel(id)` | 响应用户主动跳转，选中面板并聚焦其实际宿主。后台布局切换使用 `activatePanel(id)` | run-hud / desk-notify |
 | `state` | 一小块持久状态（load / save），默认在应用数据根 `.ensoul/state/<名>.json`；声明项目作用域后按工作区隔离 | todo / jobs / web |
-| `dataPath(rel)` | 将 `.ensoul` 逻辑路径转换为实际文件路径；项目状态仍写应用数据根 | semantic-search / histconv |
-| `param` / `setParam` | 插件**自己声明**的可调参数 | pomodoro / file-backup |
+| `dataPath(rel)` | 将 `.ensoul` 逻辑路径转换为实际文件路径；项目状态仍写应用数据根 | knowledge / histconv |
+| `param` / `setParam` | 插件**自己声明**的可调参数 | billing / file-backup |
 | `allParams` / `setPluginParam` | 给「让助手替你调参数」的插件用 | plugin-kit |
-| `addSettingsSection(spec)` | 在设置里单开一页（`view()` 现算，`onAction` 收动作） | dsh-compat 等 |
+| `pluginSpecs()` | 每个插件**对外那一面**的快照（面板类型 / 工具 / 参数 / 契约）—— 给 plugin_spec 用，不进系统提示 | plugin-kit |
+| `addSettingsSection(spec)` | 注册设置页，使用 `view()` 构建内容并用 `onAction` 处理操作 | 插件设置 |
 
 带 \* 的两条是**类型已定义**（`AfterTool` / `CompactPickFn`）、按命名推得，动手前跟核心对一眼。
 其余全部有现成插件在用。加新口子的规矩是核心自己写的：**没人用的口子不要留**——它看着像能力，其实是「别人绕着你走」的邀请函。
@@ -87,6 +90,47 @@ module.exports = {
 5. **卸载要干净**：插件被移走后，它加的工具、提示片段、设置分区、面板类型必须全部消失（核心是「先卸再装」的逻辑）。
 6. **撞内置 kind 的声明一律被忽略**：内置赢（见 `BUILTIN_KINDS`）；撞上已经装了脸的别的插件，先到先得。
 7. **密钥不落插件状态**：插件参数与普通状态文件是明文的，不是放密钥的地方；全局保存也不改变这条规则。
+8. **必须声明接口契约**：在 `module.exports.protocol` 里写 `summary` / `state` / `cmd` / `commands` / `fields` / `notes`（见 §3-8）。没声明的话，外部模型（和新接手的自己）只能去翻 index.js —— 那正是「找不到接口」的来源。
+
+### 3-8 · 接口契约（`module.exports.protocol`）
+
+**问题**：插件的能力散在四处 —— 工具签名在 `addTool` 里、命令名在某个常量里、状态结构在一个 `normalize()` 里、参数在 `params` 里。外部模型（尤其是不认识这个仓库的）要操作某个插件时，只能在几十个 `index.js` 里翻。
+
+**答案**：插件自己声明一份**纯数据**契约，模型按需用 `plugin_spec` 取。**不写进系统提示** —— 几十份契约按轮计价，还会打掉稳定的缓存前缀。
+
+```js
+module.exports = {
+  name: 'git',
+  // …… panel / params / setup …
+
+  protocol: {
+    summary: '一句话：它是谁、面板为什么只是它的遥控器',
+    state: '.ensoul/state/git.json',        // 插件写、面板读
+    cmd: '.ensoul/state/git.cmd.json',      // 面板写、插件读（每条带 panelId + 递增 seq）
+    commands: {
+      ignore: { entries: 'string[]' },      // 命令名 → 参数名: 类型（一句说明）
+    },
+    fields: ['branch：当前分支名', 'files：改动清单'],
+    notes: ['状态是工作区级的，不按面板分槽'],
+  },
+};
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `summary` | 建议 | 一句话说清它管什么、面板与它的关系 |
+| `state` | 有状态就写 | 相对工作区的状态文件路径。**格式是"插件写、面板读"** |
+| `cmd` | 有命令就写 | 命令文件路径。**队列** `{ panelId, seq, cmds: [...] }` |
+| `commands` | 有命令就写 | `cmd` 名 → `{ 参数名: 类型一句话 }`。只列出真认的 |
+| `fields` | 建议 | 状态里值得外部知道的字段，一句一条。**不猜** —— 猜错比没有更坏 |
+| `notes` | 建议 | 硬规矩（"出图只能走 X"、"别直接改 state"这种） |
+
+校验在核心做（`readProtocolDecl`）：脏字段一律丢掉，**宁可缺，不能错** —— 一个假接口比没有接口更坏。
+
+三种取法：
+- `plugin_spec({})` —— 清单：一行一个插件，带面板 kind / 工具名 / 命令名 / 参数数 / 有没有契约
+- `plugin_spec({ name: "git" })` —— 展开那一个的完整契约
+- 没声明 protocol 的插件会明确说「还没声明」，并指向这一节 —— 那就是该给它补一份的信号
 
 ## 4 · 组件
 
@@ -94,13 +138,13 @@ module.exports = {
 
 ```json
 {
-  "id": "panel-mugyf753-3f",
-  "name": "番茄钟",
-  "kind": "pomodoro",
-  "title": "番茄钟",
+  "id": "panel-example-note",
+  "name": "便签",
+  "kind": "notes",
+  "title": "便签",
   "look": { "accent": "#5b8c55", "density": "compact", "showChat": false },
   "spec": { "body": "messages", "systemPrompt": "…" },
-  "keywords": ["番茄", "计时"]
+  "keywords": ["便签", "任务"]
 }
 ```
 
@@ -142,18 +186,12 @@ module.exports = {
 
 ## 6 · 出口与入口
 
-**出口**（做包）：挂在「开源打包台」（`git-packager`）。它本来就在管「哪些资产外发」，会写 `.gitignore`、会 `git rm --cached`——多一条「导出选中的组件/插件成一个包」是它份内的事。它自身是排除项、不随开源包外流，位置正好。
+| 内容 | 当前设置入口 |
+| --- | --- |
+| 组件 | 「设置 → 组件」中导出或导入 `.ensoul.json`。选择文件后，主进程校验并导入为一份新组件。 |
+| 插件 | 「设置 → 插件 → 选择并安装 .ensoulpack 扩展包」。默认安装到应用数据根 `.ensoul/plugins/<id>/`，也可选择「仅当前工作区」并安装到 `<工作区>/.ensoul/plugins/<id>/`。 |
 
-**入口**（装包）：
-
-| 装什么 | 落在哪 |
-|---|---|
-| 组件 | 组件库面板（`library`）加一个「导入」按钮；写入走命令文件回主进程 |
-| 插件 | 设置 → 更多 → 「安装扩展包」；默认落到应用数据根 `.ensoul/plugins/<id>/`；明确选择“仅当前工作区”时落到 `<工作区>/.ensoul/plugins/<id>/` |
-
-两条都要**先弹一次清单再落盘**：要说清「这个包会写哪些文件、要开哪些能力」，用户点了才动手。
-
-> 现有的「安装外部扩展包」（填 npm 包名 / Git 地址）**不是分发的正路**：它实质是跑 `npm install <目标>`，要求用户机器有 node 和网络，没有清单、没有版本、没有卸载。它只适合开发者自己装实验包，规范里不当主路。
+插件安装前会显示名称、版本、待写入文件与安装位置，由用户确认后写入。
 
 ## 7 · v1 不做的事
 

@@ -1,460 +1,283 @@
-/**
- * 浏览器操作 —— 给模型一只手，让它真的能"用"内置浏览器。
- *
- * 为什么单独一个插件而不是塞进 plugins/browser：那个插件管的是"面板怎么开网页"（脸 + 地址栏），
- * 这个管的是"模型怎么操作那个网页"。两件事的宿主不同 —— 脸在渲染进程，操作必须从主进程下手
- * （Electron 的 webContents 只有主进程够得着）。
- *
- * 拿哪一块网页：面板 spec.text 是它现在打开的地址，按地址认领最稳；
- * 认不出（多个浏览器面板 / 刚跳转）就退到"最近创建的那个 webview"。
- *
- * 索引的来路：browser_snapshot 给页面上每个可交互元素打一个 data-ensoul-i 标记，
- * 后面的 click / type 就认这个号。**先 snapshot 再点** —— 页面一刷新标记就没了。
- */
+const { mkdir, writeFile } = require('node:fs/promises');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 
-const fs = require('fs');
-const path = require('path');
+const WORLD = 1001;
+const EVAL_MS = 15_000;
+const LOCATOR = {
+  panel_id: { type: 'string', description: t('可指定独立浏览器面板的 ID') },
+  url_contains: { type: 'string', description: t('用当前网址的一段文字指定某个网页') },
+};
+const TARGET = {
+  index: { type: 'integer', minimum: 0, description: t('browser_snapshot 返回的元素编号') },
+  selector: { type: 'string', description: t('可选的 CSS 选择器') },
+};
 
-/** 一次注入最多等这么久；页面卡住时不能把这一轮对话一起挂死 */
-const EVAL_TIMEOUT = 15000;
-
-function normalizeUrl(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
-  if (s.startsWith('//')) return 'https:' + s;
-  if (s.startsWith('localhost') || s.startsWith('127.0.0.1') || /^192\.168\./.test(s) || /^10\./.test(s)) return 'http://' + s;
-  return 'https://' + s;
-}
-
-/** 快照脚本：给可交互元素编号，并把页面正文一起带回来 */
-const SNAP_JS = `(() => {
-  const SEL = 'a,button,input,select,textarea,[role="button"],[role="link"],[role="checkbox"],[role="tab"],[onclick],[contenteditable="true"]';
-  const vis = (el) => {
-    try {
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return false;
-      const st = window.getComputedStyle(el);
-      return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
-    } catch (e) { return false; }
+const PAGE_HELPERS = `
+  const INTERACTIVE = 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="tab"],[contenteditable="true"]';
+  const visible = (el) => {
+    const style = getComputedStyle(el);
+    return el.matches(INTERACTIVE) && el.getClientRects().length > 0
+      && style.visibility === 'visible' && style.opacity !== '0'
+      && !el.closest('[inert],[aria-hidden="true"]')
+      && !el.matches(':disabled,input[type="hidden"],input[type="file"]');
   };
-  const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-  const items = [];
-  let i = 0;
-  for (const el of Array.from(document.querySelectorAll(SEL))) {
-    if (i >= 150) break;
-    if (!vis(el)) continue;
-    el.setAttribute('data-ensoul-i', String(i));
-    const tag = el.tagName.toLowerCase();
-    const label = clean(
-      el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || el.getAttribute('title') || el.getAttribute('name') || ''
-    ).slice(0, 90);
-    items.push({
-      i: i,
-      tag: tag,
-      type: el.getAttribute('type') || '',
-      label: label,
-      href: el.getAttribute('href') ? String(el.getAttribute('href')).slice(0, 120) : '',
-      value: (tag === 'input' || tag === 'textarea') ? String(el.value || '').slice(0, 60) : '',
-      checked: (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) ? !!el.checked : undefined,
-    });
-    i += 1;
-  }
-  const body = document.body ? document.body.innerText : '';
+  const label = (el) => String(el.getAttribute('aria-label') || el.innerText
+    || el.getAttribute('placeholder') || el.labels?.[0]?.innerText
+    || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+`;
+
+const SNAPSHOT = `(() => {
+  ${PAGE_HELPERS}
+  const candidates = Array.from(document.querySelectorAll(INTERACTIVE)).filter(visible).slice(0, 150);
+  globalThis.ensoulSnapshot = candidates;
+  const body = (document.body?.innerText || '').trim();
   return {
-    url: location.href,
     title: document.title,
-    ready: document.readyState,
-    elements: items,
-    text: body.replace(/\\n{2,}/g, '\\n').trim().slice(0, 5000),
-    textLen: body.length,
-    scrollY: Math.round(window.scrollY || 0),
-    scrollH: document.body ? Math.round(document.body.scrollHeight) : 0
+    url: location.href,
+    text: body.slice(0, 5000),
+    truncated: body.length > 5000,
+    elements: candidates.map((el, index) => ({
+      index,
+      label: label(el),
+      tag: el.localName,
+      type: el instanceof HTMLInputElement ? el.type : '',
+      checked: el.matches('input[type="checkbox"],input[type="radio"]') ? el.checked : undefined,
+    })),
   };
 })()`;
 
-/** 按编号 / 选择器 / 文字找元素 —— 三选一，优先级从高到低 */
-function findJs(args, action) {
-  const idx = args && args.index;
-  const sel = args && args.selector ? String(args.selector) : '';
-  const text = args && args.text ? String(args.text) : '';
+function actionCode(target, action) {
   return `(() => {
-  const idx = ${idx === undefined || idx === null || idx === '' ? 'null' : JSON.stringify(Number(idx))};
-  const sel = ${JSON.stringify(sel)};
-  const want = ${JSON.stringify(text)};
-  let el = null;
-  if (idx !== null && !Number.isNaN(idx)) el = document.querySelector('[data-ensoul-i="' + idx + '"]');
-  if (!el && sel) { try { el = document.querySelector(sel); } catch (e) { return { ok: false, error: '选择器不合法: ' + sel }; } }
-  if (!el && want) {
-    const W = want.toLowerCase();
-    const pool = Array.from(document.querySelectorAll('a,button,input,select,textarea,[role="button"],[onclick]'));
-    el = pool.find((x) => ((x.innerText || x.value || x.getAttribute('aria-label') || x.getAttribute('placeholder') || '')).toLowerCase().includes(W)) || null;
-  }
-  if (!el) return { ok: false, error: '没找到目标元素（号=' + idx + ' 选择器=' + sel + ' 文字=' + want + '）。先调 browser_snapshot 拿编号。' };
-  ${action}
-})()`;
+    ${PAGE_HELPERS}
+    const args = ${JSON.stringify(target)};
+    const elements = globalThis.ensoulSnapshot || [];
+    let el;
+    if (Number.isSafeInteger(args.index)) {
+      el = elements[args.index];
+    } else if (args.selector) {
+      try { el = document.querySelector(args.selector); } catch { return { error: 'selector' }; }
+    } else if (args.match) {
+      const matches = Array.from(document.querySelectorAll(INTERACTIVE)).filter((item) => (
+        visible(item) && label(item).toLowerCase().includes(args.match.toLowerCase())
+      ));
+      if (matches.length === 1) [el] = matches;
+    }
+    if (!el?.isConnected || !visible(el)) return { error: 'target' };
+    ${action}
+  })()`;
 }
 
-/** 一个"当前这条路"的选择说明，回给模型看 */
-function pickNote(wc, how) {
-  let url = '';
-  try { url = wc.getURL() || ''; } catch (e) { /* 已销毁 */ }
-  return '（' + how + '：' + (url || '未知地址') + '）';
+const CLICK = `
+  el.scrollIntoView({ block: 'center' });
+  el.click();
+  return { tag: el.localName };
+`;
+
+const TYPE = `
+  if (el instanceof HTMLSelectElement) {
+    const choices = Array.from(el.options).filter((option) => (
+      !option.disabled && !option.closest('optgroup[disabled]')
+      && (option.value === args.value || option.textContent.trim() === args.value)
+    ));
+    if (choices.length !== 1) return { error: 'option' };
+    el.selectedIndex = choices[0].index;
+  } else {
+    const input = el instanceof HTMLInputElement;
+    const textarea = el instanceof HTMLTextAreaElement;
+    if (input && !/^(text|search|tel|url|email|password|number|date|datetime-local|month|time|week)$/.test(el.type)) {
+      return { error: 'field' };
+    }
+    if ((input || textarea) && el.readOnly || !input && !textarea && !el.isContentEditable) return { error: 'field' };
+    el.scrollIntoView({ block: 'center' });
+    el.focus();
+    if (input || textarea) {
+      const proto = input ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      const next = (args.clear ? '' : el.value) + args.value;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, next);
+    } else {
+      el.textContent = (args.clear ? '' : el.textContent) + args.value;
+    }
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  if (args.submit && el.form) HTMLFormElement.prototype.requestSubmit.call(el.form);
+  return { tag: el.localName, submitted: Boolean(args.submit && el.form) };
+`;
+
+const ERRORS = {
+  selector: t('CSS 选择器无效。'),
+  target: t('没有找到唯一的可操作元素。请重新获取网页快照。'),
+  field: t('该元素不能输入文字。'),
+  option: t('没有找到唯一匹配的选项。'),
+};
+
+async function bounded(run, timeout, signal, onAbort) {
+  const stop = new AbortController();
+  const deadline = AbortSignal.timeout(timeout);
+  const limit = AbortSignal.any([stop.signal, deadline, ...(signal ? [signal] : [])]);
+  try {
+    limit.throwIfAborted();
+    return await Promise.race([run(), delay(timeout + 1000, undefined, { signal: limit, ref: false })]);
+  } catch (error) {
+    if (limit.aborted) onAbort?.();
+    throw error;
+  } finally {
+    stop.abort();
+  }
 }
 
 module.exports = {
   name: 'browser-control',
-  description: t('浏览器操作：给模型一双手，能读页面、点按钮、填表单、截图（配合内置浏览器面板）'),
+  description: t('读取内置浏览器页面，执行点击、填写、跳转和截图'),
 
   setup(api) {
-    const workspace = api.workspace || '';
+    const workspace = api.workspace;
+    const host = () => globalThis.__ensoulBrowserHost;
+    const browserState = () => {
+      const state = globalThis.__ensoulBrowserState;
+      return state?.workspace === workspace ? state : undefined;
+    };
+    const url = (wc) => wc.getURL();
 
-    /** 主进程够得着的那些 webview —— 一个进程里可能开着好几块浏览器面板 */
-    const liveWebviews = () => {
+    function findGuest(args, panelId) {
+      const panels = api.panels();
+      const active = panels.find((panel) => panel.id === panelId);
+      const viewOf = new Map(panels.map((panel) => [panel.id, panel]));
+      const pages = (host()?.visible(workspace) || []).filter((entry) => {
+        const panel = viewOf.get(entry.panelId);
+        if (!panel || !/^https?:\/\//i.test(url(entry.wc))) return false;
+        if (entry.tabId === undefined) {
+          return panel.kind === 'browser' || panel.kind === 'web' || panel.spec?.body === 'web';
+        }
+        return panel.sideTabs?.some((tab) => tab.id === entry.tabId && tab.kind === 'browser')
+          || (!panel.sideTabs?.some((tab) => tab.kind === 'browser')
+            && panel.sideView === 'browser' && entry.tabId === 't-browser');
+      });
+      const deduped = [...new Map(pages.map((entry) => [JSON.stringify([entry.panelId, entry.tabId]), entry])).values()];
+      const state = browserState();
+      const ownHeadless = state?.getHeadless(panelId);
+      const targetId = String(args?.panel_id || '').trim();
+      const part = String(args?.url_contains || '').trim().toLowerCase();
+      if (targetId || part) {
+        const identified = deduped.filter((entry) => (!targetId || entry.panelId === targetId)
+          && (!part || url(entry.wc).toLowerCase().includes(part)));
+        if (ownHeadless && (!targetId || targetId === panelId) && part && url(ownHeadless).toLowerCase().includes(part)) {
+          identified.push({ wc: ownHeadless });
+        }
+        if (identified.length === 1) return identified[0];
+        if (identified.length > 1) return { error: t('有多个网页符合条件，请用更具体的网址片段或面板 ID。') };
+        return null;
+      }
+      const preferred = state?.preferred.get(panelId);
+      if (preferred?.headless && ownHeadless) return { wc: ownHeadless };
+      if (preferred && !preferred.headless) {
+        const found = deduped.find((entry) => entry.panelId === preferred.panelId && entry.tabId === preferred.tabId);
+        if (found) return found;
+      }
+      const activeTab = active?.sideView === 'browser' ? active.sideActive
+        || active.sideTabs?.find((tab) => tab.kind === 'browser')?.id || 't-browser' : undefined;
+      const visible = deduped.find((entry) => entry.panelId === panelId && entry.tabId === activeTab);
+      return visible || (ownHeadless ? { wc: ownHeadless } : null);
+    }
+
+    async function pick(args, ctx) {
+      const panelId = String(ctx?.panelId || '');
+      if (panelId && host()) {
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          const target = findGuest(args, panelId);
+          if (target) return target;
+          if (attempt < 9) await delay(250, undefined, { signal: ctx?.signal });
+        }
+      }
+      return { error: t('没有找到可操作的网页。先用 browser_open 打开，或指定已经打开的浏览器面板。') };
+    }
+
+    async function runSelected(run, args, ctx) {
       try {
-        const { webContents } = require('electron');
-        if (!webContents || typeof webContents.getAllWebContents !== 'function') return [];
-        return webContents.getAllWebContents().filter((wc) => {
-          try {
-            return !wc.isDestroyed() && wc.getType() === 'webview';
-          } catch (e) {
-            return false;
-          }
-        });
-      } catch (e) {
-        return [];
+        const selected = await pick(args, ctx);
+        if (selected.error) return selected.error;
+        ctx?.signal?.throwIfAborted();
+        return await run(selected.wc, args || {}, ctx);
+      } catch (error) {
+        return t('浏览器操作失败：') + (error?.message || error);
       }
-    };
+    }
 
-    /** 这块工作区里有哪些浏览器面板 */
-    const browserPanels = () => {
-      let panels = [];
-      try { panels = api.panels() || []; } catch (e) { panels = []; }
-      return panels.filter((p) => p && p.kind === 'browser');
-    };
+    const add = (name, level, description, properties, run, required) => api.addTool({
+        name,
+        level,
+        kits: ['ui'],
+        description,
+        parameters: { type: 'object', properties: { ...LOCATOR, ...properties }, ...(required ? { required } : {}) },
+      }, (args, ctx) => runSelected(run, args, ctx));
 
-    /**
-     * 把浏览器面板叫回前台。
-     *
-     * 为什么必须做这一步：浏览器面板**不在当前选中的标签页里**时，渲染层会把它那块
-     * webview 卸掉，主进程这一刻 getAllWebContents 就看不见它了 —— 于是"同一个页面，
-     * 上一秒能读、这一秒说没有"。实测就是这么跳的。
-     * 人遇到这情况会点一下那块标签，这里做的就是同一件事。
-     */
-    const wake = async (args) => {
-      const brows = browserPanels();
-      if (!brows.length) return false;
-      const want = normalizeUrl((args && args.url_contains) || '') || '';
-      const target =
-        (want && brows.find((p) => String((p.spec && p.spec.text) || '').indexOf(want.replace(/^https?:\/\//, '')) >= 0)) || brows[0];
-      try {
-        if (typeof api.activatePanel === 'function') api.activatePanel(target.id);
-        else if (typeof api.showPanel === 'function') api.showPanel(target.id);
-      } catch (e) {
-        return false;
-      }
-      // 等 webview 挂回来。这个数是"够用就行"：太短赶不上挂载，太长每次都白等。
-      await new Promise((r) => setTimeout(r, 450));
-      return true;
-    };
+    const evaluate = (wc, code, ctx) => bounded(
+      () => wc.executeJavaScriptInIsolatedWorld(WORLD, [{ code }], false),
+      EVAL_MS,
+      ctx?.signal,
+    );
+    const target = (args) => ({ index: args.index, selector: String(args.selector || ''), match: String(args.text || '') });
 
-    /**
-     * 认领一块网页：先按地址对，再按面板 spec 对，最后退到最近的那个。
-     * 一块都看不见时，先把面板叫回前台再试 —— 见 wake 上面那段。
-     */
-    const pick = async (args, tries = 3) => {
-      for (let round = 0; round < tries; round += 1) {
-        const all = liveWebviews();
-        if (all.length) {
-          const want = normalizeUrl((args && args.url_contains) || '') || '';
-          if (want) {
-            const hit = all.find((wc) => {
-              try { return String(wc.getURL() || '').indexOf(want.replace(/^https?:\/\//, '')) >= 0; } catch (e) { return false; }
-            });
-            if (hit) return { wc: hit, how: t('按地址认领') };
-          }
-          // 面板自己记着"我开着哪个地址"，那是比历史记录更可靠的一条线索
-          for (const p of browserPanels()) {
-            const target = normalizeUrl(p.spec && p.spec.text);
-            if (!target) continue;
-            const bare = target.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-            const hit = all.find((wc) => {
-              try {
-                return String(wc.getURL() || '').replace(/^https?:\/\//, '').replace(/\/+$/, '').indexOf(bare) === 0;
-              } catch (e) { return false; }
-            });
-            if (hit) return { wc: hit, how: t('按浏览器面板的地址认领') };
-          }
-          return { wc: all[all.length - 1], how: t('没认出是哪一块，用了最近打开的那个') };
-        }
-        // 看不见网页：可能是面板挂在别的标签页上。叫回来再试。
-        if (round < tries - 1) {
-          const woke = await wake(args);
-          if (!woke) break; // 压根没有浏览器面板，再等也没用
-        }
-      }
-      if (!browserPanels().length) return { error: t('现在没有浏览器面板。先用 browser_open 打开一个网址，然后再操作它。') };
-      return { error: t('浏览器面板在，但它的网页还没挂载好（可能刚打开或正在加载）。稍等再调一次本工具；也可以先 browser_navigate 把它叫醒。') };
-    };
-
-    /** 把一段 JS 浇进页面；页面卡死时按超时收手，别把这一轮对话一起拖住 */
-    const evalIn = async (wc, code, userGesture) => {
-      const run = wc.executeJavaScript(code, Boolean(userGesture));
-      const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error(t('页面 15 秒没有响应'))), EVAL_TIMEOUT));
-      return Promise.race([run, timeout]);
-    };
-
-    // ── 1. 读页面：正文 + 所有可交互元素编号 ─────────────────────────────
-    api.addTool(
-      {
-        name: 'browser_snapshot',
-        level: 'read',
-        kits: ['ui', 'web'],
-        description: t('读内置浏览器当前页面的正文与所有可交互元素（按钮/链接/输入框），并给它们编号。要点击或填表单之前必须先调它 —— 编号只在这次快照之后有效。'),
-        parameters: {
-          type: 'object',
-          properties: {
-            url_contains: { type: 'string', description: t('可选：开着一块以上网页时，用地址片段指明操作哪一块') },
-          },
-        },
-      },
-      async (args) => {
-        const got = await pick(args);
-        if (got.error) return got.error;
-        try {
-          const snap = await evalIn(got.wc, SNAP_JS, false);
-          if (!snap || typeof snap !== 'object') return t('页面没有返回可用内容。');
-          const lines = [];
-          lines.push('## ' + (snap.title || '(无标题)'));
-          lines.push(snap.url + '  ' + pickNote(got.wc, got.how));
-          lines.push('状态：' + snap.ready + '；纵向位置 ' + snap.scrollY + ' / ' + snap.scrollH);
-          lines.push('');
-          lines.push('### 可交互元素（' + snap.elements.length + ' 个）');
-          if (!snap.elements.length) lines.push('（没有可点的东西）');
-          for (const e of snap.elements) {
-            const bits = ['[' + e.i + ']', e.tag + (e.type ? ':' + e.type : '')];
-            if (e.label) bits.push('「' + e.label + '」');
-            if (e.value) bits.push('值=' + e.value);
-            if (e.checked !== undefined) bits.push(e.checked ? '已勾选' : '未勾选');
-            if (e.href) bits.push('→ ' + e.href);
-            lines.push(bits.join(' '));
-          }
-          lines.push('');
-          lines.push('### 页面正文（' + snap.textLen + ' 字' + (snap.textLen > snap.text.length ? '，已截断' : '') + '）');
-          lines.push(snap.text || '（空）');
-          return lines.join('\n');
-        } catch (e) {
-          return t('读页面失败：') + (e && e.message ? e.message : e);
-        }
+    add('browser_snapshot', 'read', t('读取网页可见正文和交互元素。用快照编号定位接下来要点击或填写的元素。'), {},
+      async (wc, _args, ctx) => {
+        const page = await evaluate(wc, SNAPSHOT, ctx);
+        const items = page.elements.map(({ index, tag, type, label, checked }) => [
+          `[${index}]`, type ? `${tag}:${type}` : tag, label,
+          checked === undefined ? '' : checked ? t('已勾选') : t('未勾选'),
+        ].filter(Boolean).join(' '));
+        return [page.title || t('(无标题)'), page.url, '', t('可交互元素'), ...items, '',
+          t('页面正文'), page.text || t('这个页面没有可读正文。'), page.truncated ? t('正文已截断。') : ''].join('\n');
       },
     );
 
-    // ── 2. 点 ──────────────────────────────────────────────────────────
-    api.addTool(
-      {
-        name: 'browser_click',
-        level: 'full',
-        kits: ['ui', 'web'],
-        description: t('点击内置浏览器页面上的元素。优先用 browser_snapshot 给的编号（index）；也可以给 CSS 选择器或可见文字。'),
-        parameters: {
-          type: 'object',
-          properties: {
-            index: { type: 'number', description: t('元素编号 —— browser_snapshot 结果里那个方括号里的数字') },
-            selector: { type: 'string', description: t('可选：CSS 选择器，如 #submit') },
-            text: { type: 'string', description: t('可选：元素上可见的文字（模糊匹配）') },
-            url_contains: { type: 'string', description: t('可选：开着一块以上网页时，用地址片段指明操作哪一块') },
-          },
-        },
-      },
-      async (args) => {
-        const got = await pick(args);
-        if (got.error) return got.error;
-        const code = findJs(
-          args,
-          `el.scrollIntoView({ block: 'center' });
-  try { el.focus(); } catch (e) {}
-  el.click();
-  return { ok: true, tag: el.tagName.toLowerCase(), label: (el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 80) };`,
-        );
-        try {
-          const r = await evalIn(got.wc, code, true);
-          if (!r || !r.ok) return t('点击失败：') + ((r && r.error) || t('未知原因'));
-          // 点完之后等一小会儿，让页面把跳转/请求发出去 —— 立刻回去读往往还是旧页面
-          await new Promise((res) => setTimeout(res, 600));
-          let after = '';
-          try { after = got.wc.getURL() || ''; } catch (e) { after = ''; }
-          return '已点击 ' + r.tag + (r.label ? '「' + r.label + '」' : '') + '。' + pickNote(got.wc, got.how) + (after ? '\n现在的地址：' + after : '') + '\n要看结果就再调一次 browser_snapshot。';
-        } catch (e) {
-          return t('点击失败：') + (e && e.message ? e.message : e);
-        }
-      },
-    );
+    add('browser_click', 'full', t('点击用户要求操作的网页元素。可用快照编号、CSS 选择器或唯一可见文字。'), {
+      ...TARGET,
+      text: { type: 'string', description: t('页面上唯一匹配的可见文字') },
+    }, async (wc, args, ctx) => {
+      const result = await evaluate(wc, actionCode(target(args), CLICK), ctx);
+      return result.error ? ERRORS[result.error] : t('已点击。请用 browser_snapshot 确认结果。');
+    });
 
-    // ── 3. 填 ──────────────────────────────────────────────────────────
-    api.addTool(
-      {
-        name: 'browser_type',
-        level: 'full',
-        kits: ['ui', 'web'],
-        description: t('往内置浏览器页面的输入框/文本域里填字。用 React/Vue 这类框架的站点必须走这个工具，直接改 DOM 的值框架收不到。可带 submit 表示填完按回车。'),
-        parameters: {
-          type: 'object',
-          properties: {
-            index: { type: 'number', description: t('输入框编号 —— browser_snapshot 结果里那个方括号里的数字') },
-            selector: { type: 'string', description: t('可选：CSS 选择器') },
-            text: { type: 'string', description: t('要填进去的内容') },
-            value: { type: 'string', description: t('要填进去的内容（与 text 同义，二选一）') },
-            submit: { type: 'boolean', description: t('填完按一次回车（表单站常用）') },
-            clear: { type: 'boolean', description: t('先把原来的内容清空（默认 true）') },
-          },
-        },
-      },
-      async (args) => {
-        const got = await pick(args);
-        if (got.error) return got.error;
-        const value = args && (args.value !== undefined && args.value !== null && args.value !== '' ? args.value : args.text);
-        if (value === undefined || value === null || value === '') return t('要填什么？给 text 或 value。');
-        const submit = args && args.submit ? 'true' : 'false';
-        const clear = args && args.clear === false ? 'false' : 'true';
-        const code = findJs(
-          args,
-          `const V = ${JSON.stringify(String(value))};
-  const SUBMIT = ${submit};
-  const CLEAR = ${clear};
-  const tag = el.tagName;
-  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.isContentEditable) return { ok: false, error: '这不是一个输入框：' + tag };
-  el.scrollIntoView({ block: 'center' });
-  el.focus();
-  if (el.isContentEditable && tag !== 'INPUT' && tag !== 'TEXTAREA') {
-    el.textContent = (CLEAR ? '' : el.textContent || '') + V;
-    el.dispatchEvent(new InputEvent('input', { bubbles: true }));
-  } else {
-    const proto = tag === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    const next = (CLEAR ? '' : String(el.value || '')) + V;
-    if (desc && desc.set) desc.set.call(el, next); else el.value = next;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  }
-  let submitted = false;
-  if (SUBMIT) {
-    const k = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-    el.dispatchEvent(new KeyboardEvent('keydown', k));
-    el.dispatchEvent(new KeyboardEvent('keypress', k));
-    el.dispatchEvent(new KeyboardEvent('keyup', k));
-    if (el.form && typeof el.form.requestSubmit === 'function') { try { el.form.requestSubmit(); } catch (e) {} }
-    submitted = true;
-  }
-  return { ok: true, tag: tag, len: V.length, submitted: submitted };`,
-        );
-        try {
-          const r = await evalIn(got.wc, code, true);
-          if (!r || !r.ok) return t('填字失败：') + ((r && r.error) || t('未知原因'));
-          if (submit === 'true') await new Promise((res) => setTimeout(res, 700));
-          return '已往 ' + r.tag + ' 填入 ' + r.len + ' 个字' + (r.submitted ? '，并按下回车' : '') + '。' + pickNote(got.wc, got.how) + '\n要看结果就再调一次 browser_snapshot。';
-        } catch (e) {
-          return t('填字失败：') + (e && e.message ? e.message : e);
-        }
-      },
-    );
+    add('browser_type', 'full', t('填写网页输入框，或为下拉选单选中指定选项。用户授权提交表单时可使用 submit。'), {
+      ...TARGET,
+      text: { type: 'string', description: t('填写的文字或选项') },
+      value: { type: 'string', description: t('与 text 等价，可留空以清空输入框') },
+      clear: { type: 'boolean', description: t('填写前先清空当前文字，默认为 true') },
+      submit: { type: 'boolean', description: t('填写后提交所属表单，默认为 false') },
+    }, async (wc, args, ctx) => {
+      const value = args.value ?? args.text;
+      if (typeof value !== 'string') return t('请提供要填写的文字或选项。');
+      const params = { ...target(args), match: '', value, clear: args.clear !== false, submit: args.submit === true };
+      const result = await evaluate(wc, actionCode(params, TYPE), ctx);
+      if (result.error) return ERRORS[result.error];
+      return result.submitted ? t('已填写并请求提交表单。') : t('已填写。');
+    });
 
-    // ── 4. 跳转 ────────────────────────────────────────────────────────
-    api.addTool(
-      {
-        name: 'browser_navigate',
-        level: 'full',
-        kits: ['ui', 'web'],
-        description: t('让内置浏览器的网页跳到另一个地址，并等它加载完。browser_open 只负责把网址摆到面板上，要真正等页面好、接着操作，用这个。'),
-        parameters: {
-          type: 'object',
-          properties: {
-            url: { type: 'string', description: t('要去的网址') },
-            url_contains: { type: 'string', description: t('可选：开着一块以上网页时，指明操作哪一块') },
-          },
-          required: ['url'],
-        },
-      },
-      async (args) => {
-        const url = normalizeUrl(args && args.url);
-        if (!url) return t('没给网址。');
-        const got = await pick(args);
-        if (got.error) return got.error;
-        try {
-          await got.wc.loadURL(url);
-          await new Promise((res) => setTimeout(res, 300));
-          await evalIn(got.wc, 'document.readyState');
-          return '已跳转到 ' + url + '。' + pickNote(got.wc, got.how) + '\n接着用 browser_snapshot 看页面。';
-        } catch (e) {
-          return t('跳转失败：') + (e && e.message ? e.message : e);
-        }
-      },
-    );
+    add('browser_navigate', 'full', t('让内置浏览器跳转到另一个 HTTP 或 HTTPS 网址。'), {
+      url: { type: 'string', description: t('要打开的网址') },
+    }, async (wc, args, ctx) => {
+      const destination = host()?.normalizeUrl(args.url);
+      if (!destination) return t('请输入有效的 HTTP 或 HTTPS 网址。');
+      await bounded(() => wc.loadURL(destination), 20_000, ctx?.signal, () => {
+        if (!wc.isDestroyed()) wc.stop();
+      });
+      return t('已跳转到：') + url(wc);
+    }, ['url']);
 
-    // ── 5. 原样跑一段 JS ──────────────────────────────────────────────
-    api.addTool(
-      {
-        name: 'browser_eval',
-        level: 'full',
-        kits: ['ui', 'web'],
-        description: t('在内置浏览器的页面里直接执行一段 JavaScript 并取回结果（返回值要能 JSON 序列化）。前面几个工具覆盖不了的场景才用它。'),
-        parameters: {
-          type: 'object',
-          properties: {
-            code: { type: 'string', description: t('要执行的 JS，最后一行写表达式或 return') },
-            url_contains: { type: 'string', description: t('可选：开着一块以上网页时，指明操作哪一块') },
-          },
-          required: ['code'],
-        },
-      },
-      async (args) => {
-        const code = String((args && args.code) || '').trim();
-        if (!code) return t('没给要执行的 JS。');
-        const got = await pick(args);
-        if (got.error) return got.error;
-        try {
-          const r = await evalIn(got.wc, code, true);
-          let text;
-          try { text = typeof r === 'string' ? r : JSON.stringify(r, null, 2); } catch (e) { text = String(r); }
-          if (text && text.length > 8000) text = text.slice(0, 8000) + '\n…（结果太长，已截断）';
-          return '结果：\n' + (text === undefined ? 'undefined' : text);
-        } catch (e) {
-          return t('执行失败：') + (e && e.message ? e.message : e);
-        }
-      },
-    );
-
-    // ── 6. 截图（顺便挂进对话）─────────────────────────────────────────
-    api.addTool(
-      {
-        name: 'browser_screenshot',
-        level: 'write',
-        kits: ['ui', 'web'],
-        description: t('给内置浏览器当前页面截一张图，存到本面板的私有目录并直接挂进这一轮回答里（用户能看见）。做前端视觉校验、确认页面长什么样时用它。'),
-        parameters: {
-          type: 'object',
-          properties: {
-            url_contains: { type: 'string', description: t('可选：开着一块以上网页时，指明操作哪一块') },
-          },
-        },
-      },
-      async (args, ctx) => {
-        const got = await pick(args);
-        if (got.error) return got.error;
-        try {
-          const img = await got.wc.capturePage();
-          const png = img.toPNG();
-          if (!png || !png.length) return t('截图为空。');
-          const panelId = (ctx && ctx.panelId) || 'shared';
-          const dir = path.join(workspace, '.ensoul', 'panels', String(panelId));
-          fs.mkdirSync(dir, { recursive: true });
-          const file = path.join(dir, 'browser-shot-' + Date.now() + '.png');
-          fs.writeFileSync(file, png);
-          try { api.live.image(panelId, file); } catch (e) { /* 界面那边不在也不该让这次调用失败 */ }
-          const rel = path.relative(workspace, file).split(path.sep).join('/');
-          return '已截图（' + png.length + ' 字节）：' + rel + '\n' + pickNote(got.wc, got.how) + '\n图已经挂在回答里，用户直接看得到。';
-        } catch (e) {
-          return t('截图失败：') + (e && e.message ? e.message : e);
-        }
+    add('browser_screenshot', 'write', t('截取内置浏览器当前视口并把截图发到本轮对话。'), {},
+      async (wc, _args, ctx) => {
+        const image = await bounded(() => wc.capturePage(), EVAL_MS, ctx?.signal);
+        const png = image.toPNG();
+        if (!png.length) return t('截图为空。');
+        ctx.signal?.throwIfAborted();
+        const dir = api.dataPath(`.ensoul/panels/${ctx.panelId}/browser-shots`);
+        await mkdir(dir, { recursive: true });
+        const file = path.join(dir, 'browser-' + randomUUID() + '.png');
+        await writeFile(file, png, { flag: 'wx' });
+        api.live.image(ctx.panelId, file);
+        return t('已截图并发到当前对话。');
       },
     );
   },

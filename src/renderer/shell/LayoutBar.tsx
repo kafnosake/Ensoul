@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../core/api';
+import { readVersionedJson } from '../core/versioned-json';
+import { MISSING_HASH, type FileVersion } from '../../shared/file-version';
 import type { DockNode, LayoutPreset, SketchNode, Workspace } from '../../shared/types';
 import { IconLayout, IconPlus } from '../ui/icons';
 import { t } from '../core/i18n';
@@ -21,182 +23,306 @@ import { t } from '../core/i18n';
  * 为什么新插件不用改一行就能被记住：骨架里只有 kind / look / spec 这些"样子"，
  * 没有面板名单。插件甲声明了 kind=xxx，它的面板就自动能被存进切片、还原回来。
  */
+type WriteResult = { ok: true } | { ok: false; stale?: boolean; conflict?: boolean };
+type LayoutNote = 'read-failed' | 'conflict' | 'capture-failed' | 'edit-failed' | 'apply-failed' | 'unsaved' | 'save-failed';
+
 export function LayoutBar({ ws }: { ws: Workspace | null }) {
   const [open, setOpen] = useState(false);
   const [slices, setSlices] = useState<LayoutPreset[]>([]);
-  /** 此刻停在哪一格（空串 = 还没建过任何一格） */
   const [current, setCurrent] = useState('');
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const [note, setNote] = useState<LayoutNote | null>(null);
 
-  /** 定时器里要用最新的值 —— 闭包里的 state 是那一刻的旧值 */
   const curRef = useRef('');
-  curRef.current = current;
   const slicesRef = useRef<LayoutPreset[]>([]);
-  slicesRef.current = slices;
+  const workspaceRef = useRef(ws);
+  workspaceRef.current = ws;
+  const disk = useRef<{ version: FileVersion; data: Record<string, unknown> } | null>(null);
+  const readGen = useRef(0);
 
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** 正在等存的那一份摆法（指纹）。同一份改动再来广播**不许重置定时器**，
-   *  否则对话每流一个字就重置一次，定时器永远等不到 700ms —— 这就是"存不下去"的第二个元凶 */
   const pendingFp = useRef('');
-  /**
-   * apply 之后刚落成的那一份摆法：它是**我摆的**，别当成"用户改了"又存回去
-   * （存回去会把"这一格缺了什么"当成现状写死，那一格就废了）。
-   * 空串 = 下一跳不管是什么都先按住。
-   */
+  /** 最近保存或由 apply 摆成的布局。null 表示等待 apply 的布局广播。 */
   const holdFp = useRef<string | null>(null);
-  /** 头一次拿到的摆法只是"脚下这份"，不作数 */
   const fingerprintReady = useRef(false);
+  const genRef = useRef(0);
+  const actionRef = useRef(false);
+  const writeChain = useRef<Promise<unknown>>(Promise.resolve());
 
-  // ---------------------------------------------------------------- 读写
-
-  const persist = useCallback(async (next: LayoutPreset[], cur: string) => {
-    setSlices(next);
-    setCurrent(cur);
-    await api.fs.write(FILE, JSON.stringify({ at: Date.now(), current: cur, slices: next }, null, 2));
+  const select = useCallback((id: string) => {
+    curRef.current = id;
+    setCurrent(id);
+  }, []);
+  const showSlices = useCallback((list: LayoutPreset[]) => {
+    slicesRef.current = list;
+    setSlices(list);
   }, []);
 
-  /** 把此刻屏幕上的布局存进当前那一格（没有当前格就什么都不做） */
-  const saveCurrent = useCallback(async () => {
-    const id = curRef.current;
-    if (!id) return;
+  const load = useCallback(async (restoreSelection: boolean) => {
+    const gen = ++readGen.current;
+    disk.current = null;
+    setReady(false);
+    setNote(null);
+    try {
+      const { data, version } = await readVersionedJson(FILE, t('布局切片'));
+      const doc = data === undefined ? { slices: [], current: '' } : readLayoutDoc(data);
+      if (gen !== readGen.current) return;
+      disk.current = { version, data: doc };
+      showSlices(doc.slices);
+      // 主窗口还呈现当前摆法。重读外部清单后，由用户重新选切片。
+      const id = restoreSelection && doc.slices.some((slice) => slice.id === doc.current) ? doc.current : '';
+      select(typeof id === 'string' ? id : '');
+      pendingFp.current = '';
+      fingerprintReady.current = false;
+      setReady(true);
+    } catch {
+      if (gen === readGen.current) setNote('read-failed');
+    }
+  }, [select, showSlices]);
+
+  /** 序列化当前实例的写入。磁盘已更新时保留对方的版本，由用户决定是否重读。 */
+  const enqueueWrite = useCallback((next: LayoutPreset[], id: string, gen: number): Promise<WriteResult> => {
+    const run = async (): Promise<WriteResult> => {
+      if (gen !== genRef.current) return { ok: false, stale: true };
+      const base = disk.current;
+      if (!base) return { ok: false, stale: true };
+      const data = { ...base.data, at: Date.now(), current: id, slices: next };
+      try {
+        const text = JSON.stringify(data, null, 2).replace(/\n/g, base.version.eol ?? '\n');
+        const r = await api.fs.write(FILE, text, undefined, base.version, { allowMissing: base.version.hash === MISSING_HASH });
+        if (r?.conflict || r?.reason === 'conflict') {
+          disk.current = null;
+          setReady(false);
+          setNote('conflict');
+          return { ok: false, conflict: true };
+        }
+        if (r?.ok !== true || !r.version?.hash) return { ok: false };
+        disk.current = { version: r.version, data };
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
+    };
+    const write = writeChain.current.then(run, run);
+    writeChain.current = write;
+    return write;
+  }, []);
+
+  const persist = async (next: LayoutPreset[], id: string) => {
+    const result = await enqueueWrite(next, id, genRef.current);
+    if (result.ok) {
+      showSlices(next);
+      select(id);
+      setNote(null);
+      return true;
+    }
+    if (!result.conflict && !result.stale) setNote('edit-failed');
+    return false;
+  };
+
+  const captureLayout = useCallback(async () => {
+    const state = workspaceRef.current;
     const [sketch, zoom] = await Promise.all([
       api.layout.sketch(),
       api.ui.getZoom().catch(() => 1),
     ]);
-    const sidebar = localStorage.getItem('ensoul_show_monitor') !== 'false';
-    const floating = ws?.floating ? JSON.parse(JSON.stringify(ws.floating)) : undefined;
-    const widgets = ws?.widgets ? JSON.parse(JSON.stringify(ws.widgets)) : undefined;
-    const next = slicesRef.current.map((s) =>
-      s.id === id ? { ...s, at: Date.now(), sketch, zoom, sidebar, floating, widgets } : s
-    );
-    slicesRef.current = next;
-    setSlices(next);
-    await api.fs.write(FILE, JSON.stringify({ at: Date.now(), current: id, slices: next }, null, 2));
-    pendingFp.current = '';
-  }, [ws]);
-
-  /** 布局动了 —— 抖一下再存，别在拖拽的每一帧都往磁盘写 */
-  const queueSave = useCallback(() => {
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => void saveCurrent(), 700);
-  }, [saveCurrent]);
-
-  // 挂载就读一次；没有这份文件就是"还没建过切片"，一切照旧
-  useEffect(() => {
-    let alive = true;
-    void (async () => {
-      const text = await api.fs.read(FILE).catch(() => '');
-      if (!alive) return;
-      try {
-        const j = JSON.parse(text) as { current?: string; slices?: LayoutPreset[] };
-        const list = Array.isArray(j?.slices) ? j.slices.filter((s) => s && s.id && s.sketch) : [];
-        setSlices(list);
-        setCurrent(typeof j?.current === 'string' ? j.current : '');
-      } catch {
-        /* 读不到 / 不是 JSON：当作第一次用 */
-      }
-      setReady(true);
-    })();
-    return () => {
-      alive = false;
-      if (saveTimer.current) clearTimeout(saveTimer.current);
+    if (!isSketch(sketch)) throw new Error(t('获取当前布局失败'));
+    return {
+      sketch, zoom, at: Date.now(),
+      sidebar: localStorage.getItem('ensoul_show_monitor') !== 'false',
+      floating: state?.floating,
+      widgets: state?.widgets,
     };
   }, []);
 
-  // 布局变了就存回当前那一格 —— "在切片的基础上改"就是靠这一条落地的。
-  //
-  // 判据是**摆法指纹**（形状 + 每格是谁 + 谁在前），不是对象引用：
-  // 广播整个 workspace 时 layout 常常是个新对象，但摆法一个字没变 ——
-  // 拿引用判会每次都当成"改了"，于是每次广播都重置一次定时器。
+  const updateSlice = useCallback((id: string, view: Awaited<ReturnType<typeof captureLayout>>) => {
+    const next = slicesRef.current.map((item) => item.id === id ? { ...item, ...view } : item);
+    showSlices(next);
+    return next;
+  }, [showSlices]);
+
+  const saveCurrent = useCallback(async () => {
+    const id = curRef.current;
+    const pending = pendingFp.current;
+    if (!id || !pending || actionRef.current || !disk.current) return;
+    const gen = genRef.current;
+    const isCurrent = () => gen === genRef.current && id === curRef.current && !actionRef.current && pending === pendingFp.current;
+    let view: Awaited<ReturnType<typeof captureLayout>>;
+    try {
+      view = await captureLayout();
+    } catch {
+      if (isCurrent()) setNote('save-failed');
+      return;
+    }
+    if (!isCurrent()) return;
+    const next = updateSlice(id, view);
+    const result = await enqueueWrite(next, id, gen);
+    if (gen !== genRef.current) return;
+    if (result.ok) {
+      if (pending === pendingFp.current) {
+        pendingFp.current = '';
+        holdFp.current = pending;
+      }
+      setNote((previous) => previous === 'save-failed' ? null : previous);
+    } else if (!result.conflict && !result.stale) {
+      setNote('save-failed');
+    }
+  }, [captureLayout, enqueueWrite, updateSlice]);
+
+  const clearTimer = useCallback(() => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+  }, []);
+  const queueSave = useCallback(() => {
+    if (actionRef.current || !disk.current) return;
+    clearTimer();
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      void saveCurrent();
+    }, 700);
+  }, [clearTimer, saveCurrent]);
+
+  useEffect(() => {
+    void load(true);
+    return () => {
+      readGen.current++;
+      genRef.current++;
+      clearTimer();
+    };
+  }, [clearTimer, load]);
+
+  // 相同摆法的广播无需重置防抖，包括聊天流继续更新时。
   useEffect(() => {
     if (!ws || !ready) return;
     const fp = fingerprint(ws.layout, ws.floating);
-    if (!fingerprintReady.current) {
+    if (!fingerprintReady.current || holdFp.current === null) {
       fingerprintReady.current = true;
-      holdFp.current = null; // 头一次拿到的就是脚下这份，不作数
-      return;
-    }
-    if (holdFp.current === null) {
-      // 刚 apply 过：这是我自己摆出来的那一跳，按住不存
       holdFp.current = fp;
       return;
     }
-    if (holdFp.current !== '' && holdFp.current !== fp) holdFp.current = '';
-    if (fp === pendingFp.current) return; // 同一份改动又来了一遍：别动定时器
-    if (!curRef.current) return;
+    if (actionRef.current || fp === pendingFp.current || !curRef.current) return;
+    if (fp === holdFp.current && !pendingFp.current) return;
     pendingFp.current = fp;
     queueSave();
   }, [ws, ready, queueSave]);
 
-  // ---------------------------------------------------------------- 动作
-
-  const go = async (s: LayoutPreset) => {
-    if (busy || s.id === current) return;
+  const runAction = async (action: (gen: number) => Promise<void>) => {
+    if (actionRef.current || !disk.current) return;
+    actionRef.current = true;
+    const gen = ++genRef.current;
+    clearTimer();
     setBusy(true);
-    // 按住 apply 之后那一跳：它是我摆的，不是用户改的
+    try {
+      await action(gen);
+    } catch {
+      setNote('edit-failed');
+    } finally {
+      actionRef.current = false;
+      setBusy(false);
+      if (pendingFp.current) queueSave();
+    }
+  };
+
+  const go = (slice: LayoutPreset) => runAction(async (gen) => {
+    if (slice.id === curRef.current) return;
+    const from = curRef.current;
+    const pending = pendingFp.current;
+    const prevHold = holdFp.current;
+    // 先保存改过的旧摆法。apply 之后若再遇到写入冲突，旧摆法仍可找回。
+    if (from && pending) {
+      try {
+        const next = updateSlice(from, await captureLayout());
+        const result = await enqueueWrite(next, from, gen);
+        if (!result.ok) {
+          if (!result.conflict && !result.stale) setNote('save-failed');
+          return;
+        }
+      } catch {
+        setNote('capture-failed');
+        return;
+      }
+    }
+
     holdFp.current = null;
-    // 顺带把"我马上就要到这一格"先落盘 —— 崩在这里也不会两个格子都丢
-    curRef.current = s.id;
-    setCurrent(s.id);
-    if (typeof s.zoom === 'number' && Number.isFinite(s.zoom)) {
-      void api.ui.setZoom(s.zoom).catch(() => {});
+    try {
+      if (await api.layout.apply(slice.sketch, { floating: slice.floating, widgets: slice.widgets }) !== true) {
+        throw new Error(t('切换失败，仍是原来的布局'));
+      }
+    } catch {
+      holdFp.current = prevHold;
+      setNote('apply-failed');
+      return;
     }
-    if (typeof s.sidebar === 'boolean') {
-      window.dispatchEvent(new CustomEvent('ensoul:monitor-set', { detail: s.sidebar }));
-    }
-    await api.layout.apply(s.sketch, { floating: s.floating, widgets: s.widgets });
     pendingFp.current = '';
-    await api.fs.write(FILE, JSON.stringify({ at: Date.now(), current: s.id, slices: slicesRef.current }, null, 2));
-    setBusy(false);
-  };
+    select(slice.id);
+    setNote(null);
+    const zoom = slice.zoom;
+    if (typeof zoom === 'number' && Number.isFinite(zoom)) {
+      void Promise.resolve().then(() => api.ui.setZoom(zoom)).catch(() => {});
+    }
+    if (typeof slice.sidebar === 'boolean') {
+      window.dispatchEvent(new CustomEvent('ensoul:monitor-set', { detail: slice.sidebar }));
+    }
+    const result = await enqueueWrite(slicesRef.current, slice.id, gen);
+    if (!result.ok && !result.conflict && !result.stale) setNote('unsaved');
+  });
 
-  /** 新增：照此刻的样子复制一格出来，并停在它上面 */
-  const add = async () => {
-    if (busy) return;
-    setBusy(true);
-    const [sketch, zoom] = await Promise.all([
-      api.layout.sketch(),
-      api.ui.getZoom().catch(() => 1),
-    ]);
-    const sidebar = localStorage.getItem('ensoul_show_monitor') !== 'false';
-    const floating = ws?.floating ? JSON.parse(JSON.stringify(ws.floating)) : undefined;
-    const widgets = ws?.widgets ? JSON.parse(JSON.stringify(ws.widgets)) : undefined;
-    const used = new Set(slicesRef.current.map((s) => s.name));
+  const add = () => runAction(async () => {
+    let view: Awaited<ReturnType<typeof captureLayout>>;
+    try {
+      view = await captureLayout();
+    } catch {
+      setNote('capture-failed');
+      return;
+    }
+    const used = new Set(slicesRef.current.map((slice) => slice.name));
     let n = slicesRef.current.length + 1;
-    while (used.has(`布局 ${n}`)) n++;
-    const s: LayoutPreset = {
-      id: `slice-${Date.now().toString(36)}`,
-      name: t('布局 {n}', { n }),
-      at: Date.now(),
-      sketch,
-      zoom,
-      sidebar,
-      floating,
-      widgets,
-    };
-    const next = [...slicesRef.current, s];
-    await persist(next, s.id);
-    setBusy(false);
-  };
+    while (used.has(t('布局 {n}', { n }))) n++;
+    const slice: LayoutPreset = { id: 'slice-' + crypto.randomUUID(), name: t('布局 {n}', { n }), ...view };
+    const from = curRef.current;
+    const next = pendingFp.current && from
+      ? slicesRef.current.map((item) => item.id === from ? { ...item, ...view } : item)
+      : slicesRef.current;
+    const saved = await persist([...next, slice], slice.id);
+    if (saved) {
+      pendingFp.current = '';
+      holdFp.current = fingerprint(workspaceRef.current?.layout, workspaceRef.current?.floating);
+    }
+  });
 
-  /** 重命名切片保存 */
-  const commitRename = async (id: string, newName: string) => {
-    const trimmed = newName.trim();
+  const commitRename = (id: string, newName: string) => runAction(async () => {
+    const name = newName.trim();
     setEditingId(null);
-    if (!trimmed) return;
-    const next = slicesRef.current.map((item) => (item.id === id ? { ...item, name: trimmed } : item));
-    await persist(next, current);
+    if (!name || !slicesRef.current.some((item) => item.id === id && item.name !== name)) return;
+    const next = slicesRef.current.map((item) => item.id === id ? { ...item, name } : item);
+    await persist(next, curRef.current);
+  });
+
+  const drop = (id: string, event: React.MouseEvent) => {
+    event.stopPropagation();
+    return runAction(async () => {
+      const next = slicesRef.current.filter((slice) => slice.id !== id);
+      const droppingCurrent = curRef.current === id;
+      const saved = await persist(next, droppingCurrent ? '' : curRef.current);
+      if (saved && droppingCurrent) pendingFp.current = '';
+    });
   };
 
-  const drop = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const next = slicesRef.current.filter((s) => s.id !== id);
-    const cur = current === id ? (next[0]?.id ?? '') : current;
-    pendingFp.current = ''; // 换格子了，脚下这份要重新按当前格子的口径来
-    await persist(next, cur);
+  const retrySave = async () => {
+    if (note === 'read-failed' || note === 'conflict') {
+      await load(false);
+    } else if (note === 'save-failed' && pendingFp.current) {
+      clearTimer();
+      await saveCurrent();
+    } else {
+      await runAction(async (gen) => {
+        const result = await enqueueWrite(slicesRef.current, curRef.current, gen);
+        if (result.ok) setNote(null);
+      });
+    }
   };
 
   return (
@@ -221,7 +347,7 @@ export function LayoutBar({ ws }: { ws: Workspace | null }) {
                 <button
                   key={s.id}
                   className={`lb-item${on ? ' is-on' : ''}`}
-                  disabled={busy}
+                  disabled={busy || !ready}
                   onClick={() => void go(s)}
                   title={on ? `${s.name}（当前）` : `切到 ${s.name}`}
                 >
@@ -265,9 +391,49 @@ export function LayoutBar({ ws }: { ws: Workspace | null }) {
               );
             })}
 
+            {note && (
+              <div
+                className={`lb-note${note === 'apply-failed' || note === 'capture-failed' ? ' is-fail' : ' is-warn'}`}
+                role="status"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '2px 8px 8px',
+                  fontSize: 11.5,
+                  lineHeight: 1.5,
+                  color: note === 'apply-failed' ? 'var(--danger)' : 'var(--warn)',
+                }}
+              >
+                <span>
+                  {t(NOTES[note])}
+                </span>
+                {(note === 'read-failed' || note === 'conflict' || note === 'save-failed' || note === 'unsaved') && (
+                  <button
+                    className="lb-note-retry"
+                    disabled={busy}
+                    onClick={() => void retrySave()}
+                    style={{
+                      flex: 'none',
+                      padding: '1px 6px',
+                      fontSize: 11,
+                      lineHeight: 1.5,
+                      color: 'var(--text)',
+                      background: 'var(--card)',
+                      border: '1px solid var(--line)',
+                      borderRadius: 5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {note === 'read-failed' || note === 'conflict' ? t('重新读取') : t('重试保存')}
+                  </button>
+                )}
+              </div>
+            )}
+
             {ready && !slices.length && <div className="lb-empty">{t('还没有切片，先照现在的样子存一格')}</div>}
 
-            <button className="lb-add" disabled={busy} onClick={() => void add()} title={t('照现在的样子复制一格出来，然后在这一格上改')}>
+            <button className="lb-add" disabled={busy || !ready} onClick={() => void add()} title={t('照现在的样子复制一格出来，然后在这一格上改')}>
               <IconPlus />
               <span>{t('照现在的布局新增一格')}</span>
             </button>
@@ -302,8 +468,44 @@ function fingerprint(node: DockNode | null | undefined, floating?: Array<{ root:
   return mainFp + (floatFp ? '//' + floatFp : '');
 }
 
-/** 切片存哪儿 —— 跟着工作区走，一个项目一套布局 */
 const FILE = '.ensoul/state/layout-presets.json';
+
+const NOTES: Record<LayoutNote, string> = {
+  'read-failed': '布局切片无法读取，请检查文件后重试',
+  conflict: '布局切片文件已变更，请重新读取',
+  'capture-failed': '获取当前布局失败',
+  'edit-failed': '布局切片未保存，请重试操作',
+  'apply-failed': '切换失败，仍是原来的布局',
+  unsaved: '已切换，未保存',
+  'save-failed': '布局改动没存下来',
+};
+
+function isSketch(value: unknown): value is SketchNode {
+  if (!value || typeof value !== 'object') return false;
+  const node = value as SketchNode;
+  if (node.type === 'tabs') {
+    return Array.isArray(node.slots) && node.slots.every((slot) => slot && typeof slot.kind === 'string');
+  }
+  return node.type === 'split' && Array.isArray(node.children) && node.children.length === 2 && node.children.every(isSketch);
+}
+
+function readLayoutDoc(data: unknown): Record<string, unknown> & { slices: LayoutPreset[]; current?: string } {
+  const doc = data as { slices?: unknown; current?: unknown } | null;
+  const ids = new Set<string>();
+  if (!doc || !Array.isArray(doc.slices) || (doc.current !== undefined && typeof doc.current !== 'string')) {
+    throw new Error(t('布局切片文件格式无效'));
+  }
+  for (const slice of doc.slices) {
+    if (typeof slice?.id !== 'string' || !slice.id || ids.has(slice.id)
+      || typeof slice.name !== 'string' || !isSketch(slice.sketch)
+      || (slice.floating !== undefined && !Array.isArray(slice.floating))
+      || (slice.widgets !== undefined && !Array.isArray(slice.widgets))) {
+      throw new Error(t('布局切片文件格式无效'));
+    }
+    ids.add(slice.id);
+  }
+  return doc as Record<string, unknown> & { slices: LayoutPreset[]; current?: string };
+}
 
 /**
  * 一格切片的**缩略示意图** —— 直接用骨架画，不截图。

@@ -206,6 +206,110 @@
   color: var(--text);
 }
 
+/* ══════════════════════════════════════════════════
+   两屏切换条：最近会话 / 通讯录。
+   单独占一行、各半宽 —— 顶栏已经挤了四个按钮，再往那儿塞 tab 就成方块矩阵了。
+   只画一条底线，不用底色块：这栏是"分页"不是"高亮标签"，越轻越好。
+   ══════════════════════════════════════════════════ */
+.sbm-views {
+  display: flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 5px 8px 5px 13px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.sbm-view {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.sbm-view:hover {
+  background: var(--tint-b);
+  color: var(--text);
+}
+
+.sbm-view.is-on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 数字：这一屏总共有几行。选中时跟标题同色，否则淡一档 */
+.sbm-view-n {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--faint);
+  line-height: 1;
+}
+
+.sbm-view.is-on .sbm-view-n {
+  color: var(--accent);
+}
+
+/* 不在这屏、但那屏里有人在等你 → 黄点。不占宽度，钉在右上角 */
+.sbm-view-ping {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #eab308;
+  box-shadow: 0 0 4px rgba(234, 179, 8, 0.7);
+}
+
+/* 通讯录的部门小标题：不是可点的行，纯分隔 */
+.sbm-dept {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  height: 22px;
+  margin: 6px 6px 0;
+  padding: 0 4px 0 7px;
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.sbm-dept-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbm-dept-count {
+  flex-shrink: 0;
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--faint);
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--tint-b);
+  line-height: 14px;
+}
+
 /* 垂直头像滚动列表 */
 .sbm-list {
   flex: 1;
@@ -367,6 +471,100 @@
   opacity: 1;
   transition: opacity 0.16s ease 0.05s;
 }
+
+/* ══════════════════════════════════════════════════
+   这块会话**自己挂着定时任务**（白板上的块，panelId 归它）→ 整行淡橘黄打底。
+   一眼看出"这个会话有活在被自动干"，跟会话区左边那几张任务卡同一个色系。
+
+   定时任务的背景样式优先于检阅底色，仍用侧边标记和标题颜色表示检阅状态。
+   ══════════════════════════════════════════════════ */
+.sidebar-monitor-root.is-expanded .sbm-item.is-sched {
+  background: color-mix(in srgb, #f59e0b 12%, var(--card)) !important;
+  border-color: color-mix(in srgb, #f59e0b 32%, var(--line-soft)) !important;
+  box-shadow: 0 1px 4px rgba(245, 158, 11, 0.12);
+}
+
+.sidebar-monitor-root.is-expanded .sbm-item.is-sched:hover {
+  background: color-mix(in srgb, #f59e0b 18%, var(--card)) !important;
+}
+
+[data-theme="dark"] .sidebar-monitor-root.is-expanded .sbm-item.is-sched {
+  background: color-mix(in srgb, #f59e0b 16%, var(--card)) !important;
+  border-color: color-mix(in srgb, #f59e0b 38%, var(--line-soft)) !important;
+}
+
+/* 橘黄底上那行标题也跟着换暖色（否则蓝底那句话的蓝字落在橘黄上发脏）。
+   只在这两条同时成立时改：有定时任务 + 正在检阅；普通的橘黄行标题本来就是正文色。 */
+.sidebar-monitor-root.is-expanded .sbm-item.is-sched.is-in-review .sbm-name {
+  color: color-mix(in srgb, #f59e0b 62%, var(--text)) !important;
+}
+
+/* 检阅那根蓝色竖条也调成橘的 —— 一整行同一个色系才不像两种状态打架 */
+.sidebar-monitor-root.is-expanded .sbm-item.is-sched.is-in-review::after {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.45);
+}
+
+/* ══════════════════════════════════════════════════
+   夜班工单那一行（plugins/night-shift 排下来的、还没开工的活）→ 整行淡绿打底。
+
+   为什么是绿的：它是「已经排上、机器会自己干」的状态，跟橘黄那类「白板定时任务」
+   区分开；也跟正在输出（青）有分别 —— 它此刻并没有在烧 token。
+
+   **这一行只是显示**（用户的话）：淡绿底 + 月亮头像 + 状态 / 分身 / 模型三个小标签。
+   换模型、撤单这些操作都在夜班面板里做 —— 点这一行就跳过去。
+   ══════════════════════════════════════════════════ */
+.sidebar-monitor-root.is-expanded .sbm-item.is-night {
+  background: color-mix(in srgb, #22c55e 12%, var(--card)) !important;
+  border-color: color-mix(in srgb, #22c55e 34%, var(--line-soft)) !important;
+  box-shadow: 0 1px 4px rgba(34, 197, 94, 0.12);
+}
+
+.sidebar-monitor-root.is-expanded .sbm-item.is-night:hover {
+  background: color-mix(in srgb, #22c55e 18%, var(--card)) !important;
+}
+
+[data-theme="dark"] .sidebar-monitor-root.is-expanded .sbm-item.is-night {
+  background: color-mix(in srgb, #22c55e 16%, var(--card)) !important;
+  border-color: color-mix(in srgb, #22c55e 40%, var(--line-soft)) !important;
+}
+
+/* 月亮头像：跟别的行同一个尺寸，只是底色走绿 */
+.sbm-avatar-night {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  background: color-mix(in srgb, #22c55e 30%, var(--card)) !important;
+}
+
+/* 那几个小标签：状态 / 分身 / 模型 —— 一行放不下就省略，绝不换行挤成两排字 */
+.sbm-night-tag,
+.sbm-night-model {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  margin-right: 4px;
+  background: color-mix(in srgb, #22c55e 16%, var(--card));
+  color: color-mix(in srgb, #22c55e 60%, var(--text));
+}
+
+.sbm-night-tag.is-preset {
+  background: color-mix(in srgb, #8b5cf6 16%, var(--card));
+  color: color-mix(in srgb, #8b5cf6 62%, var(--text));
+}
+
+.sbm-night-model {
+  background: transparent;
+  border: 1px solid var(--line-soft);
+  color: var(--dim);
+}
+
 
 /* ══════════════════════════════════════════════════
    折叠成头像栏模式：
@@ -568,6 +766,18 @@
   }
 }
 
+/*
+ * 沿用上一次读数时的黄标：**不呼吸**、边框改虚线。
+ * 呼吸代表"这会儿正卡着你"；"暂未刷新"只是"这一拍没读到，标记先留着" ——
+ * 两者不能画成一样，否则用户分不出哪个是实时读数。
+ */
+.sbm-badge.is-ask.is-stale {
+  animation: none;
+  opacity: 0.72;
+  border: 1px dashed #1e293b;
+  box-sizing: border-box;
+}
+
 .sbm-item.is-unread .sbm-name,
 .sbm-item.is-ask .sbm-name,
 .sbm-item.is-error .sbm-name,
@@ -719,6 +929,34 @@
   text-overflow: ellipsis;
   color: var(--text);
   font-weight: 500;
+}
+
+/*
+ * 「暂未刷新」—— 这一拍没读到主进程的待确认状态，行上那份是上一次读到的。
+ * 灰底虚线，明显比实时的橘黄标签弱一档：它说的是"标记先留着"，不是"正在卡你"。
+ */
+.sbm-ask-stale {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: 5px;
+  padding: 0 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  height: 15px;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-dim, var(--text-2));
+  border: 1px dashed rgba(148, 163, 184, 0.6);
+}
+
+/* 悬浮卡片里那句说明同一件事 —— 一行小字，别抢正主的注意力 */
+.sbm-pop-ask-stale {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-dim, var(--text-2));
 }
 
 /* ══════════════════════════════════════════════════
@@ -877,6 +1115,48 @@
 .sbm-pop-jump:hover {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+/*
+ * 改名没保存 —— **贴在卡片里、不弹全局 toast**。
+ * 它是"这一格没写进去"的就地提示：旁边那颗「重试」按下去还是同一个输入框、同一份草稿，
+ * 所以这条只在编辑框还在（失败分支）时才出现，成功一次就自己消失。
+ */
+.sbm-pop-rename-err {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.12);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.sbm-pop-rename-err-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.sbm-pop-rename-retry {
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: transparent;
+  color: #f87171;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.sbm-pop-rename-retry:hover {
+  background: rgba(248, 113, 113, 0.18);
+  border-color: rgba(248, 113, 113, 0.7);
 }
 
 .sbm-pop-body {

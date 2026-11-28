@@ -11,7 +11,7 @@ globalThis.t = (text) => text;
 const electron = require.resolve('electron');
 require.cache[electron] = { id: electron, filename: electron, loaded: true, exports: {
   app: { getAppPath: () => root, getPath: () => path.join(box, 'userData'), getVersion: () => 'test' },
-  ipcMain: { handle() {}, on() {} }, BrowserWindow: class {}, dialog: {}, shell: {},
+  ipcMain: { handle() {}, on() {} }, BrowserWindow: { getAllWindows: () => [] }, dialog: {}, shell: {},
 } };
 const { RunRegistry } = require('../dist/main/run-registry');
 const { BuildCoordinator, buildInput } = require('../dist/main/project-build');
@@ -198,7 +198,17 @@ test('自动刷新等执行收尾，构建应用目录，失败可重试，卸�
   fs.watch = (dir, _opts, fn) => { watchers.set(dir, fn); return { close() { closed += 1; } }; };
   const plugin = require('../plugins/ui-refresh');
   try {
-    plugin.setup({
+    /*
+     * 假宿主走**公共工厂**（2026-11-20）。
+     *
+     * 这里原来手搓了 4 个成员，而 ui-refresh 实际还用了 `addStatusItem` /
+     * `addPrompt` / `dataPath`（`check-plugin-api-contract.js` 逐条点名）。
+     * 手搓的代价不是"这次报错"，而是**插件每加一个口子就要回来补一行**，
+     * 且漏了的时候报出来的是 `api.xxx is not a function`，看不出是测试的锅。
+     * 公共桩按 PluginHost 的真源给全，本测试特有的仍显式覆盖。
+     */
+    const { pluginApiStub } = require('./plugin-test-shim');
+    plugin.setup(pluginApiStub({
       param: (key) => key === 'enabled' ? true : 500, log() {},
       panels: () => [{ id: 'p' }], isRunning: () => busy,
       buildProject: async (target, scope) => {
@@ -206,7 +216,9 @@ test('自动刷新等执行收尾，构建应用目录，失败可重试，卸�
         if (builds === 1) throw Error('构建异常');
         return { ok: true, out: 'built' };
       },
-    });
+    }));
+    // 替代上面手搓桩里的 log() —— 公共桩把 log 记进 logs 数组，这里不需要额外断言
+    void 0;
     const change = watchers.get(path.join(work, 'src/renderer'));
     change('change', 'one.tsx');
     await sleep(550); assert.equal(builds, 0);

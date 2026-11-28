@@ -74,6 +74,12 @@ module.exports = {
     api.onFileWrite((event) => {
       if (!on || !WRITE_TOOLS.has(event.toolName) || !inside(event.path)) return;
       if (event.before !== null && (Buffer.byteLength(event.before) > MAX_HOLD || event.before.includes('\0') || hash(event.before) !== event.beforeHash)) return;
+      if (checkSyntax && event.after !== undefined) {
+        const error = syntaxErr(event.path, event.after);
+        if (error && (event.before === null || !syntaxErr(event.path, event.before))) {
+          throw Error(`[WRITE_REJECTED] ${path.relative(root, event.path)} 没有通过语法验收，写入未执行：${error}`);
+        }
+      }
       const entries = pending.get(event.toolCallId) || new Map();
       const prior = entries.get(event.path);
       const rec = { ...(prior || { txid: 'tx-' + randomUUID(), toolCallId: event.toolCallId,
@@ -90,20 +96,34 @@ module.exports = {
       if (!entries) return;
       pending.delete(callId);
       const notices = [];
-      for (const rec of entries.values()) {
+      const inspect = (rec) => {
         try {
-          const currentHash = api.files.revision(rec.full);
-          if (currentHash === rec.beforeHash) { drop(rec); continue; }
-          if (currentHash !== rec.afterHash) {
+          const current = api.files.revision(rec.full);
+          if (current === rec.beforeHash) return { unchanged: true };
+          if (current !== rec.afterHash) return { conflict: true };
+          if (checkSyntax) {
+            const error = syntaxErr(rec.rel, fs.readFileSync(rec.full, 'utf8'));
+            if (error && (rec.before === null || !syntaxErr(rec.rel, rec.before))) return { syntax: error };
+          }
+          return {};
+        } catch (error) { return { error }; }
+      };
+      const examined = [...entries.values()].map((rec) => ({ rec, ...inspect(rec) }));
+      const undoBatch = done.name === 'patch_apply' && examined.some((item) => item.conflict || item.syntax || item.error);
+      for (const { rec, unchanged, conflict, syntax, error } of examined) {
+        try {
+          if (error) throw error;
+          if (unchanged) { drop(rec); continue; }
+          if (conflict) {
             keepConflict(rec, '写入后文件被其他来源改动，未回滚');
             notices.push(`⛔ [FILE_CONFLICT] ${rec.rel} 已发生后续修改，保留现场；记录 ${path.join(conflicts, rec.txid + '.json')}`);
             continue;
           }
-          const now = fs.readFileSync(rec.full, 'utf8');
-          const error = checkSyntax && syntaxErr(rec.rel, now);
-          if (!error || (rec.before !== null && syntaxErr(rec.rel, rec.before))) { drop(rec); continue; }
-          restore(rec); drop(rec);
-          notices.push(`⛔ ${rec.rel} 没有通过语法验收，已撤回本次写入：${error}`);
+          if (syntax || undoBatch) {
+            restore(rec);
+            notices.push(syntax ? `⛔ ${rec.rel} 没有通过语法验收，已撤回本次写入：${syntax}` : `已撤回同批补丁：${rec.rel}`);
+          }
+          drop(rec);
         } catch (error) {
           if (fs.existsSync(recordFile(rec.txid))) {
             try { keepConflict(rec, String(error.message || error)); }

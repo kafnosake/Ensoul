@@ -1,0 +1,10 @@
+{
+  "离线查找角色卡里的做法、工作文档和当前工作区历史": "Find past approaches in role cards, work documents, and this workspace’s history offline",
+  "按关键词查找过去的做法。默认查角色卡里的已学工作流与 work 文档。includeHistory 加查可确认属于当前工作区的会话。": "Find past approaches by keyword. By default, search learned workflows in role cards and documents under work. Enable includeHistory to include conversations associated with this workspace.",
+  "要找的对象和操作，可用简短关键词": "Describe the object and action using short keywords",
+  "同时查当前工作区的会话，默认关闭": "Include conversations from the current workspace. Off by default.",
+  "请填写做法关键词。": "Enter keywords for the approach to look up.",
+  "做法数量应为 1–8。": "Choose between 1 and 8 results.",
+  "做法正文预算应为 500–8000 字符。": "The text budget must be between 500 and 8000 characters.",
+  "这些片段供参考。请按来源核对适用条件与验收结果。会话原文用 history_read 按会话编号读取。": "Check each excerpt against its source for conditions and verified outcomes. Read the full conversation by passing its ID to history_read."
+}

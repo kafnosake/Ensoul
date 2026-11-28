@@ -22,8 +22,8 @@ description: 构建失败、改完代码界面没反应、报错看不懂时，�
 
 ## Windows 上"删不掉的小写文件"（TS1261）
 
-报 `TS1261: Already included file name 'D:/ensoul/src/renderer/panel/PanelSurface.tsx' differs from
-file name 'D:/ensoul/src/renderer/panel/panelsurface.tsx' only in casing` 时：
+报 `TS1261: Already included file name 'C:/path/to/ensoul/src/renderer/panel/PanelSurface.tsx' differs from
+file name 'C:/path/to/ensoul/src/renderer/panel/panelsurface.tsx' only in casing` 时：
 
 **NTFS 不区分大小写，但目录里确实有两个只差大小写的条目。** Node 的 `readdirSync` /
 `fs.existsSync` 看不见幽灵项，只有 cmd 看得见 —— 先 `cmd /c "dir /a /b src\renderer\panel"` 确认。

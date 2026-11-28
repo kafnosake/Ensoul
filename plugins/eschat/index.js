@@ -379,7 +379,7 @@ function heatOf(chat, panelId) {
   let last = 0;
   let n = 0;
   for (const m of Array.isArray(chat) ? chat : []) {
-    if (!m || m.role === 'tool' || !hasBody(m)) continue;
+    if (!m || m.role === 'tool' || isMachine(m) || !hasBody(m)) continue;
     n++;
     const t = at(m);
     if (t > last) last = t;
@@ -391,7 +391,7 @@ function heatOf(chat, panelId) {
       for (const e of entries) {
         const msgs = Array.isArray(e.msgs) ? e.msgs : [];
         for (const m of msgs) {
-          if (!m || m.role === 'tool' || !hasBody(m)) continue;
+          if (!m || m.role === 'tool' || isMachine(m) || !hasBody(m)) continue;
           n++;
           const t = at(m);
           if (t > last) last = t;
@@ -551,10 +551,8 @@ function spawn(card, seedChat) {
 /**
  * 确保他到岗 —— **先唤醒睡着的，实在没有才新开**。
  *
- * 为什么非这么写：这里原来只看**活着**的面板，睡在收纳区/历史会话里的那份一概不管，
- * 于是"给他要一块面板"就新开一块**空的** —— 同一个人名下攒出"活的空块 + 睡的有历史"，
- * 点开他看到的是一片空白（文案组经理、何且曦就是这么攒出来的）。
- * 那两份睡着的不是别的东西，**是同一个人的对话**：能开就开回来，开不了就把对话抄进来。
+ * 优先使用该员工已打开的面板。查找归档面板可避免另开空面板而遗漏已有对话。
+ * 能恢复时复用原面板，否则复制已有对话。
  */
 function ensure(card) {
   const id = String(card.id);
@@ -634,7 +632,10 @@ function fillBlank(card, panelId) {
   try {
     const p = (api.panels() || []).find((x) => String(x.id) === String(panelId));
     if (!p) return;
-    const said = (p.chat || []).some((m) => m && m.role !== 'tool' && typeof m.content === 'string' && m.content.trim());
+    // 机器铺垫不算"他说过话"：refs / ctx 每轮开头就进来，拿它们当”说过话“，
+    // 一块刚从空白恢复、还一句没开口的工作面就永远补不上历史了。
+    const said = (p.chat || []).some((m) => m && m.role !== 'tool' && !isMachine(m)
+      && typeof m.content === 'string' && m.content.trim());
     if (said) return;
     const sleep = asleep(card);
     const chat = chatCopy(sleep && sleep.panel && sleep.panel.chat);
@@ -669,8 +670,11 @@ function tailOf(raw, panelId) {
   let tail = null;
   let count = 0;
   for (const m of (Array.isArray(raw) ? raw : [])) {
-    // 只有图没配字也算一条 —— "他发了张图"不该在列表里消失
-    if (!m || m.role === 'tool' || !hasBody(m)) continue;
+    // 只有图没配字也算一条 —— "他发了张图"不该在列表里消失。
+    // 机器铺垫（refs 工具与技能清单 / ctx 面板上下文 / silent 状态变更）不算：
+    // 它们挂在 role:'user' 上，却**不是他说的话**。拿它当"他最后说了什么"，
+    // 员工卡上显示的就是一行「（面板与插件上下文）」。
+    if (!m || m.role === 'tool' || m.silent || m.refs || m.ctx || !hasBody(m)) continue;
     count++;
     tail = m;
   }
@@ -683,7 +687,7 @@ function tailOf(raw, panelId) {
         const msgs = Array.isArray(e && e.msgs) ? e.msgs : [];
         for (let j = msgs.length - 1; j >= 0; j--) {
           const m = msgs[j];
-          if (!m || m.role === 'tool' || !hasBody(m)) continue;
+          if (!m || m.role === 'tool' || isMachine(m) || !hasBody(m)) continue;
           count++;
           if (!tail) tail = m;
         }
@@ -691,6 +695,17 @@ function tailOf(raw, panelId) {
     }
   }
   return { tail, count };
+}
+
+/**
+ * 这条是不是**机器塞进来的铺垫**（不是人说的话）。
+ *
+ * chat 里 role:'user' 的还有三种：refs（本轮可用工具与技能清单）/ ctx（面板与插件上下文）/
+ * silent（插件报的状态变更）。它们带着字、也算一条消息，但都不是"他说了什么"。
+ * 不收就会在员工卡上看到一行「（面板与插件上下文）」—— 那是账本，不是对话。
+ */
+function isMachine(m) {
+  return !!m && (m.silent || m.refs || m.ctx);
 }
 
 /** 这条消息有东西给人看吗（字或者图） */
@@ -741,7 +756,7 @@ function findIn(q) {
     let count = 0;
     let hit = null;
     for (const m of rawOf(card).raw) {
-      if (!m || m.role === 'tool' || !hasBody(m)) continue;
+      if (!m || m.role === 'tool' || isMachine(m) || !hasBody(m)) continue;
       const text = flat(m.content);
       if (!text || !text.toLowerCase().includes(needle)) continue;
       count++;
@@ -893,8 +908,7 @@ function histconvGapMin() {
 /**
  * 一份**睡太久**的对话被开回来 → 把工作面清空。
  *
- * 为什么省不得：收纳区里那份是**真开回来**的（同一块面板、同一份 chat）。开回来之后，
- * 紧接着那条派单会带着几天前的完整上下文开跑 —— 新会话等于从没发生（实测就是这样）。
+ * 恢复面板时会带回原对话。清空过期的上下文，让下一轮从新会话开始。
  * 只动这一组字段（与 histconv 的 `/new` 完全同一组），**不碰 histconv 的账**：
  * 那几段一条不少地留在左边抽屉里，员工这一轮该有的【接续锚点】照旧由那边给。
  */
@@ -971,7 +985,8 @@ function detailOf(card, panelId) {
   const sleep = on ? null : asleep(card);
   const p = on || (sleep ? sleep.panel : null);
   const raw = p && Array.isArray(p.chat) ? p.chat : [];
-  const human = raw.filter((m) => m && m.role !== 'tool' && hasBody(m));
+  // 机器铺垫不画：这一屏是“他和我聊了什么”，不是模型每轮的账本。
+  const human = raw.filter((m) => m && m.role !== 'tool' && !isMachine(m) && hasBody(m));
   const want = Math.max(10, Number(api.param('msgs', MSGS)) || MSGS);
 
   // ★ 先切成"一次一次会话"，当前这一屏只说**最后那一次** ——
@@ -1178,7 +1193,7 @@ function run(c) {
      * 进程被杀在半路时收尾那段一次都不跑，它会永久停在 working。拿它当守卫
      * 的结果就是——这个人从此收不到任何话：用户按了发送，这里静默 return，
      * 界面上什么都不发生、右侧连自己发的那句都看不见，而列表里他一直"正在工作"。
-     * 谷谷那块面板就是这么卡住的（旧工作面从历史会话唤醒时带着 working 复活）。
+     * 从历史恢复的面板也可能带有未清除的 working 状态。
      *
      * api.isRunning 由核心回答（它才够得着那张表）；老版本没有这个函数时退回不拦，
      * 宁可叠一轮也不能把用户的话吃掉 —— 叠一轮看得见、吞一条没人知道。
@@ -1245,8 +1260,9 @@ function tick() {
     data.panels = myPanels;
     data.recalls = recalls; // 记录区开着哪一次，重启后还开着那一次
     data.tops = tops; // 谁被置顶了，重启后还在最上面
-    const next = JSON.stringify(data);
-    if (next === print) return; // 一个字的变动都没有：磁盘和界面都别动
+    // 时间戳和搜索结果不参与持久状态比较，避免每次轮询都同步写盘及复制备份。
+    const next = JSON.stringify({ ...data, at: 0, found: undefined });
+    if (next === print) return; // 实质内容一个字的变动都没有：磁盘别动
     // 搜索结果是**纯界面态**（跟"正在看谁"一样），不落盘 —— 重启后搜索框本来就是空的，
     // 落下去只是往文件里堆一份过期的命中片段
     delete data.found;
@@ -1297,8 +1313,9 @@ module.exports = {
     Object.assign(myPanels, st.panels || {});
     for (const [k, v] of Object.entries(st.recalls || {})) if (v) recalls[k] = String(v);
     loadTops(st.tops);
-    // 认下上次那份长相，免得启动时白写一次盘、白刷一次界面
-    print = JSON.stringify({ ...st, at: undefined, panels: myPanels });
+    // 启动时认下的那份"长相"没法跟上面的指纹完全对齐（多了 at、少了 found 这些字段），
+    // 干脆留空：头一拍会多写一次盘，换来的是永远一致、可比的指纹。
+    print = '';
     timer = setInterval(tick, TICK);
     if (timer && typeof timer.unref === 'function') timer.unref();
     tick();

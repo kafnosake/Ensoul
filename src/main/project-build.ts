@@ -41,7 +41,12 @@ export class BuildCoordinator {
 
 export function buildInput(root: string, target: BuildTarget): string {
   const dirs = target === 'full' ? ['src', 'plugins', 'assets'] : ['src/renderer', 'src/shared', 'plugins', 'assets'];
-  return fingerprint(root, dirs, true, ['package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.main.json', 'vite.config.ts', 'index.html', 'scripts/check-types.js', 'scripts/type-baseline.json']);
+  const files = [
+    'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.main.json',
+    'vite.config.ts', 'index.html', 'scripts/check-types.js', 'scripts/type-baseline.json',
+  ];
+  if (target === 'full') files.push('scripts/build.js', 'scripts/npm-command.js');
+  return fingerprint(root, dirs, true, files);
 }
 
 export function buildOutput(root: string, target: BuildTarget): string {

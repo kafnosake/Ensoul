@@ -27,7 +27,7 @@ interface Entry {
   tout: number;
   hit: number;
   miss: number;
-  /** null = 这个模型没标价（免费 / 未定价）：只计量不计费 */
+  /** null = 这个模型没标价：只计量不计费 */
   cost: number | null;
   /** 花费按三档拆开（元）：缓存命中 / 未命中输入 / 输出。旧记录没有这三项 → 全 0 */
   ch: number;
@@ -298,7 +298,7 @@ interface Sum {
   hit: number;
   miss: number;
   cost: number;
-  /** 这一段里有多少轮是"没标价"的模型（免费模型只计量不计费） */
+  /** 这一段里有多少轮是"没标价"的模型，这些轮次只计量 */
   free: number;
 }
 
@@ -459,7 +459,7 @@ function Bar({
  * 抽成组件是为了能无头渲染出来断言（主进程点不了面板，界面对不对 build 也看不出来）。
  */
 export function ModelCard({ m, maxTok, maxCost, view }: { m: MSum; maxTok: number; maxCost: number; view: ViewKey }) {
-  // 一分钱没花的（免费 / 未定价）不写 ¥0.0000 —— 那看着像"花了但很少"
+  // 一分钱没花的不写 ¥0.0000 —— 那看着像"花了但很少"
   const free = m.free === m.rounds && m.rounds > 0;
   return (
     <div className="mb">

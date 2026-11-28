@@ -1,6 +1,11 @@
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { appPath, userDataPath } from './paths';
+import { userDataPath } from './paths';
+import {
+  craftDir, craftFileOf, craftOf, craftOwner, craftRefs, craftRemoved, dropCraft, hasCraft,
+  legacyCraftFile, personalCraftCount, putCraft, readCrafts, readLegacyCrafts,
+} from './store-component-crafts';
 import { dropPanelSpace, workspaceRoot } from './fsapi';
 import { runtimePath } from './storage';
 import type {
@@ -14,23 +19,36 @@ import type {
   HostKey,
   ModelConfig,
   ModelInfo,
+  MentionTarget,
   Panel,
   SketchNode,
   SketchSlot,
   PanelComponent,
   PanelFloat,  PanelKind,
+  PanelSpec,
   PluginStatusMenu,
   PanelMode,
+  PurgeReport,
   Rect,
   Workspace,
   WorkspaceFull,
 } from '../shared/types';
-import { MAIN_HOST, DEFAULT_COMPONENT_BAR_MAX, defaultLook, defaultSpec, emptyRect, isComponentPanel, isTabGroup } from '../shared/types';
-import type { PanelWidget } from '../shared/types';
+import { MAIN_HOST, DEFAULT_COMPONENT_BAR_MAX, defaultLook, defaultSpec, emptyRect, isComponentPanel, isDerivedPanel, isTabGroup } from '../shared/types';
+import type { PanelWidget, RecentPanelClose } from '../shared/types';
+import type { FileVersion, VersionedRead } from '../shared/file-version';
+import { MISSING_HASH, sameVersion } from '../shared/file-version';
 import { readTextFile } from './chat-core';
 import { contextWindowOf, describePick, fallbackPick, resolvePick } from './providers';
 import * as W from './workspace';
+import { isHumanMessage, isMachineLabel } from '../shared/chat-history';
 import { t } from '../shared/i18n';
+import { mergeNoteText, mergeSpec, type NotePatchResult } from '../shared/desktop-note';
+import { ClosedPanelArchive, closedDir, closedFile, panelArchiveSnapshot, writePanelArchiveFile } from './store-panel-archive';
+import {
+  privatePanelRecord, readWorkspaceSnapshot, redactWorkspaceHistory, restoreWorkspace, workspaceBackupFile, workspaceFile,
+} from './store-workspace-file';
+import { writeFileAtomic, writeFileAtomicSync } from './atomic-write';
+import { clonePanelInstance } from './store-panel-clone';
 
 /**
  * 工作区真源：面板表 + 主窗口停靠树 + 浮窗列表。
@@ -38,26 +56,6 @@ import { t } from '../shared/i18n';
  * 磁盘上只有这一份 workspace.json。面板的位置从来不存在面板自己身上，
  * 只存在于树里 —— 所以"拖出去 / 拖回来"改的是树，面板对象本身不动。
  */
-
-const FILE = () => userDataPath('workspace.json');
-/** 上一版留一份备胎：主文件真读坏了还能退回来 */
-const BAK = () => `${FILE()}.bak`;
-
-/**
- * 老工作区升级时给 `lastPick` 找个起点：随便挑一个已经存在的选择都行
- * （会话级的优先，其次窗口级）—— 它只是"新窗口该落在哪"的兜底，
- * 挑哪个都比掉回预设默认更接近用户上次的意思。
- */
-function firstPickOf(raw: any): string {
-  const pools = [raw?.panelModels, raw?.windowModels];
-  for (const p of pools) {
-    if (p && typeof p === 'object') {
-      const v = Object.values(p).find((x) => typeof x === 'string' && x);
-      if (typeof v === 'string') return v;
-    }
-  }
-  return '';
-}
 
 /**
  * 把一块面板补全到**渲染层敢读**的程度。
@@ -77,14 +75,40 @@ function firstPickOf(raw: any): string {
 function completePanel(p: Panel): Panel {
   return {
     ...p,
+    // 老面板上还存着 mode: 'guess' —— 那一格已改名为「创造」。同一个格子换了含义，
+    // 读盘时统一归一成 create；不归一的话老面板会出现"四格都不亮"的空档
+    // （WORK_MODES 里已经没有 guess 了，界面上找不着那一档）。
+    ...((p as { mode?: string }).mode === 'guess' ? { mode: 'create' as PanelMode } : {}),
     look: { ...defaultLook(), ...((p.look || {}) as Panel['look']) },
     spec: { ...defaultSpec(p.kind || 'chat'), ...((p.spec || {}) as Panel['spec']) },
+    /*
+     * 面板名被起成一句**机器标签**（「工具与技能清单」「工具与插件上下文查看」这类）：
+     * 那不是一个名字，是旧版自动起名把「本轮可用工具与技能清单」当成用户第一句话的产物
+     * （判据已修，见 shared/chat-history 的 isHumanMessage）。
+     * 读盘时当场退回默认的「新面板」—— 下一次用户开口，那条正常的起名路会重新起一个；
+     * 不退的话，这块面板就永远顶着机器标签，用户看着永远不知道自己聊的是什么。
+     */
+    ...(typeof p.title === 'string' && isMachineLabel(p.title)
+      // 头像也跟着作废：它是按那些机器关键词挑的（"清单"两个字挑出来的那族），
+      // 留着的话重起名字也不会重算（只在"标题刚落地"那一瞬定一次，见 index.ts）
+      ? { title: t('新面板'), look: { ...defaultLook(), ...((p.look || {}) as Panel['look']), avatarKey: undefined } }
+      : {}),
+    /*
+     * `chat` 必须补 —— **漏了它就是一个必崩的入口**。
+     *
+     * 盘上真出现过一块 450 字节、根本没有 chat 键的面板文件（panel-mvwpdmwi-d9）。
+     * 读回来之后 `panel.chat` 是 undefined，用户在那块面板里一说话，
+     * doSend 的 `panel.chat.push(userMsg)` 当场抛
+     * `Cannot read properties of undefined (reading 'push')`。
+     *
+     * 这个报错**长得还特别像没发出去**：doSend 的 catch 把它当成"这一轮失败"接住，
+     * 返回 {ok:false,error}，字被还回输入框、底下挂一行红字 —— 看着像网络问题，
+     * 其实是这块面板的存档缺了一格。补在入口这一处，所有读盘的路一起好。
+     */
+    chat: Array.isArray(p.chat) ? p.chat : [],
+    revisions: Array.isArray(p.revisions) ? p.revisions : [],
   };
 }
-/** 关掉的面板本体放这儿：一个面板一个文件，不跟主状态混在一起（不设上限，想清理由用户在设置里手动删） */
-const closedDir = () => userDataPath('closed');
-const closedFile = (id: string) => path.join(closedDir(), `${id}.json`);
-
 /**
  * **开着的**面板本体也放这儿：一个面板一个文件。
  *
@@ -117,11 +141,123 @@ const BODY_KEYS = ['chat', 'compact', 'revisions', 'redoRevisions'] as const;
  */
 const SUM_IDS_MAX = 500;
 
+/** 标签、后台、窗内便签和桌面挂件各自独占面板的位置。 */
+function withoutPlacement(panel: Panel): Panel {
+  const { hidden: _hidden, float: _float, widget: _widget, ...rest } = panel;
+  return rest;
+}
+
+const editorTextHashes = new WeakMap<Panel, { text: string; hash: string }>();
+
+function editorTextHash(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+/** 版本用于条件写入，显示摘要用于辨别编辑器里的正文有没有改过。 */
+function editorFileVersion(text: string, version?: FileVersion): FileVersion {
+  const hash = editorTextHash(text);
+  if (version?.hash === hash || version?.displayHash === hash) return version;
+  return { ...(version ?? { hash: MISSING_HASH, size: 0, mtimeMs: 0 }), displayHash: hash };
+}
+
+const LEGACY_READ_ERROR = /^(读取失败：|Read failed:)/;
+
+function hasEditorDraft(panel: Panel): boolean {
+  const text = panel.spec.text ?? '';
+  const version = panel.fileVersion;
+  const hash = version?.displayHash ?? version?.hash;
+  // 旧档只在版本可以验证时判断为干净。无法确认来源的内容保留。
+  if (!hash || hash === MISSING_HASH) return !LEGACY_READ_ERROR.test(text);
+  if (!/^[a-f0-9]{64}$/.test(hash)) return true;
+  let cached = editorTextHashes.get(panel);
+  if (cached?.text !== text) {
+    cached = { text, hash: editorTextHash(text) };
+    editorTextHashes.set(panel, cached);
+  }
+  return cached.hash !== hash;
+}
+
 /** 把一块面板削成能进骨架的样子（原对象不动） */
 function toSkeleton(p: Panel): Partial<Panel> {
   const out: Record<string, unknown> = { ...p };
   for (const k of BODY_KEYS) delete out[k];
   return out as Partial<Panel>;
+}
+
+/**
+ * **真删一块面板时不清的目录**。
+ *
+ * 它们装的是"这个人 / 这个团队是谁"，不是某块面板的运行时足迹 —— 一个面板 id
+ * 撞上员工 id 的概率极低，但真撞上一次就是把人删了，不能赌。
+ */
+const KEEP_STATE_DIRS = new Set(['agents', 'depts', 'companies', 'avatars', 'agents-md']);
+
+/**
+ * 一块面板要**真删干净**时该清的落点清单。
+ *
+ * ── 为什么要一张清单 ──────────────────────────────
+ *
+ * 一块面板活一辈子，会在至少六处留下名字：
+ *   ① `userData/closed/<id>.json`     关掉时的归档      —— ClosedPanelArchive
+ *   ② `userData/components/<id>.json` 声明成组件时的回存 —— **不清**（那是组件库的条目，
+ *                                                          它的家就在那儿，删它等于删组件）
+ *   ③ `.ensoul/panels/<id>/`          私有临时产物      —— dropPanelSpace
+ *   ④ `.ensoul/state/<插件>/<id>.json` 插件按面板分槽    —— 本函数
+ *   ⑤ `.ensoul/state/histconv/<id>.json` 左侧历史抽屉    —— 本函数（它就是一个插件槽）
+ *   ⑥ 语义索引里的向量                 整份索引一起存     —— 描不了，只能提示重建
+ *
+ * 以前只清 ①③，于是用户点完「彻底删除」之后 `history_search` 照旧能把整段对话
+ * 搜出来 —— 那不叫删。
+ *
+ * ── 为什么是扫目录而不是写死插件名 ──────────────────────
+ *
+ * ④⑤ 其实是同一套路径规则（见 plugins.ts 的 sessionStateFile）：
+ * `.ensoul/state/<插件名>/<面板 id>.json`。扫目录意味着以后哪个插件开始按面板
+ * 分槽存东西，不回来改一行也自动清得到 —— 写死名字就会静默漏掉新的。
+ *
+ * 删不掉的不抛：清理失败绝不能把"删面板"变成删不掉（跟 dropPanelSpace 同一条规矩）。
+ */
+function purgePanelData(panelId: string, report: PurgeReport = { removed: [], failed: [] }): PurgeReport {
+  const id = String(panelId || '').trim();
+  if (!id) return report;
+  // 跟 plugins.ts 那把尺子必须一致（它写的时候就是这么换的），对不上就找不到文件
+  const slot = id.replace(/[^\w.-]+/g, '_');
+  if (!slot || slot === '.' || slot === '..') return report;
+
+  let stateRoot = '';
+  try {
+    stateRoot = runtimePath('.ensoul/state', workspaceRoot());
+  } catch {
+    return report;
+  }
+
+  const kill = (file: string) => {
+    try {
+      fs.unlinkSync(file);
+      report.removed.push(file);
+    } catch (e: any) {
+      if (e?.code === 'ENOENT') return;
+      report.failed.push(file);
+      console.error('[面板] 配套数据删不掉：', file, e?.message ?? e);
+    }
+  };
+
+  // 一级：`.ensoul/state/<id>.json`（少数插件直接摆在这一层）
+  kill(path.join(stateRoot, `${slot}.json`));
+
+  // 二级：`.ensoul/state/<插件名>/<id>.json`
+  let dirs: string[] = [];
+  try {
+    dirs = fs
+      .readdirSync(stateRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !KEEP_STATE_DIRS.has(d.name))
+      .map((d) => d.name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') report.failed.push(stateRoot);
+    return report;
+  }
+  for (const d of dirs) kill(path.join(stateRoot, d, `${slot}.json`));
+  return report;
 }
 
 /**
@@ -132,6 +268,17 @@ function toSkeleton(p: Panel): Partial<Panel> {
 const stowDir = () => userDataPath('components');
 const stowFile = (id: string) => path.join(stowDir(), `${id}.json`);
 
+function readStowedPanel(id: string, retryReadFailure = false): StoredPanelArchive | null {
+  try {
+    const panel = JSON.parse(readTextFile(stowFile(id))) as StoredPanelArchive | null;
+    return panel && Array.isArray(panel.chat) ? panel : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (retryReadFailure && code && code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
 /**
  * 把一份本体写回 `components/<id>.json` —— 收纳、声明、关闭回存、钉住/释放都走这儿。
  *
@@ -141,7 +288,14 @@ const stowFile = (id: string) => path.join(stowDir(), `${id}.json`);
  * 读不到它，那个人就会被列进 设置 → 组件）。
  * 浮窗位置（float）顺手摘掉：那块区域早没了，留着只会指向一个不存在的地方。
  */
-function writeStow(id: string, panel: Panel, pinned: boolean) {
+type StoredPanelArchive = Panel & { replacedInlineHash?: string };
+
+function writeStow(
+  id: string,
+  panel: StoredPanelArchive,
+  pinned: boolean,
+  { requireCraft = false }: { requireCraft?: boolean } = {},
+) {
   const rest: Panel = { ...panel };
   delete rest.component;
   delete rest.pinned;
@@ -157,211 +311,26 @@ function writeStow(id: string, panel: Panel, pinned: boolean) {
   // **注册为组件的面板，做法不进本体**（写不成就不摘 —— 两头都没有是最坏的结果）：
   // 做法落进全局资料库，本体只留对话和正文。
   // 顺序不能反：先把做法落到新家，再从本体里摘掉。
+  const file = stowFile(id);
   if (isComponentPanel(panel)) {
-    if (putCraft(panel)) {
-      delete body.look;
-      // spec 只留 text（"里面装着什么"），别的都跟着做法文件走
-      const text = (body.spec as Record<string, unknown> | undefined)?.text;
-      body.spec = (text === undefined ? {} : { text }) as Panel['spec'];
-    } else {
-      console.error('[做法] 这份没落下来，本体里的先留着：', panel.id);
-    }
-  }
-
-  fs.mkdirSync(stowDir(), { recursive: true });
-  fs.writeFileSync(stowFile(id), JSON.stringify(body, null, 2), 'utf8');
-}
-
-/** 个人做法固定存全局；项目发布的副本和自带模板只作为读取来源。 */
-const craftDir = () => runtimePath('.ensoul/library/components', workspaceRoot());
-const legacyCraftFile = () => runtimePath('.ensoul/library/presets.json', workspaceRoot());
-
-/** 面板 id 当文件名：只留安全字符，免得一个怪 id 把文件写到目录外去 */
-function safeCraftId(id: string): string {
-  const s = String(id || '').trim().replace(/[^A-Za-z0-9._-]/g, '_');
-  return s && s !== '.' && s !== '..' ? s : 'unnamed';
-}
-
-const craftFileOf = (id: string) => path.join(craftDir(), `${safeCraftId(id)}.json`);
-const removedCraftFile = (id: string) => path.join(craftDir(), '.removed', `${safeCraftId(id)}.json`);
-const craftRemoved = (id: string) => fs.existsSync(removedCraftFile(id));
-
-/** 老的单文件里那些做法（没这份文件、或者坏了，都当没有，不吵） */
-function readLegacyCrafts(file = legacyCraftFile()): any[] {
-  try {
-    const j = JSON.parse(readTextFile(file));
-    return Array.isArray(j?.items) ? j.items : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * 认一条做法归谁：**面板 id**。
- * 老条目没有 panel 字段时退回它自己的 id —— 老版本恰好是把面板 id 写进 id 的。
- */
-const craftOwner = (o: any, fallback = ''): string =>
-  String(o?.panel || o?.id || fallback || '').trim();
-
-/** 个人做法优先，其次项目副本和自带模板。 */
-function readCrafts(): any[] {
-  const out: any[] = [];
-  const seen = new Set<string>();
-  const roots = [
-    { dir: craftDir(), legacy: legacyCraftFile(), source: 'global' },
-    ...(workspaceRoot() ? [{ dir: path.join(workspaceRoot(), '.ensoul/library/components'), legacy: path.join(workspaceRoot(), '.ensoul/library/presets.json'), source: 'ws' }] : []),
-    { dir: appPath('.ensoul', 'library', 'components'), legacy: appPath('.ensoul', 'library', 'presets.json'), source: 'app' },
-  ];
-  for (const root of roots) {
-    let files: string[] = [];
-    try {
-      files = fs.readdirSync(root.dir).filter((f) => f.endsWith('.json') && !f.endsWith('.tmp'));
-    } catch {
-      /* 目录尚未创建 */
-    }
-    for (const f of files) {
-      try {
-        const file = path.join(root.dir, f);
-        const j = JSON.parse(readTextFile(file));
-        if (!j || typeof j !== 'object') continue;
-        const owner = craftOwner(j, f.replace(/\.json$/, ''));
-        if (!owner || seen.has(owner) || craftRemoved(owner)) continue;
-        seen.add(owner);
-        out.push({ ...j, panel: owner, source: root.source, craftPath: file });
-      } catch {
-        /* 坏文件跳过 */
+    const condensed: Record<string, unknown> = { ...body };
+    delete condensed.look;
+    const text = (body.spec as Record<string, unknown> | undefined)?.text;
+    condensed.spec = text === undefined ? {} : { text };
+    if (requireCraft) {
+      if (!putCraft(panel, () => writePanelArchiveFile(file, condensed))) {
+        throw new Error('组件做法或本体未能提交');
       }
+      return;
     }
-    for (const it of readLegacyCrafts(root.legacy)) {
-      const owner = craftOwner(it);
-      if (!owner || seen.has(owner) || craftRemoved(owner)) continue;
-      seen.add(owner);
-      out.push({ ...it, panel: owner, source: root.source, craftPath: root.legacy });
+    if (putCraft(panel)) {
+      writePanelArchiveFile(file, condensed);
+      return;
     }
-  }
-  return out;
-}
-
-/** 这一刻这块面板的做法（手上没有就返回 null —— 调用点退回本体里那份） */
-function craftOf(id: string): { look?: any; spec?: any; chatSide?: 'left' | 'right'; chatWSide?: number } | null {
-  const hit = readCrafts().find((i) => i && craftOwner(i) === String(id));
-  return hit ? { look: hit.look, spec: hit.spec, chatSide: hit.chatSide, chatWSide: hit.chatWSide } : null;
-}
-
-/**
- * 做法里那部分 spec —— **text 不算**。
- * text 是"里面此刻装着什么"（浏览器里就是当前地址，翻一页就变一次），
- * 跟着仓库走只会让一份可分发的文件天天脏 diff、还把本机地址捎进去。
- * 所以 text 留在本体里（那本来就在本机），做法文件只装"这块面板是干什么的"。
- */
-function craftSpec(panel: Panel): Record<string, unknown> {
-  const spec = { ...((panel.spec || {}) as unknown as Record<string, unknown>) };
-  delete spec.text;
-  return spec;
-}
-
-/**
- * 这份面板身上**还有做法吗** —— look 里还有键，或者去掉 text 的 spec 还剩字段。
- *
- * 这是"搬过家了没"的判据，非有不可：搬完家的本体长这样 `spec: { text: "..." }` ——
- * 光看 `!panel.spec` 会把它当成**没搬过**，于是再搬一次；而这一次手上已经没有做法了，
- * 写出来的就是空的 look + 空的 spec —— **把工作区里那份好端端的做法覆盖成空**。
- * 所以判"有没有做法"必须先把 text 摘掉再看。
- */
-function hasCraft(panel: { look?: unknown; spec?: unknown; chatSide?: unknown }): boolean {
-  if (panel.look && typeof panel.look === 'object' && Object.keys(panel.look).length) return true;
-  if (panel.chatSide) return true;
-  return Object.keys(craftSpec(panel as Panel)).length > 0;
-}
-
-/**
- * 把一块面板这一刻的做法写进**它自己那件文件**。
- *
- * 返回值是「**磁盘上现在就是这份做法了吗**」，不是「这次写盘了没」——
- * 一样的时候它不重写（不然每次保存都动一次文件，git 里全是噪声），但那也算对。
- * 调用点靠它决定能不能把本体里那半摘掉：**只有确认真落好了才敢摘**。
- */
-function putCraft(panel: Panel): boolean {
-  if (!isComponentPanel(panel)) return false;
-  // 手上没有做法（本体里摘过了、面板又没开）：什么都不做，
-  // 别拿空值把那份好端端的做法覆盖成空的
-  if (!hasCraft(panel)) return false;
-  const name = String(panel.component || '').trim();
-  if (!name || !panel.id) return false;
-
-  const file = craftFileOf(panel.id);
-  const spec = craftSpec(panel);
-  let at = Date.now();
-  /** 说明是人写的一句话，不是做法的一部分 —— 重写做法时别把它冲掉 */
-  let note = '';
-  try {
-    const cur = JSON.parse(readTextFile(file));
-    note = String(cur?.note || '').trim().slice(0, 200);
-    const same =
-      cur && craftOwner(cur) === panel.id &&
-      cur.name === name &&
-      cur.kind === panel.kind &&
-      cur.title === (panel.title || '') &&
-      JSON.stringify(cur.look) === JSON.stringify(panel.look) &&
-      JSON.stringify(cur.spec) === JSON.stringify(spec) &&
-      cur.chatSide === panel.chatSide &&
-      cur.chatWSide === panel.chatWSide;
-    if (same && !craftRemoved(panel.id)) return true;
-    at = Number(cur?.at) || at;
-  } catch {
-    /* 还没这份文件（或者坏了）：往下写就是了 */
+    console.error('[做法] 这份没落下来，本体里的先留着：', panel.id);
   }
 
-  const body = {
-    id: panel.id,
-    panel: panel.id,
-    name,
-    kind: panel.kind,
-    title: panel.title || '',
-    look: panel.look,
-    spec,
-    ...(panel.chatSide ? { chatSide: panel.chatSide } : {}),
-    ...(panel.chatWSide ? { chatWSide: panel.chatWSide } : {}),
-    ...(note ? { note } : {}),
-    at,
-  };
-  try {
-    fs.mkdirSync(craftDir(), { recursive: true });
-    // 先写临时文件再改名 —— 同 workspace.json 那条理由：重启是 taskkill /F，半截文件最伤
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(body, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, file);
-    const removed = removedCraftFile(panel.id);
-    if (fs.existsSync(removed)) fs.unlinkSync(removed);
-    return true;
-  } catch (e) {
-    console.error('[做法] 写不下来：', e);
-    return false;
-  }
-}
-
-/** 用户撤销了某个组件：**只删它自己那一件**，别人的文件一个都不碰 */
-function dropCraft(id: string): void {
-  try {
-    const removed = removedCraftFile(id);
-    fs.mkdirSync(path.dirname(removed), { recursive: true });
-    fs.writeFileSync(removed, JSON.stringify({ id, at: Date.now() }), 'utf8');
-    const file = craftFileOf(id);
-    if (fs.existsSync(file)) fs.unlinkSync(file);
-  } catch (e) {
-    console.error('[做法] 这条没删掉：', e);
-  }
-  // 老的单文件里还留着同一条的话一起摘掉 —— 别留个残影
-  const items = readLegacyCrafts();
-  const keep = items.filter((i) => craftOwner(i) !== String(id));
-  if (keep.length === items.length) return;
-  try {
-    const legacy = legacyCraftFile();
-    const raw = JSON.parse(readTextFile(legacy));
-    fs.writeFileSync(legacy, JSON.stringify({ ...raw, items: keep }, null, 2) + '\n', 'utf8');
-  } catch {
-    /* 那份文件本来就坏了：不动它 */
-  }
+  writePanelArchiveFile(file, body);
 }
 
 /**
@@ -377,48 +346,22 @@ const isAgentHead = (head: string) => /(^|[^\\])"noWorkspacePrompt"\s*:\s*true/.
  * 只读文件头 4KB —— 列一条只要 id / title / kind，它们在 JSON 最前面几个字段里，
  * 不为了一张表把整段对话读进来。
  */
-function readHead(file: string): string {
+function readHead(file: string): string | undefined {
   try {
     const fd = fs.openSync(file, 'r');
-    const buf = Buffer.alloc(4096);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    return buf.subarray(0, n).toString('utf8');
+    try {
+      const buf = Buffer.alloc(4096);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return buf.subarray(0, n).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
-    return '';
+    return undefined;
   }
 }
 
-/**
- * 一块面板是不是**空的** —— 建出来之后一个字都没动过。
- *
- * 判据是"它身上有没有东西"，不是看标题叫不叫「新面板」：对话、草稿、修订、
- * 待发队列、打开的文件、规格里写下的正文与字段，只要有一样就算有内容。
- *
- * 空面板关掉时**不留档**（面板照关，只是不写 closed/<id>.json）：
- * 历史会话是回头捞东西的地方，攒一屏从没用过的空壳只会把真东西埋掉。
- */
-function isBlankPanel(p: Panel): boolean {
-  // 只在**对话面板**上生效：其它类型（表格、编辑器、插件自带的那种）身上可能
-  // 一点字段都看不出来，却有自己的状态在别处 —— 那种照旧留档，别替用户做主删掉。
-  if (p.kind !== 'chat') return false;
-  // 声明过的是组件，回的是组件库那条路，不归这儿管
-  if (isComponentPanel(p)) return false;
-  if (Array.isArray(p.chat) && p.chat.length) return false;
-  if (Array.isArray(p.revisions) && p.revisions.length) return false;
-  if (Array.isArray(p.redoRevisions) && p.redoRevisions.length) return false;
-  if (Array.isArray(p.outbox) && p.outbox.length) return false;
-  if ((p.draft || '').trim()) return false;
-  if (p.file) return false;
-  if (p.compact) return false;
-  const s = p.spec as Panel['spec'] | undefined;
-  if (!s) return true;
-  if ((s.text || '').trim()) return false;
-  if ((s.systemPrompt || '').trim()) return false;
-  if (Array.isArray(s.actions) && s.actions.length) return false;
-  if (Array.isArray(s.fields) && s.fields.length) return false;
-  return true;
-}
+const COMPONENT_HEAD_RE = /"component"\s*:\s*"[^"]*"/;
 
 class Store {
   private ws: WorkspaceFull = {
@@ -439,6 +382,7 @@ class Store {
    * 它**不落盘**，所以不存在"索引在、文件不在"那种不同步。
    */
   private stows: ComponentRef[] = [];
+  private readonly draftArchives = new Map<string, { stamp: string; createdAt: number | null }>();
 
   /**
    * 上一次写出去的**面板本体**（id → 那份 JSON 文本）。
@@ -452,14 +396,13 @@ class Store {
    */
   private bodyCache = new Map<string, string>();
 
-  /**
-   * 「最近关闭」清单的缓存（见 closedPanels）。
-   *
-   * 钥匙是 closed/ 目录的 mtime —— 归档文件写进去就不再改，目录 mtime 只在增删时变，
-   * 所以 mtime 一样就等于清单一样。不缓存的话，每开一次设置面板都要对 166 个文件
-   * 逐个 statSync（7~12 ms），而那点时间正好压在"卡片出场"的关键路径上。
-   */
-  private closedCache: { key: number; list: ClosedRef[] } | null = null;
+  private closedArchive = new ClosedPanelArchive();
+  private recentCloses = new Map<string, RecentPanelClose & { senderId: number }>();
+  private nextCloseTicket = 0;
+  private recoveredWorkspace = false;
+  private persistedPanels: Record<string, Partial<Panel>> = {};
+  private persistedInlineHashes = new Map<string, string>();
+  private persistListeners = new Set<() => void>();
 
   /**
    * 落盘序号：**只有开始得最晚的那一次**才允许把临时文件改成正式文件。
@@ -472,64 +415,27 @@ class Store {
   private writeToken = 0;
 
   load() {
-    let raw: any = null;
-    try {
-      if (fs.existsSync(FILE())) raw = JSON.parse(readTextFile(FILE()));
-    } catch (e) {
-      // 主文件读坏了：先试备胎，**不要直接 seed** —— 那等于把整个工作区抹掉，
-      // 而且一声不吭。宁可退回上一次保存的状态，也好过整个清空。
-      console.error('[工作区] 主文件读取失败，尝试备份：', e);
-      try {
-        if (fs.existsSync(BAK())) {
-          raw = JSON.parse(readTextFile(BAK()));
-          console.error('[工作区] 已从备份恢复');
+    this.recentCloses.clear();
+    const snapshot = readWorkspaceSnapshot();
+    this.recoveredWorkspace = snapshot?.recovered ?? false;
+    this.rememberPersistedPanels(snapshot?.data.panels ?? {});
+    if (snapshot) {
+      this.ws = restoreWorkspace(snapshot.data, (id, skeleton) => {
+        if (skeleton.privacy === true) {
+          // 强杀或崩溃不会跑关闭清理，启动时也要丢弃不留痕会话。
+          try { fs.unlinkSync(bodyFile(id)); } catch { /* 正文可能已不存在 */ }
+          return null;
         }
-      } catch (e2) {
-        console.error('[工作区] 备份也读不出来：', e2);
-      }
-    }
-
-    if (raw && raw.panels && raw.layout && typeof raw.panels === 'object') {
-      // 面板正文**先看它自己那个文件**（拆分后它才是真源），文件不在才退回骨架里那份 ——
-      // 老工作区还没搬过来的第一次启动，正文就写在骨架里，读完这一次就会被搬出去。
-      const panels: Record<string, Panel> = {};
-      for (const [id, skel] of Object.entries(raw.panels as Record<string, Panel>)) {
-        panels[id] = this.loadBody(id) ?? skel;
-      }
-      this.ws = {
-        panels,
-        layout: raw.layout,
-        floating: Array.isArray(raw.floating) ? raw.floating : [],
-        windowModels: raw.windowModels && typeof raw.windowModels === 'object' ? raw.windowModels : {},
-        panelModels: raw.panelModels && typeof raw.panelModels === 'object' ? raw.panelModels : {},
-        // 思考水平必须一起读回来：不读的话下一次 flush 就把用户设的档位抹掉了（同上面那条注释）
-        thinks: raw.thinks && typeof raw.thinks === 'object' ? raw.thinks : {},
-        workspace: typeof raw.workspace === 'string' ? raw.workspace : process.env.ENSOUL_WORKSPACE || '',
-        // "最近开过"必须跟着读回来。不读回来的后果不是"少一条记录"：启动时那次全量
-        // flush 会把没有这个字段的状态写回文件，等于当场抹掉 —— 于是左上角那个菜单
-        // 永远只剩一条"打开文件夹…"，换过去就再也切不回来，看着就像工作区写死了。
-        recentWorkspaces: Array.isArray(raw.recentWorkspaces)
-          ? raw.recentWorkspaces.filter((d: unknown): d is string => typeof d === 'string')
-          : [],
-        // "上一次选过的模型"：老工作区里没这个字段，就从已有的选择里挑一个当起点，
-        // 免得升级之后开新窗口又掉回预设默认 —— 用户上次挑的那个显然比预设更贴他。
-        lastPick:
-          typeof raw.lastPick === 'string' && raw.lastPick
-            ? raw.lastPick
-            : firstPickOf(raw),
-        componentBarMax:
-          typeof raw.componentBarMax === 'number' && Number.isFinite(raw.componentBarMax)
-            ? raw.componentBarMax
-            : undefined,
-      };
-      // 老工作区里"完全权限"是整个工作区一个开关（raw.fullAccess）。那个字段现在没了，
-      // 而权限改成了**按会话**算 —— 迁移的口径：那时开着就相当于所有会话都开着，
-      // 于是把这份权限摊到当时那些对话面板上，行为不变。此后各走各的。
-      if (raw.fullAccess) {
-        for (const p of Object.values(this.ws.panels) as Panel[]) {
-          if (p && p.kind === 'chat') p.fullAccess = true;
+        // 内联正文是已提交的版本，只有明确取代了这份记录的归档才优先。
+        if (Array.isArray(skeleton.chat)) {
+          return this.wasArchived(id, skeleton) ? null : completePanel(skeleton);
         }
-      }
+        const body = this.loadBody(id);
+        if (body) return body;
+        // 归档已写好、活动正文已移除时，防抖前的旧骨架不能把该归档挡住。
+        if (this.wasArchived(id, skeleton)) return null;
+        return completePanel(skeleton);
+      });
     } else {
       this.ws = {
         panels: {},
@@ -542,6 +448,23 @@ class Store {
       };
       this.seed();
     }
+    /*
+     * 面板表里没有的 id 必须**同时**从停靠树里摘掉。
+     *
+     * 上面「不留痕会话一律丢弃」那条是故意的（面板对象不进来），可树是原样读回来的，
+     * 里面还留着它的格子。渲染层照着数组下标画标签，没对象的格子会被跳过 ——
+     * 于是"数组第几格"和"第几个看得见的标签"差出一整段：拖标签排序时插入线整段偏左、
+     * 落在空格子上时干脆不画（"拖到这儿没反应"）、松手的落点也偏。读盘时清干净，
+     * 两边重新一一对应。
+     */
+    const alive = new Set(Object.keys(this.ws.panels ?? {}));
+    // 与 findPanel 一致，主窗优先，其次按独立窗顺序认领标签。
+    const seen = new Set<string>();
+    this.ws.layout = W.pruneEmptyTabs(W.pruneMissingPanels(this.ws.layout, alive, seen));
+    this.ws.floating = (this.ws.floating ?? [])
+      .map((w) => ({ ...w, root: W.pruneEmptyTabs(W.pruneMissingPanels(w.root, alive, seen)) }))
+      .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
+
     // 上次退出时还在"工作中"的面板：进程都没了，那一轮就是被中断的 ——
     // 留着 working 会让点点永远蓝着呼吸，其实早就没人干活了。
     for (const p of Object.values(this.ws.panels)) {
@@ -554,10 +477,10 @@ class Store {
     // 老的"模板组件"先摊成收纳区里的面板，再扫目录建索引 —— 收纳条上的内容以磁盘为准
     this.migrateLegacyComponents();
     // 早先关掉、落进历史会话的非对话面板搬回组件区（它们按类型本来就是组件）
-    this.pruneUnclaimedStows();
+    const componentHeads = this.pruneUnclaimedStows();
     // 历史会话里攒下的空面板（建出来一个字没动就关掉的）一并清掉
     this.pruneBlankClosed();
-    this.rebuildStows();
+    this.rebuildStows(componentHeads);
     this.save();
   }
 
@@ -654,8 +577,17 @@ class Store {
       .filter(
         (w) => w.id === this.keepEmpty || W.tabGroupsOf(w.root).some((t) => t.panels.length > 0),
       );
+    /*
+     * 那扇临时窗口没了，`liftedFromHidden` 里指向它的账也一起作废 ——
+     * 否则面板 id 会一直挂着一条"该回后台"的旧账，下次再被开出来时按它判就判错
+     * （比如它已经落回布局了，却因为这笔旧账又被塞回后台）。
+     */
+    const aliveWindows = new Set(this.ws.floating.map((w) => w.id));
+    for (const [id, winId] of [...this.liftedFromHidden]) {
+      if (!aliveWindows.has(winId)) this.liftedFromHidden.delete(id);
+    }
     this.rehomeOrphans();
-    this.rehomeFloats();
+    this.reconcileFloatingPlacements();
   }
 
   /** 这个窗口在树里还有面板吗（空窗口 = 一块白板，留着只会盖住别人） */
@@ -664,31 +596,40 @@ class Store {
     return Boolean(w && W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
   }
 
-  /**
-   * 挂件的归宿：依附的那块区域还在就留着；区域没了（被剪掉、被关掉）才并回主窗口 ——
-   * 面板本身不能因为归属地没了而消失。
-   *
-   * 这里**不能**无条件把所有 float 拆掉：挂件是正经的一等状态（面板嵌在另一块区域上），
-   * 每一轮 cleanup 都拆一遍的话，刚嵌好的挂件下一次广播就没了 —— "嵌入面板的机制
-   * 目前还没有实现"看着像没接线，其实是接上了当场被这里拆掉。
-   */
-  private rehomeFloats() {
-    const alive = new Set<string>();
-    const collect = (n: DockNode) => {
-      if (isTabGroup(n)) alive.add(n.id);
-      else n.children.forEach(collect);
+  /** 便签的窗口跟随实际依附的区域。区域消失时，便签回主窗。 */
+  private reconcileFloatingPlacements() {
+    const hostsByAnchor = new Map<string, string>();
+    const docked = new Set<string>();
+    const collect = (root: DockNode, host: string) => {
+      for (const tab of W.tabGroupsOf(root)) {
+        hostsByAnchor.set(tab.id, host);
+        for (const id of tab.panels) docked.add(id);
+      }
     };
-    collect(this.ws.layout);
-    for (const w of this.ws.floating) collect(w.root);
+    collect(this.ws.layout, MAIN_HOST);
+    for (const win of this.ws.floating) collect(win.root, win.id);
 
     let changed = false;
     for (const p of Object.values(this.ws.panels)) {
+      if (docked.has(p.id)) {
+        if (p.hidden || p.float || p.widget) {
+          this.ws.panels[p.id] = withoutPlacement(p);
+          changed = true;
+        }
+        continue;
+      }
       if (!p.float) continue;
-      // 宿主和依附的那块区域都还在 → 它是正经挂件，原样留着
-      if (alive.has(p.float.anchor)) continue;
+      const actualHost = p.widget ? undefined : hostsByAnchor.get(p.float.anchor);
+      if (actualHost !== undefined) {
+        if (p.float.host !== actualHost) {
+          this.ws.panels[p.id] = { ...p, float: { ...p.float, host: actualHost } };
+          changed = true;
+        }
+        continue;
+      }
       const { float: _gone, ...rest } = p;
       this.ws.panels[p.id] = rest;
-      this.ws.layout = W.insertPanel(this.ws.layout, W.firstTabGroup(this.ws.layout).id, p.id);
+      if (!p.widget) this.ws.layout = W.insertPanel(this.ws.layout, W.firstTabGroup(this.ws.layout).id, p.id);
       changed = true;
     }
     if (changed) this.save();
@@ -771,8 +712,17 @@ class Store {
         return out;
       })(),
       commands: this.commandsOf(),
+      mentionables: this.mentionTargets(),
       componentRefs: this.componentRefs(),
       componentBarMax: this.componentBarMax(),
+      pace: (() => {
+        const out: Record<string, { turns: number; steps: number; tps: number }> = {};
+        for (const [id, p] of Object.entries(this.ws.panels) as [string, Panel][]) {
+          const pc = this.paceOf(id, p);
+          if (pc) out[id] = pc;
+        }
+        return out;
+      })(),
     };
   }
 
@@ -799,12 +749,22 @@ class Store {
     let lastUser: ChatMessage | null = null;
     let lastText = '';
     let lastImage = '';
+    const assistantIds: string[] = [];
     for (let i = chat.length - 1; i >= 0; i--) {
       const m = chat[i];
       if (!m) continue;
-      if (!lastAssistant && m.role === 'assistant') lastAssistant = m;
-      if (!lastUser && m.role === 'user') lastUser = m;
-      if (!lastText && typeof m.content === 'string' && m.content.trim() && m.role !== 'system') {
+      if (m.role === 'assistant') {
+        lastAssistant ??= m;
+        if (assistantIds.length < SUM_IDS_MAX) assistantIds.push(String(m.id || ''));
+      }
+      // 只认**人说的话**：refs / ctx / silent 也挂在 role:'user' 上，它们是每轮注入的
+      // 机器铺垫，不是用户在开口。拿它们当"最后一句"，侧栏预览里就是一行
+      // 「（面板与插件上下文）」—— 用户看不到自己刚才到底说了什么。
+      if (!lastUser && isHumanMessage(m)) lastUser = m;
+      // 同上：机器铺垫（refs / ctx / silent）不是"最后说了什么"，侧栏预览和
+      // 未读计数要的是人看得见的那一句。
+      if (!lastText && typeof m.content === 'string' && m.content.trim()
+        && m.role !== 'system' && !m.silent && !m.refs && !m.ctx) {
         lastText = m.content;
       }
       // 最新一张图（侧栏那一栏缩略图用）—— 只看最近 20 条，找不到就算了
@@ -819,18 +779,13 @@ class Store {
           else if (ht && ht[1]) lastImage = ht[1].trim();
         }
       }
+      if (lastUser && lastText && assistantIds.length === SUM_IDS_MAX && (lastImage || chat.length - i >= 20)) break;
     }
-    // 助手消息 id 只留最近 500 条：够数未读，又不至于把广播撑起来。
-    // 留太少会真出问题 —— 用户离开一阵、攒了上百条回信时，账本里那个"已读锚点"
-    // 会掉出这个窗口，未读就不显示了（看着像"员工回了我却没提示"）。
-    const assistantIds: string[] = [];
-    for (let i = chat.length - 1; i >= 0 && assistantIds.length < SUM_IDS_MAX; i--) {
-      const m = chat[i];
-      if (m && m.role === 'assistant') assistantIds.unshift(String(m.id || ''));
-    }
+    assistantIds.reverse(); // 侧栏按时间正序从上次已读的 ID 继续数。
     const skeleton = toSkeleton(p);
     return {
       ...skeleton,
+      ...(p.kind === 'editor' && p.file ? { fileDirty: hasEditorDraft(p) } : {}),
       /** 摘要标记 —— 渲染层据此判断"正文得自己去拉" */
       summary: {
         count: chat.length,
@@ -881,10 +836,15 @@ class Store {
    */
   pickForPanel(panelId: string): string {
     const mine = this.ws.panelModels?.[panelId];
+    if (mine === '') return this.pickFor(this.hostKeyOf(panelId));
     if (mine && resolvePick(mine)) return mine;
     const born = this.pickFor(this.hostKeyOf(panelId));
     if (born) this.setPanelModel(panelId, born);
     return born;
+  }
+
+  followsDefault(panelId: string): boolean {
+    return this.ws.panelModels?.[panelId] === '';
   }
 
   /** 前台给的钥匙：是面板 id 就用会话级，是宿主 key 就用窗口级 */
@@ -903,11 +863,11 @@ class Store {
     return '';
   }
 
-  /** 改思考水平：传空串就是"恢复默认"，顺手把键删掉，不攒死键 */
-  setThinkFor(key: string, level: string) {
+  /** 会话菜单的 auto 明确不发思考参数，插件清空设置则恢复继承。 */
+  setThinkFor(key: string, level: string, explicitAuto = false) {
     const lv = level === 'off' || level === 'low' || level === 'medium' || level === 'high' ? level : '';
     const next = { ...(this.ws.thinks ?? {}) };
-    if (lv) next[key] = lv;
+    if (lv || (explicitAuto && level === '')) next[key] = lv;
     else delete next[key];
     this.ws = { ...this.ws, thinks: next };
     this.save();
@@ -936,7 +896,7 @@ class Store {
 
   /** 改模型：传面板 id 就是只改这个会话，传宿主 key 就是改那个窗口的兜底 */
   setModelFor(key: string, pick: string) {
-    if (this.panel(key)) this.setPanelModel(key, pick);
+    if (this.panel(key)) this.setPanelModel(key, pick, pick === '');
     else this.setWindowModel(key, pick);
     // 手动选中的这个记成"上一次选过的" —— 新窗口 / 新面板没自己选过时照它落点，
     // 不用每次都掉回预设默认。传空串（跟默认）不算选择，不动它。
@@ -944,10 +904,10 @@ class Store {
     this.save();
   }
 
-  /** 只改这个会话的选择；传空串 = 不单独选，退回窗口级 */
-  setPanelModel(panelId: string, pick: string) {
+  /** 用户选「跟默认」保留空值。插件撤销指定时删键，供下次读取用当时的默认初始化。 */
+  setPanelModel(panelId: string, pick: string, followDefault = false) {
     const next = { ...(this.ws.panelModels ?? {}) };
-    if (pick) next[panelId] = pick;
+    if (pick || followDefault) next[panelId] = pick;
     else delete next[panelId];
     this.ws = { ...this.ws, panelModels: next };
     this.save();
@@ -966,12 +926,15 @@ class Store {
    * 打开文件：已经开着就切过去；没开就**新开一个文本面板**（不覆盖手上这个）。
    * 新面板放进"已经有文本面板的那一组"，别跑到文件树那一栏里去。
    */
-  openFile(rel: string, text: string) {
+  openFile(rel: string, text: string, version?: FileVersion) {
     const existing = Object.values(this.ws.panels).find((p) => p.kind === 'editor' && p.file === rel);
     if (existing) {
-      existing.spec = { ...existing.spec, text };
-      existing.updatedAt = Date.now();
-      this.save();
+      if (existing.spec.text === text || !hasEditorDraft(existing)) {
+        existing.spec = { ...existing.spec, text };
+        existing.fileVersion = editorFileVersion(text, version);
+        existing.updatedAt = Date.now();
+        this.save();
+      }
       this.activate(existing.id);
       return;
     }
@@ -980,12 +943,13 @@ class Store {
     // **只认真的空壳**：面板换了用途（读文件）时，对话区、草稿、列宽都会跟着过来 ——
     // 于是"读文件"的面板里躺着上一个会话的对话，打开会话区就看见了别人的工作。
     const blank = Object.values(this.ws.panels).find(
-      (p) => p.kind === 'editor' && !p.file && !p.chat?.length && !p.draft,
+      (p) => p.kind === 'editor' && !p.file && !p.spec.text && !p.chat?.length && !p.draft,
     );
     if (blank) {
       blank.title = rel.split('/').pop() ?? rel;
       blank.file = rel;
       blank.spec = { ...blank.spec, text };
+      blank.fileVersion = editorFileVersion(text, version);
       blank.updatedAt = Date.now();
       this.save();
       this.activate(blank.id);
@@ -1000,6 +964,7 @@ class Store {
         title: rel.split('/').pop() ?? rel,
         kind: 'editor',
         file: rel,
+        fileVersion: editorFileVersion(text, version),
         look: { ...defaultLook(), showChat: false },
         spec: { ...defaultSpec('editor'), text },
       },
@@ -1007,28 +972,27 @@ class Store {
     );
   }
 
-  /**
-   * 把冻在文本面板里的那句"读取失败"换成重新读到的内容 —— 换工作区、重启恢复根之后调。
-   *
-   * 为什么要这一步：没有工作区时 `panel:openFile` 把错误**当文件内容写进了面板**，
-   * 而面板内容是持久化的。等工作区选上了，那份快照不会自己过期 —— 于是就成了
-   * "我明明选了工作区，为什么还说读取失败"。
-   *
-   * 只动以"读取失败："开头的：人手写的、还没保存的字一个都不碰。
-   */
-  refreshFailedFiles(read: (rel: string) => string): number {
+  /** 普通保存已写盘，同步记下匹配的基线，关闭面板时草稿和版本一起归档。 */
+  recordEditorSave(id: string, file: string, text: string, expected: FileVersion, version: FileVersion): boolean {
+    const panel = this.ws.panels[id];
+    if (panel?.kind !== 'editor' || panel.file !== file || panel.spec.text !== text
+      || !sameVersion(panel.fileVersion, expected)) return false;
+    this.patchPanel(id, { fileVersion: version });
+    return true;
+  }
+
+  /** 重新检查读取失败的快照，用同一次读取的正文及版本一起恢复面板。 */
+  refreshFailedFiles(read: (rel: string) => VersionedRead): number {
     let n = 0;
     for (const p of Object.values(this.ws.panels)) {
       if (p.kind !== 'editor' || !p.file) continue;
-      if (!p.spec.text?.startsWith(t('读取失败：'))) continue;
-      let text: string;
-      try {
-        text = read(p.file);
-      } catch (e: any) {
-        text = `读取失败：${e?.message ?? e}`; // 还是读不了：把最新的真原因写上去，别留旧的
-      }
-      if (text === p.spec.text) continue;
-      p.spec = { ...p.spec, text };
+      const version = p.fileVersion;
+      const oldError = (!version || version.hash === MISSING_HASH) && LEGACY_READ_ERROR.test(p.spec.text ?? '');
+      if ((!oldError && version?.preview !== 'unreadable') || hasEditorDraft(p)) continue;
+      const fresh = read(p.file);
+      if (fresh.text === p.spec.text && fresh.version.preview === version?.preview && sameVersion(fresh.version, version)) continue;
+      p.spec = { ...p.spec, text: fresh.text };
+      p.fileVersion = editorFileVersion(fresh.text, fresh.version);
       p.updatedAt = Date.now();
       n++;
     }
@@ -1079,6 +1043,41 @@ class Store {
   }
 
   /**
+   * **跑动节奏**：这个会话到目前走了几轮、一共几步、此刻多快（tok/s）。
+   *
+   * 为什么要核心算，而不是界面自己数：
+   *   · 广播里的面板是**摘要版**（正文不进广播，见 summarizedPanel），界面手上没有完整对话；
+   *   · 跑着的那一刻，速度只能从内存里那份实时账读（见 setLiveStats，它不落盘）。
+   * 界面自己再数一遍必然是另一个数 —— 那样这个指示器就成了装饰。
+   *
+   * 指标定义如下。
+   *   · 轮 = 用户开的轮次（插话不算新的一轮，它是塞进正在跑的那一轮里的）
+   *   · 步 = 工具回执条数（每调一次工具就留一条 role:'tool'，见 index.ts 的 noteTool）
+   *   · tok/s = 输出 token / 这一轮已用时间，和消息底下那条用量行同一个算法
+   *
+   * 三个都是 0（空白面板、刚建出来的）就不下发，界面按"没有就不画"处理。
+   */
+  paceOf(panelId: string, p: Panel): { turns: number; steps: number; tps: number } | null {
+    const chat = Array.isArray(p.chat) ? p.chat : [];
+    let turns = 0;
+    let steps = 0;
+    const live = this.live.get(panelId);
+    let tps = live?.ms && live.tokensOut ? live.tokensOut / (live.ms / 1000) : 0;
+    // 统计整份会话时一起找最近一次完成的速度。运行中优先显示实时速度。
+    for (let i = chat.length - 1; i >= 0; i--) {
+      const m = chat[i];
+      if (!m) continue;
+      if (m.role === 'tool') steps++;
+      else if (isHumanMessage(m) && !m.steer) turns++;
+      else if (!tps && m.role === 'assistant' && m.stats?.ms && m.stats.tokensOut) {
+        tps = m.stats.tokensOut / (m.stats.ms / 1000);
+      }
+    }
+    if (!turns && !steps && !tps) return null;
+    return { turns, steps, tps };
+  }
+
+  /**
    * 插件注册的斜杠命令（输入框敲 / 时的候选）。广播里只有画弹层要用的字段 ——
    * 执行函数过不了 IPC，也轮不到界面：跑这件事的是主进程的 doSend。
    */
@@ -1086,6 +1085,25 @@ class Store {
 
   setCommandSource(fn: () => { id: string; label?: string; hint?: string }[]) {
     this.commandsOf = fn;
+  }
+
+  /**
+   * 输入框里敲 `@` 能点名的那几样 —— **部门与分身预设**，由插件登记（`api.addMentions`）。
+   *
+   * 为什么走这个口子而不是让核心自己去读名册：谁知道"现在编制里有哪几个部门"只有 dispatch
+   * （它读名册 `.ensoul/state/dispatch.json` 与部门文件），谁知道"有哪几套预设"只有 subagent
+   * （PRESETS 就在它自己那份代码里）。核心再抄一份，就必然和真源漂开。
+   *
+   * 摘要是**现算**的（广播时调一次），所以加部门、删部门、改名字当场就生效，不用重启。
+   */
+  private mentionablesOf: () => MentionTarget[] = () => [];
+
+  mentionTargets(): MentionTarget[] {
+    return this.mentionablesOf();
+  }
+
+  setMentionSource(fn: () => MentionTarget[]) {
+    this.mentionablesOf = fn;
   }
 
   /**
@@ -1139,6 +1157,64 @@ class Store {
     p.mode = mode;
     p.updatedAt = Date.now();
     this.save();
+  }
+
+  /**
+   * **新会话的默认权限**（设置 → 通用设置 → 默认权限）。true = 新面板一落地就是完全权限。
+   * 只影响**以后新建**的面板 —— 已经开着的一个都不动，它们各自存着自己那份
+   * （见 panelFullAccess）。在这儿统一回写等于把用户一个个做过的决定抹平。
+   */
+  defaultFullAccess(): boolean {
+    return this.ws.defaultFullAccess === true;
+  }
+
+  setDefaultFullAccess(on: boolean) {
+    this.ws = { ...this.ws, defaultFullAccess: Boolean(on) };
+    this.save();
+  }
+
+  /**
+   * 这块面板是不是**不留痕**。
+   *
+   * 每一个写盘点都要问它一句 —— 清单在 shared/types.ts 的 `Panel.privacy` 上。
+   * 存在的意义是“问的地方只有这一个”：以后再加写盘点，调它就行，别自己判断字段。
+   */
+  panelPrivacy(panelId: string): boolean {
+    return this.ws.panels[panelId]?.privacy === true;
+  }
+
+  /**
+   * 开关某个会话的不留痕。
+   *
+   * 打开的那一瞬间就把已经落盘的东西清掉 —— 用户在心里是“从现在起不留”，
+   * 不是“从现在起不写、之前写的继续留着”。不过那一下有个例外：**正文清不掉**
+   * （它就是此刻屏幕上这段对话，抹了就当场白屏），只能保证下次落盘不再写它。
+   */
+  setPanelPrivacy(panelId: string, on: boolean) {
+    const p = this.ws.panels[panelId];
+    if (!p) return;
+    // 不留痕与永久收藏互斥。先撤掉现有本体，失败时仍显示原有隐私状态。
+    if (on && (p.component || this.stows.some((ref) => ref.id === panelId))) this.removeComponent(panelId);
+    p.privacy = Boolean(on);
+    // 主进程下一趟异步保存使用新标记，已准备的旧快照无法再提交。
+    this.save();
+    if (on) {
+      this.removeBody(panelId);
+      redactWorkspaceHistory(panelId);
+      if (Object.hasOwn(this.persistedPanels, panelId)) {
+        this.persistedPanels[panelId] = privatePanelRecord(panelId);
+      }
+      // 声明过组件的不留痕会话是个矛盾体：组件 = 永久保存。开不留痕就把声明摘掉，
+      // 而不是弹一个窗叫人去设置里手删 —— 那一步用户想不到。
+      if (p.component) {
+        delete p.component;
+        delete p.pinned;
+      }
+      // 它在别处留下的那些（历史抽屉 / 便签 / 插件分槽 / 私有产物）现在就清，
+      // 不然“开了不留痕”之后那些东西还和以前一样掍得到。
+      purgePanelData(panelId);
+    }
+    p.updatedAt = Date.now();
   }
 
   /** 改**某一个会话**的完全权限 —— 落在这个面板上，不动别的会话 */
@@ -1237,7 +1313,7 @@ class Store {
       bodyDir: stowDir(),
       bodyCount,
       craftDir: craftDir(),
-      craftCount: readCrafts().filter((it) => it.source === 'global').length,
+      craftCount: personalCraftCount(),
     };
   }
 
@@ -1250,40 +1326,19 @@ class Store {
     // 这台机器上没有本体、但工作区里有那份做法的，**也照着列出来** —— 这一页是一张全表，
     // 不该因为"本体只在这台机器上"就在别的机器上显示成空的。做法跟着仓库走，
     // 所以换台机器 clone 下来，这一页照样列着那几套（条目标 `craftOnly`，界面照它换按钮）。
-    const haveId = new Set(base.map((c) => String(c.id)));
-    const haveName = new Set(base.map((c) => String(c.component || c.name || '')));
-    const only: ComponentRef[] = [];
-    for (const it of readCrafts()) {
-      const id = String(it.panel || '').trim();
-      const name = String(it.name || it.title || id).trim();
-      if (!id || !name || haveId.has(id) || haveName.has(name)) continue;
-      let bytes = 0;
-      try {
-        bytes = fs.statSync(it.craftPath).size;
-      } catch {
-        /* 拿不到大小就显示 0，不影响列出来 */
-      }
-      only.push({
-        id,
-        name,
-        kind: (it.kind || 'chat') as PanelKind,
-        component: name,
-        pinned: false,
-        savedAt: Number(it.at) || 0,
-        bytes,
-        file: '',
-        craftOnly: true,
-        craftFile: `${safeCraftId(id)}.json`,
-      });
-    }
-
-    // **就这两处**。「历史会话」里那几百个关掉的面板**不往这儿倒** ——
-    // 那是历史，不是组件，倒上来只会把这一页淹掉（真这么干过，被骂回来了）。要看历史去左边那页。
-    return [...base, ...only];
+    const recipes = new Map(craftRefs().map((ref) => [ref.id, ref]));
+    const stored = base.map((ref) => {
+      const recipe = recipes.get(ref.id);
+      if (!recipe) return ref;
+      recipes.delete(ref.id);
+      const { craftSource, craftVersion, craftNote } = recipe;
+      return { ...ref, craftSource, craftVersion, craftNote };
+    });
+    return [...stored, ...recipes.values()];
   }
 
-  componentCrafts(): unknown[] {
-    return readCrafts().map((it) => {
+  componentCrafts(id?: string): unknown[] {
+    return readCrafts(id).map((it) => {
       const { craftPath, ...craft } = it;
       return { ...craft, id: craftOwner(it) };
     });
@@ -1298,10 +1353,10 @@ class Store {
    * 列条目只需要名字、类型和大小，它们在 JSON 最前面几个字段里（文件最顶上就是 id、title、kind），
    * 所以只读文件头 4KB 去抠 —— 不为一条列表把整段对话读进来。
    */
-  private rebuildStows() {
+  private rebuildStows(heads?: ReadonlyMap<string, string>) {
     let files: string[] = [];
     try {
-      files = fs.readdirSync(stowDir()).filter((f) => f.endsWith('.json'));
+      files = heads ? [...heads.keys()] : fs.readdirSync(stowDir()).filter((f) => f.endsWith('.json'));
     } catch {
       this.stows = [];
       return;
@@ -1310,16 +1365,9 @@ class Store {
     const out: ComponentRef[] = [];
     for (const f of files) {
       const full = path.join(stowDir(), f);
-      let head = '';
-      try {
-        const fd = fs.openSync(full, 'r');
-        const buf = Buffer.alloc(4096);
-        const n = fs.readSync(fd, buf, 0, buf.length, 0);
-        fs.closeSync(fd);
-        head = buf.subarray(0, n).toString('utf8');
-      } catch {
-        continue;
-      }
+      const head = heads?.get(f) ?? readHead(full);
+      // 只收有声明的真正组件；员工工作面由员工设置管理。
+      if (head === undefined || !COMPONENT_HEAD_RE.test(head) || isAgentHead(head)) continue;
 
       const id = f.replace(/\.json$/, '');
       let name = id;
@@ -1344,12 +1392,6 @@ class Store {
       } catch {
         /* 读不到就排最后 */
       }
-      // **只收声明过的**，而且是**真组件**：声明（"component"）写在文件最前面，
-      // 看文件头就认得出来；员工工作面（"noWorkspacePrompt"）哪怕带着声明也不算 ——
-      // 他是个人，该在 设置 → 员工 里管（见 shared/types 的 isComponentPanel）。
-      // 没声明的一律不算组件 —— 它们该在「历史会话」里（启动时的 pruneUnclaimedStows 会搬过去）。
-      if (!/"component"\s*:\s*"[^"]*"/.test(head)) continue;
-      if (isAgentHead(head)) continue;
 
       const cm = /"component"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
       let component = '';
@@ -1467,6 +1509,7 @@ class Store {
     targetIndex?: number,
     /** 面板 → 它在收纳区里叫什么。不给就用它自己的声明名 / 标题 */
     nameFor?: (p: Panel) => string,
+    draftFor?: (id: string) => string | undefined,
   ): ComponentRef[] {
     const picked: Panel[] = [];
     for (const id of panelIds) {
@@ -1477,7 +1520,7 @@ class Store {
        * doSend 手里抓的是这些面板对象，跑完那条消息要写回它，收走了那一轮就丢了。
        * 留下的那些还在原来的窗口里，用户看得见，跑完再拖一次就行。
        */
-      if (p.status === 'working') continue;
+      if (p.privacy || p.status === 'working') continue;
       picked.push(p);
     }
     if (!picked.length) return [];
@@ -1495,9 +1538,11 @@ class Store {
       // 声明写在最前面，列条目只读文件头就认得出来。已经有名字的不改名。
       const given = (nameFor?.(p) ?? '').trim();
       const name = given || p.component || p.title;
-      const body: Panel = { ...p, title: name, component: p.component || name };
+      const draft = draftFor?.(p.id);
+      const body: Panel = { ...p, title: name, component: p.component || name, ...(draft === undefined ? {} : { draft }) };
       try {
-        writeStow(p.id, body, true);
+        writeStow(p.id, { ...body, ...this.archiveMetadata(p.id) }, true);
+        this.retireArchivedBody(p.id);
         saved.push(p);
       } catch (e) {
         console.error('[收纳] 存档失败，这一件留在布局里：', p.id, e);
@@ -1509,13 +1554,6 @@ class Store {
     let next = this.ws;
     for (const p of saved) {
       delete next.panels[p.id];
-      // 收进收纳区 = 本体已经落到 components/<id>.json，这份正文文件跟着收掉
-      this.bodyCache.delete(p.id);
-      try {
-        fs.unlinkSync(bodyFile(p.id));
-      } catch {
-        /* 文件本来就不在就算了 */
-      }
       next = W.removeEverywhere(next, p.id);
     }
     next.layout = W.pruneEmptyTabs(next.layout);
@@ -1530,7 +1568,7 @@ class Store {
       .filter((w) => w.id === this.keepEmpty || W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
     this.ws = next;
     this.rehomeOrphans();
-    this.rehomeFloats();
+    this.reconcileFloatingPlacements();
     // panelModels 故意留着：面板 id 没变，它自己选的模型等它回来还跟着它。
     // publicState 只给"在布局里"的面板发模型，所以不会漏出死键。
     this.rebuildStows();
@@ -1552,22 +1590,22 @@ class Store {
    * 一组标签没有"本体"，但那一组里的每个面板都有 —— 逐个收进去就是"整组一起收起来"。
    * 返回真的收了几件（0 = 一件都没收成，界面上别装作收成功了）。
    */
-  stowTabGroup(tabId: string, windowId?: string, targetIndex?: number): number {
+  stowTabGroup(tabId: string, windowId?: string, targetIndex?: number, draftFor?: (id: string) => string | undefined): number {
     const root = windowId
       ? (this.ws.floating.find((w) => w.id === windowId)?.root ?? null)
       : this.ws.layout;
     const tab = root ? W.tabById(root, tabId) : null;
     if (!tab || !tab.panels.length) return 0;
-    return this.stowPanels([...tab.panels], targetIndex).length;
+    return this.stowPanels([...tab.panels], targetIndex, undefined, draftFor).length;
   }
 
   /**
    * 把一个面板收进收纳区 —— 就是"一批"的那一件（见 stowPanels）。
    * 名字和插位都跟着走，返回这一条（收不进去时 null）。
    */
-  stowPanel(panelId: string, name?: string, targetIndex?: number): ComponentRef | null {
+  stowPanel(panelId: string, name?: string, targetIndex?: number, draft?: string): ComponentRef | null {
     const given = (name ?? '').trim();
-    const [ref] = this.stowPanels([panelId], targetIndex, () => given);
+    const [ref] = this.stowPanels([panelId], targetIndex, () => given, () => draft);
     return ref ?? null;
   }
 
@@ -1582,32 +1620,42 @@ class Store {
    * 不受影响 —— 只想从顶栏把那一条撤下来、不删内容的话，用 `unpinComponent`。
    */
   removeComponent(id: string) {
-    // 面板还开着的话，连声明一起撤掉 —— 不然它下次关闭又回存回来，等于删不掉。
-    // 钉住的标记也得一起摘：留着它顶上那条还会画一个已经不在库里的入口。
+    if (!this.componentRefs().some((item) => item.id === id)) return;
     const live = this.ws.panels[id];
+    const file = stowFile(id);
+    let body: Buffer | undefined;
+    try {
+      body = fs.readFileSync(file);
+      fs.unlinkSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    try {
+      if (!live && !this.closedArchive.has(id)) {
+        const report = purgePanelData(id);
+        dropPanelSpace(id, report);
+        if (report.failed.length) throw new Error('未能清理组件文件：' + report.failed.join('、'));
+      }
+      dropCraft(id);
+    } catch (error) {
+      // 本体含对话与草稿。其它文件尚未清理完时，把可重试的原记录放回库里。
+      if (body) writeFileAtomicSync(file, body);
+      throw error;
+    }
     if (live) {
       delete live.component;
       delete live.pinned;
       live.updatedAt = Date.now();
     }
-    this.dropStowFile(id);
-    dropCraft(id); // 撤销了组件，那条做法跟着摘掉（只摘这一条，别人提交的一个不动）
-    if (this.ws.componentOrder) {
-      this.ws.componentOrder = this.ws.componentOrder.filter((x) => x !== id);
-    }
+    if (this.ws.componentOrder) this.ws.componentOrder = this.ws.componentOrder.filter((key) => key !== id);
     this.rebuildStows();
-    // 记录真没了，这个面板只可能再也回不来 → 它私有的临时产物一起收掉。
-    // 还开着的就不动：删的是那条入口或那份记录，对话里仍留着指向那些文件的字。
-    if (!this.ws.panels[id]) dropPanelSpace(id);
     this.save();
   }
 
   /**
    * 把一条组件**打成一个文件** —— 带走的是**这块面板的做法**（类型、外观、提示词、按钮）。
    *
-   * **对话不进这个文件**：那段对话是这台机器上的工作记录，跟人、跟这个项目绑着，
-   * 对方拿去也用不上；真带出去反而是一份不知道从哪儿来的私聊记录躺在别人仓库里。
-   * 要送人的组件，送的是"怎么做"，不是"我们聊过什么"。
+   * 对话属于本机工作记录，组件导出只包含可复用的面板配置。
    * chat / revisions 留在字段里但一律是空的 —— 老版本的导出文件也长这样，
    * 导进去那边照样能读（读到的就是"只有做法"的一版）。
    */
@@ -1740,7 +1788,7 @@ class Store {
       const full = path.join(stowDir(), f);
       try {
         // 先看文件头：不是组件（普通面板、员工工作面）就别读了 —— 里面可能是十几万字
-        if (!/"component"\s*:\s*"[^"]*"/.test(readHead(full))) continue;
+        if (!COMPONENT_HEAD_RE.test(readHead(full) ?? '')) continue;
         const raw = JSON.parse(readTextFile(full)) as Panel;
         if (!raw || !hasCraft(raw)) continue; // 搬过了（本体里只剩 text）
         if (!isComponentPanel(raw)) continue;
@@ -1754,14 +1802,6 @@ class Store {
       } catch (e) {
         console.error('[做法] 搬家失败（本体没动）：', f, e);
       }
-    }
-  }
-
-  private dropStowFile(id: string) {
-    try {
-      fs.unlinkSync(stowFile(id));
-    } catch {
-      /* 文件本来就不在就算了 */
     }
   }
 
@@ -1779,25 +1819,20 @@ class Store {
     if (!p) return null;
     // 员工工作面不算组件（他是个人，不是可复用的做法）—— 不给它写声明，
     // 落点也就不在 设置 → 组件 那张架子上。他的名册由 dispatch 在 设置 → 员工 里管。
-    if (p.noWorkspacePrompt) return null;
+    if (p.privacy || p.noWorkspacePrompt) return null;
 
     const id = String(panelId || p.id);
-    const declared = (name ?? '').trim().slice(0, 60) || p.component || p.title;
-    p.component = declared;
-    p.updatedAt = Date.now();
-
-    // 声明写在最前面 —— 列条目只读文件头，认的就是这个字段
-    const body: Panel = { ...p, id, component: declared };
+    const declared = (name ?? '').trim().slice(0, 60) || p.component?.trim() || p.title?.trim();
+    if (!declared) return null;
+    const update = { component: declared, updatedAt: Date.now() };
     try {
-      writeStow(id, body, !!p.pinned);
+      writeStow(id, { ...p, id, ...update }, !!p.pinned, { requireCraft: true });
     } catch (e) {
-      console.error('[组件] 声明后写本体失败：', e);
+      console.error('[组件] 声明提交失败：', e);
       return null;
     }
 
-    // 声明 = 这份做法从此可分发：顺手写进工作区那份文件（对话不进，它在本体里）
-    putCraft({ ...p, id });
-
+    Object.assign(p, update);
     this.rebuildStows();
     this.save();
     return this.stows.find((s) => s.id === id) ?? null;
@@ -1819,36 +1854,33 @@ class Store {
     if (!panelId || !next) return false;
 
     const live = this.ws.panels[panelId];
-    const file = stowFile(panelId);
-    const hasBody = fs.existsSync(file);
-
-    if (live) {
-      live.component = next;
-      live.title = next;
-      live.updatedAt = Date.now();
+    let body: Panel | undefined = live;
+    if (!body) {
+      try {
+        const record = JSON.parse(readTextFile(stowFile(panelId))) as StoredPanelArchive;
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+        body = this.withCraft({ ...record, id: panelId });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      }
     }
 
-    if (live || hasBody) {
-      let body: Panel;
+    if (body) {
+      const update = { component: next, title: next, updatedAt: Date.now() };
       try {
-        body = live ?? this.withCraft(JSON.parse(readTextFile(file)) as Panel);
-      } catch {
-        return false;
-      }
-      try {
-        writeStow(panelId, { ...body, component: next, title: next }, !!body.pinned);
+        writeStow(panelId, { ...body, ...update }, !!body.pinned, { requireCraft: true });
       } catch (e) {
-        console.error('[组件] 改名写本体失败：', e);
+        console.error('[组件] 改名提交失败：', e);
         return false;
       }
+      if (live) Object.assign(live, update);
     } else {
       const cf = craftFileOf(panelId);
       try {
-        const found = readCrafts().find((it) => craftOwner(it) === panelId);
+        const [found] = readCrafts(panelId);
         if (!found) return false;
         const { source, craftPath, ...cur } = found;
-        fs.mkdirSync(craftDir(), { recursive: true });
-        fs.writeFileSync(cf, JSON.stringify({ ...cur, name: next, title: next }, null, 2) + '\n', 'utf8');
+        writeFileAtomicSync(cf, JSON.stringify({ ...cur, name: next, title: next }, null, 2) + '\n');
       } catch (e) {
         console.error('[组件] 改名写做法失败：', e);
         return false;
@@ -1868,22 +1900,7 @@ class Store {
    * 这就是"收纳区的条目放不掉、只能把组件整个删掉"那个缺口的补法。
    */
   unpinComponent(id: string): boolean {
-    const live = this.ws.panels[id];
-    if (!live && !fs.existsSync(stowFile(id))) return false;
-    if (live) {
-      delete live.pinned;
-      live.updatedAt = Date.now();
-    }
-    // 本体文件里也摘掉那个标记：不摘的话下次列条目又把它认成钉住的
-    try {
-      const raw = JSON.parse(readTextFile(stowFile(id))) as Panel;
-      if (raw && raw.pinned) writeStow(id, raw, false);
-    } catch {
-      /* 没文件（还开着的组件本来就没有）就算了 */
-    }
-    this.rebuildStows();
-    this.save();
-    return true;
+    return this.setComponentPinned(id, false);
   }
 
   /**
@@ -1893,17 +1910,33 @@ class Store {
    * 开着的连内存那份一起标。本体内容一个字不动。
    */
   pinComponent(id: string): boolean {
+    return this.setComponentPinned(id, true);
+  }
+
+  private setComponentPinned(id: string, pinned: boolean): boolean {
     const live = this.ws.panels[id];
-    if (!live && !fs.existsSync(stowFile(id))) return false;
-    if (live) {
-      live.pinned = true;
-      live.updatedAt = Date.now();
-    }
+    const file = stowFile(id);
+    let body: StoredPanelArchive | undefined;
     try {
-      const raw = JSON.parse(readTextFile(stowFile(id))) as Panel;
-      if (raw && !raw.pinned) writeStow(id, raw, true);
-    } catch {
-      /* 没文件（还开着的组件本来就没有）就算了 */
+      body = JSON.parse(readTextFile(file)) as StoredPanelArchive;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !live) return false;
+    }
+    if (body && Boolean(body.pinned) !== pinned) {
+      const { pinned: _previous, ...record } = body;
+      try {
+        // 保留旧档的内嵌做法和正文，只改列表在文件头读取的钉住标记。
+        writePanelArchiveFile(file, { pinned, ...record });
+      } catch (error) {
+        console.error('[组件] 钉住状态保存失败：', error);
+        return false;
+      }
+    }
+    if (live) {
+      if (pinned) live.pinned = true;
+      else delete live.pinned;
+      live.updatedAt = Date.now();
     }
     this.rebuildStows();
     this.save();
@@ -1921,22 +1954,9 @@ class Store {
   cloneComponent(id: string, target?: DockTarget, index?: number): Panel | null {
     const src = this.panelBody(id);
     if (!src) return null;
-    const now = Date.now();
-    const copy: Panel = {
-      ...src,
-      id: W.newId('panel'),
-      // 对话整份深拷一份：两份从此互不相干，改一边不会动到另一边
-      chat: JSON.parse(JSON.stringify(src.chat ?? [])),
-      revisions: [],
-      status: 'idle',
-      createdAt: now,
-      updatedAt: now,
-    };
-    delete copy.float;
-    delete copy.pinned; // 钉住是"那一个"的事，克隆出来的自己决定
+    const copy = clonePanelInstance(src, W.newId('panel'));
     this.ws.panels[copy.id] = copy;
-    const where: DockTarget = target ?? { where: 'main', tabId: W.firstTabGroup(this.ws.layout).id, mode: 'center' };
-    this.ws = W.dockPanel(this.ws, copy.id, where, index);
+    this.ws = W.placeNewPanel(this.ws, copy.id, target, index);
     this.save();
     return copy;
   }
@@ -1946,8 +1966,11 @@ class Store {
     const live = this.ws.panels[id];
     if (live) return live;
     try {
-      const raw = JSON.parse(readTextFile(stowFile(id))) as Panel;
-      if (raw && Array.isArray(raw.chat)) return this.withCraft({ ...raw, id });
+      const raw = JSON.parse(readTextFile(stowFile(id))) as StoredPanelArchive;
+      if (raw && Array.isArray(raw.chat)) {
+        const { replacedInlineHash: _archiveOnly, ...panel } = raw;
+        return this.withCraft({ ...panel, id });
+      }
     } catch {
       /* 读不到就当没有 */
     }
@@ -1967,7 +1990,7 @@ class Store {
     const kept = ((raw.spec || {}) as unknown as Record<string, unknown>).text;
     const spec: Record<string, unknown> = {
       ...((defaultSpec(raw.kind) || {}) as unknown as Record<string, unknown>),
-      ...(((craft?.spec || {}) as unknown) as Record<string, unknown>),
+      ...(((craft?.spec || raw.spec || {}) as unknown) as Record<string, unknown>),
     };
     if (kept !== undefined) spec.text = kept;
     return {
@@ -2009,27 +2032,21 @@ class Store {
     if (live) {
       if (target) this.dock(id, target, index); // dock 自己会 save
       this.activate(id);
-      return live;
+      return this.ws.panels[id];
     }
 
-    let raw: Panel | null = null;
-    try {
-      raw = JSON.parse(readTextFile(stowFile(id))) as Panel;
-    } catch {
-      raw = null;
-    }
+    const raw = readStowedPanel(id);
     // 这台机器上没有它的本体（本体只在这台机器上，做法才跟着仓库走）：
     // 只要工作区里有那份做法，就照它**站起来一块** —— 换台机器点「打开」走的就是这条。
-    if (!raw || !Array.isArray(raw.chat)) return this.openCraftAsPanel(id, target, index);
+    if (!raw) return this.openCraftAsPanel(id, target, index);
 
     // 做法不在本体里（本体只留对话），从那份可分发文件取回来合上
-    const back: Panel = { ...this.withCraft({ ...raw, id }), id, updatedAt: Date.now() };
-    delete back.float; // 收起来之后那块区域早没了（跟「放回来」一个道理）
+    const { replacedInlineHash: _archiveOnly, ...panel } = raw;
+    const back: Panel = { ...withoutPlacement(this.withCraft({ ...panel, id })), id, updatedAt: Date.now() };
     if (back.status === 'working') back.status = 'error'; // 收着的时候进程早没了，那一轮不可能还在跑
 
     this.ws.panels[id] = back;
-    const where: DockTarget = target ?? { where: 'main', tabId: W.firstTabGroup(this.ws.layout).id, mode: 'center' };
-    this.ws = W.dockPanel(this.ws, id, where, index);
+    this.ws = W.placeNewPanel(this.ws, id, target, index);
     // **不删文件**：components/<id>.json 就是这个入口的本体，条目要一直留着
     this.save();
     return back;
@@ -2046,7 +2063,7 @@ class Store {
    * 认同一个 id 才不会一开就多写一份重复的做法文件出来。
    */
   private openCraftAsPanel(id: string, target?: DockTarget, index?: number): Panel | null {
-    const craft = readCrafts().find((i) => craftOwner(i) === String(id));
+    const [craft] = readCrafts(id);
     if (!craft) return null;
     const kind = (craft.kind || 'chat') as PanelKind;
     const name = String(craft.name || craft.title || id).trim();
@@ -2071,8 +2088,7 @@ class Store {
       updatedAt: now,
     } as unknown as Panel;
     this.ws.panels[id] = back;
-    const where: DockTarget = target ?? { where: 'main', tabId: W.firstTabGroup(this.ws.layout).id, mode: 'center' };
-    this.ws = W.dockPanel(this.ws, id, where, index);
+    this.ws = W.placeNewPanel(this.ws, id, target, index);
     this.save();
     return back;
   }
@@ -2092,9 +2108,10 @@ class Store {
     for (const c of list) {
       if (fs.existsSync(stowFile(c.id))) continue; // 上次已经迁过去了
       const now = c.createdAt || Date.now();
-      const panel: Panel = {
+      const panel = completePanel({
         id: c.id,
         title: c.name,
+        component: c.name,
         kind: c.kind,
         look: c.look,
         spec: c.spec,
@@ -2103,10 +2120,9 @@ class Store {
         origin: 'user',
         createdAt: now,
         updatedAt: now,
-      };
+      });
       try {
-        fs.mkdirSync(stowDir(), { recursive: true });
-        fs.writeFileSync(stowFile(c.id), JSON.stringify(panel, null, 2), 'utf8');
+        writeStow(c.id, panel, false);
       } catch (e) {
         console.error('[收纳] 老组件迁移失败，留到下次再迁：', c.id, e);
         failed.push(c);
@@ -2156,7 +2172,7 @@ class Store {
     for (const f of files) {
       const from = path.join(stowDir(), f);
       // 只认文件头（4KB 里就有那个字段）—— 不为搬个家把整段对话读进来
-      if (!isAgentHead(readHead(from))) continue;
+      if (!isAgentHead(readHead(from) ?? '')) continue;
       const to = path.join(closedDir(), f);
       try {
         fs.mkdirSync(closedDir(), { recursive: true });
@@ -2179,9 +2195,9 @@ class Store {
    * 在这儿归位，历史会话里用户能看见、能处置，不用替谁删。
    * 两边存的是同一种东西（整个面板），所以搬就是改名，内容一个字节不动。
    *
-   * 只读文件头认声明，不为搬个家把整段对话读进来。
+   * 只读文件头认声明。把迁移后的组件头交给索引重建，启动时少扫一次目录。
    */
-  private pruneUnclaimedStows() {
+  private pruneUnclaimedStows(): Map<string, string> | undefined {
     let files: string[] = [];
     try {
       files = fs.readdirSync(stowDir()).filter((f) => f.endsWith('.json'));
@@ -2189,10 +2205,16 @@ class Store {
       return;
     }
 
+    const componentHeads = new Map<string, string>();
     let moved = 0;
     for (const f of files) {
       const from = path.join(stowDir(), f);
-      if (/"component"\s*:\s*"[^"]*"/.test(readHead(from))) continue;
+      const head = readHead(from);
+      if (head === undefined) continue; // 暂时读不到，不能判断为无声明。
+      if (COMPONENT_HEAD_RE.test(head)) {
+        componentHeads.set(f, head);
+        continue;
+      }
       const to = path.join(closedDir(), f);
       try {
         fs.mkdirSync(closedDir(), { recursive: true });
@@ -2205,36 +2227,11 @@ class Store {
       }
     }
     if (moved) console.log('[组件]', moved, t('份没有声明的面板搬回历史会话'));
+    return componentHeads;
   }
 
-  /**
-   * 清掉历史会话里**已经攒下的空壳**。
-   *
-   * 以前空面板关掉也会留档，于是 closed/ 里攒了一堆 0 KB 的「新面板」——
-   * 新规矩是不再往里写（见 closePanel），已经写进去的那些在启动时顺手扫掉。
-   *
-   * 只读小文件：装不下东西的才可能是空壳，超过 4KB 的一定有对话，不必读进来。
-   */
   private pruneBlankClosed() {
-    let files: string[] = [];
-    try {
-      files = fs.readdirSync(closedDir()).filter((f) => f.endsWith('.json'));
-    } catch {
-      return;
-    }
-    let gone = 0;
-    for (const f of files) {
-      const full = path.join(closedDir(), f);
-      try {
-        if (fs.statSync(full).size > 4096) continue;
-        const p = JSON.parse(readTextFile(full)) as Panel;
-        if (!isBlankPanel(p)) continue;
-        fs.unlinkSync(full);
-        gone++;
-      } catch {
-        /* 读不出来的不动它 */
-      }
-    }
+    const gone = this.closedArchive.pruneBlank();
     if (gone) console.log('[历史会话]', gone, t('个空面板已清理'));
   }
 
@@ -2287,7 +2284,7 @@ class Store {
     const p = this.ws.panels[panelId];
     if (!p) return;
     this.ws = W.removeEverywhere(this.ws, panelId);
-    this.ws.panels[panelId] = { ...p, float: { host, anchor, ...box }, updatedAt: Date.now() };
+    this.ws.panels[panelId] = { ...withoutPlacement(p), float: { host, anchor, ...box }, updatedAt: Date.now() };
     this.ws.layout = W.pruneEmptyTabs(this.ws.layout);
     this.ws.floating = this.ws.floating
       .map((w) => ({ ...w, root: W.pruneEmptyTabs(w.root) }))
@@ -2296,17 +2293,14 @@ class Store {
     // 这里也必须做一次：如果它落进去的那块区域正好是个空组（或者因为它的离开而空了），
     // 上面的 pruneEmptyTabs 已经把那块区域剪掉了，它的归属就悬空了 ——
     // 渲染层找不到区域就不会画它，表现就是"面板凭空消失"。
-    this.rehomeFloats();
+    this.reconcileFloatingPlacements();
     this.save();
   }
 
   /** 归位：从悬浮状态回到停靠树里 */
   dockFloatingPanel(panelId: string, target: DockTarget, index?: number) {
     const p = this.ws.panels[panelId];
-    if (!p || !p.float) return;
-    const { float: _gone, ...rest } = p;
-    this.ws.panels[panelId] = { ...rest, updatedAt: Date.now() };
-    this.dock(panelId, target, index);
+    return !!p?.float && this.dock(panelId, target, index);
   }
 
   /** 挪动或改大小一个悬浮面板 */
@@ -2361,7 +2355,7 @@ class Store {
     if (!p) return;
     this.ws = W.removeEverywhere(this.ws, panelId);
     this.ws.layout = W.pruneEmptyTabs(this.ws.layout);
-    const { widgetReturn: _previousWidget, ...rest } = p;
+    const { widgetReturn: _previousWidget, float: _float, ...rest } = p;
     this.ws.panels[panelId] = {
       ...rest,
       hidden: false,
@@ -2412,17 +2406,76 @@ class Store {
       title: partial.title ?? t('新面板'),
       kind,
       file: partial.file,
+      ...(partial.fileVersion ? { fileVersion: partial.fileVersion } : {}),
       // **默认打底、调用方的盖上去** —— 不能写成 `partial.spec ?? defaultSpec(kind)`：
       // 调用方给了一个"只有 body+text"的 spec 时，?? 认定它有值、默认一个都不补，
       // 于是缺 actions/fields 的残件直接落到渲染层，一读 .length 就炸（踩过）。
       look: { ...defaultLook(), ...(partial.look ?? {}) },
       spec: { ...defaultSpec(kind), ...(partial.spec ?? {}) },
       chat: partial.chat ?? [],
+      // 权限：调用方显式给了就听它，否则照设置里那个「默认权限」——
+      // 这就是"新会话一落地是哪一档"的唯一落点（见 settings:setDefaultFullAccess）
+      ...(typeof partial.fullAccess === 'boolean'
+        ? { fullAccess: partial.fullAccess }
+        : this.ws.defaultFullAccess === true
+          ? { fullAccess: true }
+          : {}),
+      /*
+       * 不留痕：只认“调用方明写"true”—— 没有一个“默认不留痕”的设置项，
+       * 也不该有：不小心把整台机器设成不留痕，就是用户回头翻不到自己的历史。
+       * 唯一的入口是组件库里那条模板（见 plugins/library/presets.json）。
+       */
+      ...(partial.privacy === true ? { privacy: true } : {}),
       revisions: [],
       origin: partial.origin ?? 'user',
+      /*
+       * **派生会话的记号**：调用方给了 `derivedFrom`，或者老写法只给了 `origin: '<面板 id>'`，
+       * 这一格就补上。它决定"关掉时进不进历史会话"（见 closePanel）。
+       *
+       * 为什么在**建面板**这一处补，而不是留给插件各自记得写：插件的写法已经不一致了
+       * （subagent 和 night-shift 都把父面板 id 塞进 origin，那是 origin 字段的本意之外的用法）。
+       * 在入口把两种写法归一，新增的派生来源不用再教一遍。
+       */
+      ...(typeof partial.derivedFrom === 'string' && partial.derivedFrom.trim()
+        ? { derivedFrom: partial.derivedFrom }
+        : typeof partial.origin === 'string' && partial.origin.startsWith('panel-')
+          ? { derivedFrom: partial.origin }
+          : {}),
       createdAt: now,
       updatedAt: now,
       ...(partial.hidden ? { hidden: true } : {}),
+      /*
+       * **长流**（Ebot 这种无限长对话）：调用方明写才认，跟 `privacy` 同一把尺子。
+       * 它决定三件事：histconv 不收它（见 plugins/histconv）、界面不摆历史抽屉
+       * （见 ChatDock 的 minimal）、关掉它等于退后台而不是归档（见 closePanel）。
+       */
+      ...(partial.longFlow === true ? { longFlow: true } : {}),
+      /*
+       * **不挡事**（统筹打杂的助手）：明写才认。见 index.ts 那两处 busyCount() 守卫 ——
+       * 它手里的一轮不拦住"换工作区 / 等全部结束再重启"。
+       */
+      ...(partial.noBlock === true ? { noBlock: true } : {}),
+      /*
+       * **工具白名单**（`Panel.tools`）与"员工工作面"标记（`noWorkspacePrompt`）。
+       *
+       * 插件可为新面板指定较窄的工具集，避免 Ebot 等面板装配完整工具表。
+       *
+       * 两个都只认调用方明写的值，不猜、不继承：
+       *   · `tools` 是白名单（核心在装配时按它裁，见 agent.ts 的 toolsFor）
+       *   · `noWorkspacePrompt` 是"员工工作面"标（换用 agent 底座提示）
+       */
+      ...(Array.isArray(partial.tools) && partial.tools.length
+        ? { tools: partial.tools.map((x) => String(x)).filter(Boolean) }
+        : {}),
+      ...(partial.noWorkspacePrompt === true ? { noWorkspacePrompt: true } : {}),
+      /*
+       * **不许再叫人**（见 shared/types 的 `Panel.noDelegate`）：明写才认。
+       *
+       * 跟上面两个字段不同，它**不是**白名单、也不换系统提示 —— 它只是在装配工具表时
+       * 再减一层（剔掉 subagent_run / dispatch / delegate_agent，见 agent.ts）。
+       * 分身建出来必须带上它，否则分身还能派分身，深度没有上限。
+       */
+      ...(partial.noDelegate === true ? { noDelegate: true } : {}),
     };
     this.ws.panels[id] = panel;
     // 后台面板（hidden）：活在面板表里就够了，**不放进任何树** —— 界面上一个字都不显示，
@@ -2431,8 +2484,7 @@ class Store {
       this.save();
       return panel;
     }
-    const where: DockTarget = target ?? { where: 'main', tabId: W.firstTabGroup(this.ws.layout).id, mode: 'center' };
-    this.ws = W.dockPanel(this.ws, id, where, index);
+    this.ws = W.placeNewPanel(this.ws, id, target, index);
     this.save();
     return panel;
   }
@@ -2531,7 +2583,7 @@ class Store {
             // ok
           } else if (id && !this.ws.panels[id] && !used.has(id)) {
             // 2. 外部插件或先前被暂时关闭的面板：尝试从 closed/ 中无缝捞回复活，保留全部历史和状态
-            if (this.reopenPanel(id)) {
+            if (this.reopenPanel(id, false)) {
               // 成功捞回
             } else {
               id = '';
@@ -2569,6 +2621,39 @@ class Store {
 
     let next = W.pruneEmptyTabs(build(sketch));
 
+    // 新版切片还指定浮窗与挂件。三种落点共用 used，先认领再收起其余面板。
+    const floating = Array.isArray(extra?.floating) ? extra.floating : undefined;
+    const restoredFloating: FloatingWindow[] | undefined = floating && [];
+    if (floating && restoredFloating) {
+      for (const win of floating) {
+        if (!win?.root) continue;
+        const alive = new Set<string>();
+        for (const { panels } of W.tabGroupsOf(win.root)) {
+          for (const id of panels) {
+            if (used.has(id) || (!this.ws.panels[id] && !this.reopenPanel(id, false))) continue;
+            used.add(id);
+            alive.add(id);
+          }
+        }
+        if (!alive.size) continue;
+        const root = W.pruneEmptyTabs(W.pruneMissingPanels(win.root, alive));
+        restoredFloating.push({ ...win, root });
+      }
+    }
+
+    const widgets = Array.isArray(extra?.widgets) ? extra.widgets : undefined;
+    const restoredWidgets = widgets && new Map<string, PanelWidget>();
+    if (widgets && restoredWidgets) {
+      for (const item of widgets) {
+        if (!item?.panelId || !item.box) continue;
+        const { panelId, box } = item;
+        if (used.has(panelId) || (!this.ws.panels[panelId] && !this.reopenPanel(panelId, false))) continue;
+        used.add(panelId);
+        restoredWidgets.set(panelId, box);
+      }
+      for (const panel of Object.values(this.ws.panels)) delete panel.widget;
+    }
+
     // 这一格摆法里没有的面板：退到后台（不销毁）。正在跑活的那几块例外 —— 并进第一组留着，
     // 别把跑到一半的一轮掐断。
     const keep: string[] = [];
@@ -2576,12 +2661,13 @@ class Store {
     for (const id of Object.keys(this.ws.panels)) {
       if (used.has(id)) continue;
       const p = this.ws.panels[id];
-      if (!p || p.hidden || p.float) continue; // 后台的、贴着的便签：本来就不归布局管
+      if (!p || p.hidden || p.float) continue;
+      if (p.widget && !restoredWidgets) continue; // 旧预设没有记录挂件，照旧留在桌面。
       if (!inMain.has(id) && !inFloat.has(id)) {
         away.push(id); // 哪棵树里都没有的漏网面板，一并收后台，别让它被 cleanup 又塞回布局
         continue;
       }
-      if (inFloat.has(id)) continue; // 浮窗里的**不归切片管**：一个字都不动，窗口才不会自己开开关关
+      if (inFloat.has(id) && !restoredFloating) continue; // 旧版骨架未指定浮窗时留在原位
       if (p.status === 'working') {
         keep.push(id);
         used.add(id);
@@ -2594,13 +2680,14 @@ class Store {
       next = W.insertPanel(next, W.firstTabGroup(next).id, id);
     }
 
-    // 留下的面板可能原本待在浮窗 / 别的组里：先摘干净，再统一落到新树；顺带摘掉"后台"标记
+    // 认领的面板从旧树摘干净，恢复到预设指定的单一位置。
     for (const id of used) {
       const p = this.ws.panels[id];
       if (!p) continue;
-      if (p.hidden) {
-        const { hidden: _h, ...rest } = p;
-        this.ws.panels[id] = rest;
+      const widget = restoredWidgets?.get(id);
+      if (p.hidden || p.float || p.widget || widget) {
+        const rest = withoutPlacement(p);
+        this.ws.panels[id] = widget ? { ...rest, widget: { ...widget } } : rest;
       }
       this.ws = W.removeEverywhere(this.ws, id);
     }
@@ -2616,48 +2703,7 @@ class Store {
 
     this.ws.layout = W.pruneEmptyTabs(next);
 
-    // 原生全景快照恢复：同步浮窗树 (floating) 与 挂件 (widgets)
-    if (extra && Array.isArray(extra.floating)) {
-      // 1. 先复活快照中浮窗内需要的面板
-      const restoredFloating: FloatingWindow[] = [];
-      for (const fw of extra.floating) {
-        if (!fw || !fw.root) continue;
-        const panelIds = W.tabGroupsOf(fw.root).flatMap((t) => t.panels);
-        for (const pid of panelIds) {
-          if (!this.ws.panels[pid]) this.reopenPanel(pid);
-          if (this.ws.panels[pid]) {
-            const { hidden: _h, ...rest } = this.ws.panels[pid];
-            this.ws.panels[pid] = rest;
-          }
-        }
-        const prunedRoot = W.pruneEmptyTabs(fw.root);
-        if (W.tabGroupsOf(prunedRoot).some((t) => t.panels.length > 0)) {
-          restoredFloating.push({ ...fw, root: prunedRoot });
-        }
-      }
-      this.ws.floating = restoredFloating;
-    } else {
-      // 降级兼容：浮窗里被搬空的那几个收掉，其余原样留着
-      this.ws.floating = this.ws.floating
-        .map((w) => ({ ...w, root: W.pruneEmptyTabs(w.root) }))
-        .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
-    }
-
-    if (extra && Array.isArray(extra.widgets)) {
-      // 清空现有面板的挂件状态
-      for (const p of Object.values(this.ws.panels)) {
-        if (p.widget) delete p.widget;
-      }
-      // 恢复快照里的挂件
-      for (const w of extra.widgets) {
-        if (w && w.panelId && w.box) {
-          if (!this.ws.panels[w.panelId]) this.reopenPanel(w.panelId);
-          if (this.ws.panels[w.panelId]) {
-            this.ws.panels[w.panelId].widget = { ...w.box };
-          }
-        }
-      }
-    }
+    if (restoredFloating) this.ws.floating = restoredFloating;
 
     this.cleanup();
     this.save();
@@ -2679,10 +2725,8 @@ class Store {
     this.ws.floating = this.ws.floating
       .map((w) => ({ ...w, root: W.pruneEmptyTabs(w.root) }))
       .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
-    // 悬浮关系一起收拾干净：它已经不是"贴在哪个区域上的便签"了
-    const { float: _gone, ...rest } = p;
-    this.ws.panels[id] = { ...rest, hidden: true, updatedAt: Date.now() };
-    this.rehomeFloats();
+    this.ws.panels[id] = { ...withoutPlacement(p), hidden: true, updatedAt: Date.now() };
+    this.reconcileFloatingPlacements();
     this.save();
     return true;
   }
@@ -2691,11 +2735,15 @@ class Store {
   showPanel(id: string, target?: DockTarget): boolean {
     const p = this.ws.panels[id];
     if (!p) return false;
-    const { hidden: _h, ...rest } = p;
-    this.ws.panels[id] = { ...rest, updatedAt: Date.now() };
-    const where: DockTarget =
-      target ?? { where: 'main', tabId: W.firstTabGroup(this.ws.layout).id, mode: 'center' };
-    this.ws = W.dockPanel(this.ws, id, where, undefined);
+    if (W.findPanel(this.ws, id)) {
+      if (target) return this.dock(id, target);
+      const repair = Boolean(p.hidden || p.float || p.widget);
+      if (repair) this.ws.panels[id] = { ...withoutPlacement(p), updatedAt: Date.now() };
+      if (!this.activate(id) && repair) this.save();
+      return true;
+    }
+    this.ws.panels[id] = { ...withoutPlacement(p), updatedAt: Date.now() };
+    this.ws = W.placeNewPanel(this.ws, id, target);
     this.save();
     return true;
   }
@@ -2703,7 +2751,72 @@ class Store {
   patchPanel(id: string, patch: Partial<Panel>) {
     const p = this.ws.panels[id];
     if (!p) return null;
-    Object.assign(p, patch, { updatedAt: Date.now() });
+    /*
+     * `chat` 只许是数组 —— 传 undefined / null 一律当作“没改这一格”。
+     *
+     * 为什么这句非加不可：Object.assign 把 chat 写成 undefined 之后，JSON.stringify
+     * 会把整格**默默去掉**（undefined 不是合法 JSON），盘上就留下一块没有 chat 的面板文件。
+     * 下次读盘那个字段就是 undefined，用户在这块面板说下一句话时
+     * `panel.chat.push` 才炸 —— 而它长得像“发不出去”，一路查不到根上（真踩过）。
+     * 写空会话请显式传 []；“别动这一格”就别把 chat 放进来。
+     */
+    const next: Partial<Panel> = { ...patch };
+    if ('chat' in next && !Array.isArray(next.chat)) delete next.chat;
+    /*
+     * `spec` **只改点名的字段**，没点名的取当前真源（见 shared/desktop-note 的 mergeSpec）。
+     *
+     * 为什么：调用方手里的 spec 往往是**上一次广播**给它的快照
+     * （`{ ...panel.spec, text }` 这种拼法到处都是）。整份盖上去时，这中间别人改过的
+     * 另一个字段（systemPrompt、actions、桌面组件的 text）就被旧值静默抹掉了。
+     * 合并之后语义对所有老调用方不变 —— 它们都把整份 spec 摊开传过来，合并结果与盖上去逐字相同。
+     */
+    if (next.spec && p.spec) {
+      const merged = mergeSpec(p.spec, next.spec);
+      if (merged) next.spec = merged;
+      else delete next.spec;
+    }
+    Object.assign(p, next, { updatedAt: Date.now() });
+    this.save();
+    return p;
+  }
+
+  /**
+   * **定点**改一份桌面组件配置里某一张便签的文本（见 shared/desktop-note 的 mergeNoteText）。
+   *
+   * 跟 patchPanel 的分水岭：只碰 `spec.text` 里 path 指向的那一个节点，别的节点、
+   * 别的配置字段一个字不动；而且判据全在主进程这一侧 —— 拿的是**此刻**的配置，
+   * 不是调用方渲染时那份快照。所以别处的改动不会被旧快照回退。
+   *
+   * 返回 ok:false 时**一个字节都没写**（caller 要把本地草稿留着）：
+   *   invalid / missing / kind-changed / conflict 四类原因见 NotePatchReason。
+   * 返回 ok:true + changed:false = 便签本来就是这个内容，连盘都不用碰。
+   */
+  patchDesktopNote(id: string, path: readonly number[], value: string, baseline?: string | null): NotePatchResult {
+    const p = this.ws.panels[id];
+    if (!p) return { ok: false, reason: 'missing' };
+    if (p.kind !== 'desktop-ui') return { ok: false, reason: 'invalid' };
+    const outcome = mergeNoteText(p.spec?.text ?? '', path, String(value ?? ''), baseline);
+    if (outcome.ok && outcome.changed) {
+      p.spec = { ...p.spec, text: outcome.text ?? p.spec.text };
+      p.updatedAt = Date.now();
+      this.save();
+    }
+    return outcome;
+  }
+
+  /**
+   * **只改点名的那几格**替换一份桌面组件配置（desktop_ui 工具 / 生成流程走这条路）。
+   *
+   * 为什么要它：那些调用方拼的是 `{ ...panel.spec, text, actions: [], fields: [] }`。
+   * 面板对象是主进程里那个**活的**对象，所以 `...panel.spec` 此刻确实是真源 ——
+   * 但这仍然是一种"整份盖上去"的写法，靠的是"拼那份 spec 的时候没人插进来"。
+   * 改成在主进程里现取现合并，这类隐式前提就不需要了（见 shared/desktop-note 的 mergeSpec）。
+   */
+  replaceDesktopSpec(id: string, partial: Partial<PanelSpec>, kind: PanelKind = 'desktop-ui') {
+    const p = this.ws.panels[id];
+    if (!p) return null;
+    const spec = mergeSpec(p.spec, partial) ?? p.spec;
+    Object.assign(p, { kind, spec, updatedAt: Date.now() });
     this.save();
     return p;
   }
@@ -2719,13 +2832,13 @@ class Store {
       /* 文件本来就不在就算了 */
     }
     // 面板真删了，它选的模型也一起忘掉 —— 否则 workspace.json 里会攒一堆死键
-    if (this.ws.panelModels?.[id]) {
+    if (this.ws.panelModels?.[id] !== undefined) {
       const next = { ...this.ws.panelModels };
       delete next[id];
       this.ws = { ...this.ws, panelModels: next };
     }
     // 思考水平同理：面板真没了，它那一档也一起忘掉，别在 workspace.json 里攒死键
-    if (this.ws.thinks?.[id]) {
+    if (this.ws.thinks?.[id] !== undefined) {
       const next = { ...this.ws.thinks };
       delete next[id];
       this.ws = { ...this.ws, thinks: next };
@@ -2735,182 +2848,118 @@ class Store {
     this.ws.floating = this.ws.floating
       .map((w) => ({ ...w, root: W.pruneEmptyTabs(w.root) }))
       .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
+    // 真删了：它在面板之外留下的那几份也一起收（清单见 purgePanelData）
+    purgePanelData(id);
     this.save();
   }
 
   // ---------------------------------------------------------------- 关掉的面板
 
-  /**
-   * 关闭面板 = **放回它的家**，不是删。
-   *
-   * 有条目（`components/<id>.json` 在）的面板，家就是条目背后：关闭时把当前状态
-   * 回存进那份文件 —— 条目一直在，下次点条目打开的就是这次的对话。
-   * 入口不消费、记录不清除：文件少一条只可能是用户在设置里手动删的。
-   *
-   * 没条目的走「最近关闭」：本体单独写一个文件（closed/<id>.json），workspace.json 里只留索引 ——
-   * 一个面板可能带着十几万字的对话，混进主状态文件会让每次启动的全量读
-   * 和每次保存的全量写都变成灾难。以前这里是直接 delete：手滑关掉一个开了半天、
-   * 聊了一堆的面板就永久没了，面板上带着整段对话记录，那是最不该丢的东西。
-   *
-   * 两个目录都**不设条数上限**：软件绝不自动挤掉任何一份记录，想瘦身只有设置里手动删。
-   * 回存这条分支**先写文件、写成了才动布局**（跟收纳同一个理由：宁可关不掉，不能丢面板）。
-   */
-  closePanel(id: string): boolean {
-    const p = this.ws.panels[id];
-    if (!p) return false;
+  /** 需要保留的本体写成归档后，才从面板表和停靠树摘掉。 */
+  closePanel(id: string, hasDraftMedia = false, recent?: { senderId: number; report(archive: RecentPanelClose): void }): boolean {
+    const panel = this.ws.panels[id];
+    if (!panel) return false;
+    if (panel.longFlow) return this.hidePanel(id);
 
-    const lift = () => {
-      delete this.ws.panels[id];
-      // 正文文件跟着收 —— 内容在这之前已经落进 closed/ 或组件条目里了，不会丢
-      this.bodyCache.delete(id);
-      try {
-        fs.unlinkSync(bodyFile(id));
-      } catch {
-        /* 文件本来就不在就算了 */
-      }
-      this.ws = W.removeEverywhere(this.ws, id);
-      this.ws.layout = W.pruneEmptyTabs(this.ws.layout);
-      this.ws.floating = this.ws.floating
-        .map((w) => ({ ...w, root: W.pruneEmptyTabs(w.root) }))
-        .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
-      // 它可能正悬浮着：先把依附关系收拾干净，别留一条指向不存在区域的记录
-      this.rehomeFloats();
-    };
-
-    // 声明过的 → 回存到条目背后：这份文件就是"上次用到哪儿"，库里那一条恒在。
-    // **组件就是这个意思**：有声明的那块面板，家就在组件库 —— 关闭只是把它放回那个架子上，
-    // 不进历史会话（历史会话只收没声明过的关闭）。
-    // 钉没钉在顶栏（`pinned`）原样跟着走：关掉一个钉住的组件，它的入口照旧在条上。
-    if (isComponentPanel(p)) {
-      // 声明写在最前面 —— 列条目只读文件头，认的就是这个字段
-      const body: Panel = { ...p, component: p.component };
-      try {
-        writeStow(id, body, !!p.pinned);
-      } catch (e) {
-        console.error('[关闭] 回存条目失败，取消关闭：', e);
-        return false;
-      }
-      lift();
-      this.rebuildStows(); // mtime/size 变了，条目上的时间与大小跟着走
-      this.save();
-      return true;
-    }
-
-    lift();
-
-    // 空面板不留档：建出来一个字都没动过的那种（标题还叫「新面板」），
-    // 关掉就是关掉 —— 历史会话是回头捞东西的地方，攒一屏空壳只会把真东西埋掉。
-    // 注意面**照关**（lift 已经做完了），只是不写 closed/<id>.json。
-    if (isBlankPanel(p)) {
-      this.save();
-      return true;
-    }
-
-    // 存档失败就别关 —— 宁可关不掉，也不能让面板真的丢了
+    const stowed = !panel.privacy && isComponentPanel(panel);
+    let archived = stowed;
+    let recentArchive = false;
     try {
-      fs.mkdirSync(closedDir(), { recursive: true });
-      fs.writeFileSync(closedFile(id), JSON.stringify(p, null, 2), 'utf8');
-    } catch (e) {
-      console.error('[关闭] 存档失败，取消关闭：', e);
+      if (stowed) {
+        writeStow(id, { ...panel, ...this.archiveMetadata(id) }, !!panel.pinned);
+      } else if (!panel.privacy) {
+        const archive = panelArchiveSnapshot(panel, hasDraftMedia);
+        if (archive) {
+          const placement = W.closedTabPlacement(this.ws, id);
+          const record = { ...archive, closedPlacement: placement, ...this.archiveMetadata(id) };
+          this.closedArchive.write(id, record);
+          archived = true;
+          recentArchive = !!placement && !panel.hidden && !panel.float && !panel.widget && !isDerivedPanel(panel);
+        }
+      }
+      if (archived) this.retireArchivedBody(id);
+    } catch (error) {
+      console.error(stowed ? '[关闭] 回存条目失败，取消关闭：' : '[关闭] 存档失败，取消关闭：', error);
       return false;
     }
 
-    // 不往 workspace.json 里写索引，**只留文件**。
-    // 索引和文件分开存早晚会不同步 —— 从备份恢复主文件时就会把索引带丢，
-    // 文件明明还在、界面上却看不见（这事今天真撞上了）。目录本身就是真相。
+    delete this.ws.panels[id];
+    if (!archived) this.removeBody(id);
+
+    this.ws = W.removeEverywhere(this.ws, id);
+    this.ws.layout = W.pruneEmptyTabs(this.ws.layout);
+    this.ws.floating = this.ws.floating
+      .map((w) => ({ ...w, root: W.pruneEmptyTabs(w.root) }))
+      .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
+    this.reconcileFloatingPlacements();
+    if (panel.privacy) purgePanelData(id);
+    if (stowed) this.rebuildStows();
     this.save();
+    this.recentCloses.delete(id);
+    if (recent && recentArchive && this.ws.workspace) {
+      const receipt = { ticket: ++this.nextCloseTicket, workspace: this.ws.workspace };
+      this.recentCloses.set(id, { ...receipt, senderId: recent.senderId });
+      if (this.recentCloses.size > 256) {
+        const oldest = this.recentCloses.keys().next().value;
+        if (oldest !== undefined) this.recentCloses.delete(oldest);
+      }
+      recent.report(receipt);
+    }
     return true;
   }
 
-  /**
-   * 「最近关闭」的列表 —— **直接扫目录**，不看 workspace.json。
-   *
-   * 列个表只需要标题和类型，它们就在 JSON 最前面几个字段里，
-   * 所以只读文件头部 4KB 去抠出来，不为了一张表把几百 KB 的对话整个读进来。
-   */
+  /** 档案回执属于发起关闭的窗口，也只对应同一次关闭。 */
+  recentCloseStatus(id: string, expected: RecentPanelClose, senderId: number | undefined): 'ready' | 'stale' | 'failed' {
+    const close = this.recentCloses.get(id);
+    if (!close || close.senderId !== senderId || close.workspace !== this.ws.workspace
+        || close.workspace !== expected?.workspace || close.ticket !== expected?.ticket || this.ws.panels[id]) return 'stale';
+    try {
+      return this.closedArchive.has(id) ? 'ready' : 'stale';
+    } catch {
+      return 'failed';
+    }
+  }
+
+  /** 暂存媒体只在仍可打开同一实例的本体存在时留在内存。 */
+  hasDraftArchive(id: string, createdAt: number): boolean {
+    const matches = (file: string, read: () => Panel | null) => {
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile()) {
+        this.draftArchives.delete(file);
+        return false;
+      }
+      // 恢复入口可能保留很长的对话。同一份归档只解码一次。
+      const stamp = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
+      const cached = this.draftArchives.get(file);
+      if (cached?.stamp === stamp) return cached.createdAt === createdAt;
+      const panel = read();
+      const archivedAt = panel?.id === id && !panel.privacy && Number.isFinite(panel.createdAt) ? panel.createdAt : null;
+      this.draftArchives.set(file, { stamp, createdAt: archivedAt });
+      return archivedAt === createdAt;
+    };
+    return matches(closedFile(id), () => this.closedArchive.read(id)) || matches(stowFile(id), () => {
+      const panel = readStowedPanel(id, true);
+      return panel && isComponentPanel(panel) ? panel : null;
+    });
+  }
+
   closedPanels(): ClosedRef[] {
-    /*
-     * 目录上的 mtime 当缓存钥匙：closed/ 里的文件是**归档**，写进去就不再改内容，
-     * 目录 mtime 只在增删/改名时变。所以"mtime 没变"就等于"这份清单一个字节都没变"，
-     * 可以直接把上一次的结果还回去 —— 省掉对 166 个文件逐个 statSync。
-     *
-     * 为什么值得缓存：这张清单每次开设置面板都要拉一遍（closed.list），
-     * 主进程侧实测 7~12 ms；它不掉链子，但那点时间正好叠在"卡片出场"那条关键路径上。
-     */
-    let dirKey = 0;
-    try {
-      dirKey = fs.statSync(closedDir()).mtimeMs;
-    } catch {
-      return [];
-    }
-    if (this.closedCache && this.closedCache.key === dirKey) return this.closedCache.list;
-
-    let files: string[] = [];
-    try {
-      files = fs.readdirSync(closedDir()).filter((f) => f.endsWith('.json'));
-    } catch {
-      return [];
-    }
-
-    const out: ClosedRef[] = [];
-    for (const f of files) {
-      const full = path.join(closedDir(), f);
-      let head = '';
-      try {
-        const fd = fs.openSync(full, 'r');
-        const buf = Buffer.alloc(4096);
-        const n = fs.readSync(fd, buf, 0, buf.length, 0);
-        fs.closeSync(fd);
-        head = buf.subarray(0, n).toString('utf8');
-      } catch {
-        continue;
-      }
-
-      const id = f.replace(/\.json$/, '');
-      let title = id;
-      let kind = 'chat';
-      const tm = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
-      if (tm) {
-        try {
-          title = JSON.parse(`"${tm[1]}"`);
-        } catch {
-          title = tm[1];
-        }
-      }
-      const km = /"kind"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
-      if (km) kind = km[1];
-
-      let closedAt = 0;
-      let bytes = 0;
-      try {
-        const st = fs.statSync(full);
-        closedAt = st.mtimeMs;
-        bytes = st.size;
-      } catch {
-        /* 读不到就排最后 */
-      }
-      out.push({ id, title, kind, closedAt, bytes, file: f });
-    }
-
-    const sorted = out.sort((a, b) => b.closedAt - a.closedAt);
-    this.closedCache = { key: dirKey, list: sorted };
-    return sorted;
+    return this.closedArchive.list().filter((entry) => !Object.hasOwn(this.ws.panels, entry.id));
   }
 
   /** 把收起来的面板放回来 —— 对话记录一并回来 */
-  reopenPanel(id: string): boolean {
-    let p: Panel | null = null;
-    try {
-      p = JSON.parse(readTextFile(closedFile(id))) as Panel;
-    } catch {
-      return false;
-    }
-    if (!Array.isArray(p.chat)) return false;
+  reopenPanel(id: string, placeInLayout = true): boolean {
+    if (Object.hasOwn(this.ws.panels, id)) return false;
+    const record = this.closedArchive.read(id);
+    if (!record) return false;
 
-    // 从 closed/ 里读出来的同样补全：那份可能躺了几个月，是老版本写的
-    const back: Panel = { ...completePanel(p), updatedAt: Date.now() };
+    const { closedPlacement, replacedInlineHash: _archiveOnly, keptForDraftMedia: _draftOnly, ...panel } = record;
+    const back: Panel = { ...completePanel(panel), id, updatedAt: Date.now() };
     delete back.closedAt;
     delete back.float;
+    delete back.hidden;
+    // 旧记录里可能还残留桌面坐标，实际关闭的标签回到原来的组。
+    if (typeof closedPlacement?.tabId === 'string' && closedPlacement.tabId) delete back.widget;
     /*
      * 它睡着的这段时间进程早没了，那一轮不可能还在跑 —— 跟开机（load 里那句）、
      * 从收纳区开回来（openStowed）用的是同一条判据。
@@ -2922,63 +2971,69 @@ class Store {
      */
     if (back.status === 'working') back.status = 'error';
 
+    this.recentCloses.delete(id);
     this.ws.panels[id] = back;
-    this.ws.layout = W.insertPanel(this.ws.layout, W.firstTabGroup(this.ws.layout).id, id);
-    this.dropClosedFile(id);
+    if (placeInLayout && !back.widget) this.ws = W.placeClosedPanel(this.ws, id, closedPlacement);
+    // 先提交活面板和位置。防抖保存完成前，关闭记录仍是重启时的恢复来源。
+    const unsubscribe = this.onDidPersist(() => {
+      unsubscribe();
+      if (Object.hasOwn(this.persistedPanels, id) && Object.hasOwn(this.ws.panels, id)) this.closedArchive.remove(id);
+    });
     this.save();
     return true;
   }
 
-  /** 彻底忘掉一条 */
-  forgetClosed(id: string) {
-    this.dropClosedFile(id);
-    // 记录真没了，这个面板只可能再也回不来 → 它私有的临时产物一起收掉。
-    // 还开着的就不动：删的是那条入口或那份记录，对话里仍留着指向那些文件的字。
-    if (!this.ws.panels[id]) dropPanelSpace(id);
-    this.save();
-  }
-
-  private dropClosedFile(id: string) {
+  /**
+   * 彻底忘掉一条 —— 归档 + 它散在外面的全部配套数据。
+   *
+   * 返回清掉了什么，给界面报一句实话（“删了 3 份”比“已删除”有用）。
+   */
+  forgetClosed(id: string): PurgeReport {
+    const report: PurgeReport = { removed: [], failed: [] };
+    // 设置窗口可能拿着过期的历史列表。已经放回来的面板仍在使用它的附件和插件状态。
+    if (this.ws.panels[id]) return report;
     try {
-      fs.unlinkSync(closedFile(id));
+      if (!this.closedArchive.has(id)) return report;
     } catch {
-      /* 文件本来就不在就算了 */
+      report.failed.push(closedFile(id));
+      return report;
     }
+
+    // 归档是界面里的重试入口。等其余文件都已清理，才移除最后这个入口。
+    dropPanelSpace(id, report);
+    purgePanelData(id, report);
+    if (!report.failed.length) {
+      this.closedArchive.remove(id, report);
+      if (!report.failed.length) this.recentCloses.delete(id);
+    }
+    return report;
   }
 
   /** 激活某个标签组里的面板 */
-  activate(panelId: string) {
-    // 后台的面板不在树里，findPanel 找不到它 —— 先说"请它出来"，再谈激活。
-    // "切到某个面板"在用户嘴里就是一句话：后台的也该切得过来。
-    if (this.ws.panels[panelId]?.hidden) {
-      this.showPanel(panelId);
-      return;
-    }
-    const at = W.findPanel(this.ws, panelId);
-    if (!at) return;
-    const bump = (root: any) => {
-      const tab = W.tabById(root, at.tab.id);
-      if (!tab) return root;
-      const walk = (n: any): any =>
-        isTabGroup(n) ? (n.id === tab.id ? { ...n, active: panelId } : n) : { ...n, children: [walk(n.children[0]), walk(n.children[1])] };
-      return walk(root);
-    };
-    if (at.where === 'main') this.set({ ...this.ws, layout: bump(this.ws.layout) });
-    else this.set({ ...this.ws, floating: this.ws.floating.map((w) => (w.id === at.windowId ? { ...w, root: bump(w.root) } : w)) });
+  activate(panelId: string): boolean {
+    if (this.ws.panels[panelId]?.hidden) return this.showPanel(panelId);
+    const next = W.activatePanel(this.ws, panelId);
+    if (next === this.ws) return false;
+    this.set(next);
+    return true;
   }
 
   // ---------------------------------------------------------------- 停靠
 
   /** 拖放的落点：中央并入标签组，四边自然分出新的停靠区 */
   dock(panelId: string, target: DockTarget, index?: number) {
-    this.ws = W.removeEverywhere(this.ws, panelId);
-    this.ws = W.dockPanel(this.ws, panelId, target, index);
-    this.ws.layout = W.pruneEmptyTabs(this.ws.layout);
-    this.ws.floating = this.ws.floating
-      // 浮窗只有一层标签：并进去之后拍平（见 flattenTabs）
-      .map((w) => ({ ...w, root: W.flattenTabs(W.pruneEmptyTabs(w.root)) }))
-      .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
+    const panel = this.ws.panels[panelId];
+    if (!panel) return false;
+    const without = W.removeEverywhere(this.ws, panelId);
+    const next = W.dockPanel(without, panelId, target, index);
+    if (next === without) return false;
+    this.ws = next;
+    if (panel.float || panel.hidden || panel.widget) {
+      this.ws.panels[panelId] = { ...withoutPlacement(panel), updatedAt: Date.now() };
+    }
+    this.cleanup();
     this.save();
+    return true;
   }
 
   /**
@@ -2988,64 +3043,39 @@ class Store {
    * 跨宿主时四边落点降级为"并入标签"（不做跨树搬整块），行为可预期。
    */
   dockTab(tabId: string, target: DockTarget, fromWindowId?: string) {
-    const fromRoot = fromWindowId
-      ? (this.ws.floating.find((w) => w.id === fromWindowId)?.root ?? null)
-      : this.ws.layout;
-    const moving = fromRoot ? W.tabById(fromRoot, tabId) : null;
-    if (!fromRoot || !moving) return;
+    const toWindowId = target.where === 'floating' ? target.windowId : undefined;
+    const rootOf = (winId?: string) => winId === undefined ? this.ws.layout : this.ws.floating.find((w) => w.id === winId)?.root;
+    const fromRoot = rootOf(fromWindowId);
+    const toRoot = rootOf(toWindowId);
+    const moving = fromRoot && W.tabById(fromRoot, tabId);
+    if (!fromRoot || !toRoot || !moving) return false;
 
-    const sameHost =
-      (target.where === 'main' && !fromWindowId) || (target.where === 'floating' && target.windowId === fromWindowId);
+    const sameHost = fromWindowId === toWindowId;
+    if (sameHost && tabId === target.tabId) return true;
+    const mode = sameHost ? target.mode : 'center';
+    const merge = mode === 'center' || mode === 'tabs';
+    if ((merge || !target.root) && !W.tabById(toRoot, target.tabId)) return false;
 
-    /*
-     * 搬自己到自己身上：整组原样搬进它自己那一组，数据上什么都没变，
-     * 但过程里每个面板都被重新插了一遍（active 于是变成最后那个）——
-     * 表现就是"只拖了一下标签栏空白，视角跳到最后一个标签页"。直接短路。
-     */
-    if (sameHost && target.tabId === tabId) return;
+    const source = W.closeTabGroup(fromRoot, tabId);
+    const base = sameHost ? source : toRoot;
+    let destination: DockNode;
+    if (merge) destination = W.mergeTabGroup(base, target.tabId, moving);
+    else if (target.root) destination = W.insertRootBeside(base, mode, moving);
+    else destination = W.insertNodeBeside(base, target.tabId, mode, moving);
 
-    // center / tabs 都是"并进一组标签"，跨宿主也成立；
-    // 只有四边切分在跨宿主时说不清该贴哪一边，降级成并入
-    const merging = target.mode === 'center' || target.mode === 'tabs';
-    if (!merging && !sameHost) {
-      this.dockTab(tabId, { ...target, mode: 'center' }, fromWindowId);
-      return;
-    }
-
-    const targetRoot = () =>
-      target.where === 'main' ? this.ws.layout : (this.ws.floating.find((w) => w.id === target.windowId)?.root ?? null);
-    const writeTarget = (next: DockNode) => {
-      if (target.where === 'main') this.ws = { ...this.ws, layout: next };
-      else
-        this.ws = {
-          ...this.ws,
-          floating: this.ws.floating.map((w) =>
-            w.id === target.windowId ? { ...w, root: W.flattenTabs(next) } : w,
-          ),
-        };
+    const updated = (root: DockNode, winId?: string) => {
+      if (winId === toWindowId) return destination;
+      if (winId === fromWindowId) return source;
+      return root;
     };
-    const writeSource = (next: DockNode) => {
-      if (!fromWindowId) this.ws = { ...this.ws, layout: next };
-      else this.ws = { ...this.ws, floating: this.ws.floating.map((w) => (w.id === fromWindowId ? { ...w, root: next } : w)) };
+    this.ws = {
+      ...this.ws,
+      layout: updated(this.ws.layout),
+      floating: this.ws.floating.map((win) => ({ ...win, root: updated(win.root, win.id) })),
     };
-
-    if (target.mode === 'center' || target.mode === 'tabs') {
-      let dst = targetRoot();
-      if (!dst) return;
-      for (const p of moving.panels) dst = W.insertPanel(dst, target.tabId, p);
-      const src = W.pruneEmptyTabs(W.closeTabGroup(fromRoot, tabId));
-      writeTarget(dst);
-      writeSource(src);
-    } else {
-      const without = W.removeNode(fromRoot, tabId);
-      if (!without || !W.tabById(without, target.tabId)) return; // 整棵树就这一组时挪了没意义
-      const dst = W.insertNodeBeside(without, target.tabId, target.mode, moving);
-      writeTarget(dst);
-      writeSource(dst);
-    }
-
     this.cleanup();
     this.save();
+    return true;
   }
 
   /** 把整个标签组分离成一个新浮窗（组里的面板一起走） */
@@ -3056,6 +3086,7 @@ class Store {
     size?: { width: number; height: number },
     /** 拖动途中撕下来时为 true：源窗口先留着，松手之后再收（和 detachPanel 同一个道理） */
     keepSource = false,
+    open?: (window: FloatingWindow) => boolean,
   ): FloatingWindow | null {
     const fromRoot = fromWindowId
       ? (this.ws.floating.find((w) => w.id === fromWindowId)?.root ?? null)
@@ -3079,6 +3110,7 @@ class Store {
       },
       root: tab,
     };
+    if (open && !open(win)) return null;
 
     if (!fromWindowId) this.ws = { ...this.ws, layout: W.pruneEmptyTabs(without) };
     else
@@ -3123,6 +3155,19 @@ class Store {
 
   // ---------------------------------------------------------------- 浮窗
 
+  /**
+   * **这一次被开到台面上的后台面板**（`hidden` 的那些）→ 记它被开进了哪一扇浮窗。
+   *
+   * 为什么要记一笔：后台面板本来不属于任何树（见 `hidePanel`），把它塞进浮窗就得当场
+   * 摘掉 `hidden`，否则 `cleanup` 那一支会照样把它当"不归布局管"跳过 —— 界面上就是一块
+   * 开出来了、里面什么都没有的白窗（「点了任务行 → 打开是空白」的真身）。
+   *
+   * 值存**窗口 id**，不是简单的"记过名"：这一笔只对那扇临时窗口有效。
+   * 用户要是把这块从浮窗里拖回布局 / 拖进别的窗口，那笔账自然落空（那扇窗 eventually 被
+   * reapEmptyWindows 收掉时这一格一起清），它就按普通面板过活，不会哪天又被莫名塞回后台。
+   */
+  private liftedFromHidden = new Map<string, string>();
+
   /** 把面板分出去：它自己成一棵新树（浮窗），所以往后还能往里放别的面板 */
   detachPanel(
     panelId: string,
@@ -3130,6 +3175,7 @@ class Store {
     size?: { width: number; height: number },
     /** 拖动途中撕下来时为 true：源窗口先留着，松手之后再收（见下面的 filter） */
     keepSource = false,
+    open?: (window: FloatingWindow) => boolean,
   ): FloatingWindow | null {
     const panel = this.ws.panels[panelId];
     if (!panel) return null;
@@ -3141,6 +3187,14 @@ class Store {
       ...(size ? { width: Math.max(320, Math.round(size.width)), height: Math.max(220, Math.round(size.height)) } : {}),
     };
     const win: FloatingWindow = { id: W.newId('win'), rect, root: W.makeTabGroup(W.newId('tabs'), [panelId]) };
+    // 原生窗口的构造失败时不摘标签，也不触发工作区保存。
+    if (open && !open(win)) return null;
+
+    // 新窗口接管后，面板只保留新树的位置。临时从后台打开的面板在关窗时归还后台。
+    if (panel.hidden || panel.float || panel.widget) {
+      this.ws.panels[panelId] = { ...withoutPlacement(panel), updatedAt: Date.now() };
+      if (panel.hidden) this.liftedFromHidden.set(panelId, win.id);
+    }
 
     this.ws = W.removeEverywhere(this.ws, panelId);
     this.ws.layout = W.pruneEmptyTabs(this.ws.layout);
@@ -3157,6 +3211,28 @@ class Store {
     return win;
   }
 
+  /** 只有撕出的窗口和源宿主都没发生后续布局操作时，才能恢复原来的停靠树。 */
+  rollbackTear(
+    windowId: string, detached: DockNode, sourceWindowId: string | undefined, before: DockNode, after: DockNode,
+    carriedNotes: ReadonlyMap<string, PanelFloat>,
+  ): boolean {
+    const provisional = this.ws.floating.find(window => window.id === windowId);
+    const source = sourceWindowId ? this.ws.floating.find(window => window.id === sourceWindowId)?.root : this.ws.layout;
+    if (!provisional || provisional.root !== detached || source !== after || provisional.parent) return false;
+    // 临时窗只带着本次搬来的原便签时才能撤回。其后增添、挪动或缩放的便签留在临时窗。
+    if (this.ws.floating.some(window => window.parent === windowId)
+      || Object.values(this.ws.panels).some(({ id, float }) => float?.host === windowId && carriedNotes.get(id) !== float)) return false;
+    this.ws = {
+      ...this.ws,
+      layout: sourceWindowId ? this.ws.layout : before,
+      floating: this.ws.floating.filter(window => window.id !== windowId)
+        .map(window => window.id === sourceWindowId ? { ...window, root: before } : window),
+    };
+    this.reconcileFloatingPlacements();
+    this.save();
+    return true;
+  }
+
   /** 归一化：浮窗整棵树并回主窗口（并成标签，不再凭空分出新的区） */
   attachWindow(windowId: string, targetTabId?: string, index?: number) {
     const win = this.ws.floating.find((w) => w.id === windowId);
@@ -3165,7 +3241,27 @@ class Store {
     let layout = this.ws.layout;
     const tabId = (targetTabId && W.tabById(layout, targetTabId)) ? targetTabId : W.firstTabGroup(layout).id;
     let insertIdx = index;
+    /*
+     * ==临时提到台面的后台面板，到这扇窗关掉时回后台==。
+     *
+     * 它们本来的身份是"在面板表里、不在任何树里"（见 hidePanel）。那一扇浮窗只是
+     * 借给用户看一眼，窗口一收就该还回原样 —— 否则点一次任务行，那块员工工位
+     * 就永久落进了主布局，每点一次多一格（见 liftedFromHidden）。
+     *
+     * 认的是**窗口 id**：这块面板要是早被拖回布局 / 拖进别的窗了，这一笔已经不作数，
+     * 它按普通面板过活（下面顺手把那笔清掉）。
+     */
     for (const id of ids) {
+      if (this.liftedFromHidden.get(id) === windowId) {
+        this.liftedFromHidden.delete(id);
+        this.ws = W.removeEverywhere(this.ws, id);
+        const p = this.ws.panels[id];
+        if (p) {
+          const { float: _f, ...rest } = p;
+          this.ws.panels[id] = { ...rest, hidden: true, updatedAt: Date.now() };
+        }
+        continue;
+      }
       layout = W.insertPanel(layout, tabId, id, insertIdx);
       if (insertIdx !== undefined) insertIdx++;
     }
@@ -3284,7 +3380,7 @@ class Store {
       .filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
     // 面板都改成了便签，依附的区域可能因为它们的离开而被剪掉 —— 得重新认一次家
     this.rehomeOrphans();
-    this.rehomeFloats();
+    this.reconcileFloatingPlacements();
     this.save();
   }
 
@@ -3360,19 +3456,23 @@ class Store {
    * 判据只看**树里还有没有面板**，不看窗口对象在不在 —— 真窗口的创建/销毁
    * 由 windows.ts 对着这份状态做增删，这里只管状态别留下空壳。
    */
-  reapEmptyWindows() {
+  reapEmptyWindows(windowId?: string) {
     // 这一拖已经落地了：拖动期间的"先别收"记号到此为止
-    this.keepEmpty = null;
-    if (this.keepTimer) {
-      clearTimeout(this.keepTimer);
-      this.keepTimer = null;
+    if (!windowId || windowId === this.keepEmpty) {
+      this.keepEmpty = null;
+      if (this.keepTimer) {
+        clearTimeout(this.keepTimer);
+        this.keepTimer = null;
+      }
     }
-    const rest = this.ws.floating.filter((w) => W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
+    const rest = this.ws.floating.filter((w) => (windowId && w.id !== windowId)
+      || W.tabGroupsOf(w.root).some((t) => t.panels.length > 0));
     if (rest.length === this.ws.floating.length) return;
     for (const w of this.ws.floating) {
       if (!rest.includes(w)) this.onReap?.(w.id);
     }
     this.ws = { ...this.ws, floating: rest };
+    this.reconcileFloatingPlacements();
     this.save();
   }
 
@@ -3385,207 +3485,197 @@ class Store {
   }
 
   save() {
+    this.writeToken++;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.flush(), 250);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.scheduleFlush();
+    }, 250);
   }
 
-  /**
-   * 立刻落盘，并把挂着的那个防抖 timer 一起取消掉。
-   *
-   * 退出之前、以及"重启自己"之前必须调一次：那条路是 taskkill /F（mac 上是 SIGTERM），
-   * 强杀不给任何退出钩子机会，挂着的 timer 直接随进程消失 —— 最后 250ms 里的改动
-   * （比如刚切的模型）就这么静默丢了，不报错、不提示，下次打开才发现回到旧值。
-   * 注意别用 save()：那是重新排 250ms，等于把数据又往后推了一格。
-   */
-  flushNow() {
+  /** 退出或重启前立即提交当前快照，正文降级到内联也算提交。 */
+  flushNow(): boolean {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.flushSync();
+    this.flushAgain = false;
+    return this.flushSync();
   }
 
-  /** 读一块面板的正文文件；文件不在（或读坏了）就返回 null，让调用方退回骨架里那份 */
+  onDidPersist(listener: () => void): () => void {
+    this.persistListeners.add(listener);
+    return () => { this.persistListeners.delete(listener); };
+  }
+
+  /** 按已提交的快照核对消息，拆分时只读取这个面板的正文。 */
+  hasPersistedMessage(panelId: string, turnId: string): boolean {
+    const snapshot = this.persistedPanels[panelId];
+    if (!snapshot || snapshot.privacy || this.panelPrivacy(panelId)) return false;
+    const chat = Array.isArray(snapshot.chat) ? snapshot.chat : this.loadBody(panelId)?.chat;
+    return chat?.some((message) => message?.id === turnId) ?? false;
+  }
+
   private loadBody(id: string): Panel | null {
     try {
       if (!fs.existsSync(bodyFile(id))) return null;
-      // 读回来的也补全 —— 老存档、别的机器搬过来的那份都可能缺键
       return completePanel(JSON.parse(readTextFile(bodyFile(id))) as Panel);
-    } catch (e) {
-      console.error('[面板] 正文读取失败，先用骨架里那份：', id, e);
+    } catch (error) {
+      console.error('[面板] 正文读取失败，先用骨架里那份：', id, error);
       return null;
     }
   }
 
-  /**
-   * 把一块面板的正文写出去 —— **内容没变就一个字节都不写**（拿 bodyCache 比一比）。
-   *
-   * 返回 false = 这次没写成，调用方**必须**放弃拆分、把正文留在主文件里：
-   * 宁可这次主文件大一点，也绝不能出现"主文件说正文在 panels/ 里、那边却没写成功"——
-   * 那种不一致就是静默丢对话。
-   */
-  private writeBody(id: string, p: Panel): boolean {
-    let text: string;
-    try {
-      text = JSON.stringify(p, null, 2);
-    } catch (e) {
-      console.error('[面板] 序列化失败：', id, e);
-      return false;
+  private rememberPersistedPanels(panels: Record<string, Partial<Panel>>): void {
+    this.persistedPanels = panels;
+    const hashes = new Map<string, string>();
+    for (const [id, panel] of Object.entries(panels)) {
+      // 旧档的 chat 数组可能与活动面板共享引用，在它被追加之前记录提交摘要。
+      if (Array.isArray(panel?.chat)) hashes.set(id, createHash('sha256').update(JSON.stringify(panel)).digest('hex'));
     }
-    if (this.bodyCache.get(id) === text) return true; // 没变，跳过 —— 省 IO 就靠这一行
+    this.persistedInlineHashes = hashes;
+  }
+
+  private archiveMetadata(id: string): Pick<StoredPanelArchive, 'replacedInlineHash'> {
+    const hash = this.persistedInlineHashes.get(id);
+    return hash ? { replacedInlineHash: hash } : {};
+  }
+
+  private wasArchived(id: string, skeleton: Panel): boolean {
+    const inlineHash = this.persistedInlineHashes.get(id);
+    const samePanel = (record: StoredPanelArchive | null) => record?.id === id && !record.privacy
+      && Number.isFinite(skeleton.createdAt) && record.createdAt === skeleton.createdAt
+      && (!inlineHash || record.replacedInlineHash === inlineHash);
     try {
-      fs.mkdirSync(bodyDir(), { recursive: true });
-      fs.writeFileSync(bodyFile(id), text, 'utf8');
-      this.bodyCache.set(id, text);
-      return true;
-    } catch (e) {
-      console.error('[面板] 正文写入失败：', id, e);
+      if (fs.lstatSync(bodyFile(id), { throwIfNoEntry: false })) return false;
+      if (samePanel(this.closedArchive.read(id))) return true;
+      const stowed = readStowedPanel(id);
+      return !!stowed && samePanel(stowed) && isComponentPanel(stowed);
+    } catch {
       return false;
     }
   }
 
-  /** 已经不在面板表里的，正文文件也收掉 —— 目录本身就是真相，别攒孤儿文件 */
-  private sweepBodies(alive: Record<string, unknown>) {
-    for (const id of [...this.bodyCache.keys()]) {
-      if (alive[id]) continue;
-      this.bodyCache.delete(id);
-      try {
-        fs.unlinkSync(bodyFile(id));
-      } catch {
-        /* 文件本来就不在就算了 */
-      }
+  private retireArchivedBody(id: string): void {
+    try {
+      fs.unlinkSync(bodyFile(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    this.bodyCache.delete(id);
+  }
+
+  private removeBody(id: string): void {
+    this.bodyCache.delete(id);
+    try { fs.unlinkSync(bodyFile(id)); } catch { /* 正文可能已不存在 */ }
+  }
+
+  private unchangedBody(id: string, text: string): boolean {
+    return this.bodyCache.get(id) === text && fs.existsSync(bodyFile(id));
+  }
+
+  private finishFlush(panels: Record<string, Partial<Panel>>): void {
+    this.recoveredWorkspace = false;
+    this.rememberPersistedPanels(panels);
+    for (const id of this.bodyCache.keys()) {
+      if (!panels[id]) this.removeBody(id);
+    }
+    this.syncCrafts();
+    for (const listener of this.persistListeners) {
+      try { listener(); } catch (error) { console.error('[工作区] 保存通知失败：', error); }
     }
   }
 
-  /**
-   * 真正落盘。**先写临时文件，再改名** —— 绝不直接往正式文件上覆盖。
-   *
-   * 为什么这件事是致命的：这个软件重启自己的方式是 `taskkill /F`（强杀，不打招呼）。
-   * 如果那一下正好落在 writeFileSync 的中间，文件就是半截的 ——
-   * 下次启动解析失败，整个工作区会变成三个空面板，而且**不会报任何错**，
-   * 数据没了都不知道为什么。
-   *
-   * 改名的原子性保证磁盘上永远是"上一份完整的"或"这一份完整的"，没有中间态：
-   *   1. 写 workspace.json.tmp
-   *   2. 旧文件改名成 .bak（rename 是移动，不是复制，不花时间）
-   *   3. tmp 改名成 workspace.json（原子）
-   */
-  /**
-   * 防抖那条路（每次改动排 250ms 后的那一次）—— **异步落盘**。
-   *
-   * 为什么必须异步：主进程只有一条事件循环。同步写盘 60~80 ms 期间，**所有** IPC
-   * 都堵在队列里 —— 打开设置面板那 7 条请求、界面上的任何一次点击，全都排在它后面。
-   * 磁盘一忙（杀毒/索引器插一脚），同一条路能从 75 ms 涨到 1200 ms
-   * （`.ensoul/lag.log` 里那些 BLOCKER 就是这么来的）。
-   *
-   * 退出与重启**不走这里**：那条路要保证"函数返回时磁盘上已经有了"，
-   * 所以 flushNow() 仍用同步版（见 flushSync）。两条路用不同的临时文件，
-   * 同名 rename 是原子的，谁赢都是完整 JSON。
-   */
-  private flush(): void {
-    void this.flushAsync();
+  private flushing = false;
+  private flushAgain = false;
+
+  /** 同时只跑一趟异步保存，变更积到下一趟。 */
+  private scheduleFlush(): void {
+    if (this.flushing) {
+      this.flushAgain = true;
+      return;
+    }
+    this.flushing = true;
+    void this.flushAsync().finally(() => {
+      this.flushing = false;
+      if (!this.flushAgain) return;
+      this.flushAgain = false;
+      this.scheduleFlush();
+    });
   }
 
   private async flushAsync(): Promise<void> {
-    const my = ++this.writeToken;
-    // 每次落盘用**自己的**临时名：两次异步保存重叠时各写各的，不会互相写花
-    const tmp = `${FILE()}.tmp-async-${my}`;
+    const token = ++this.writeToken;
+    const canCommit = () => token === this.writeToken;
+    const panels: Record<string, Partial<Panel>> = {};
     try {
-      const skel: Record<string, Partial<Panel>> = {};
-      const dirty: Array<[string, string]> = [];
-      let allOk = true;
-      for (const [id, p] of Object.entries(this.ws.panels) as [string, Panel][]) {
-        try {
-          const text = JSON.stringify(p, null, 2);
-          // 内容没变就一个字节都不写 —— 省 IO 的关键（和同步版同一套判据）
-          if (this.bodyCache.get(id) !== text) dirty.push([id, text]);
-        } catch (e) {
-          console.error('[面板] 序列化失败：', id, e);
-          allOk = false;
+      for (const [id, panel] of Object.entries(this.ws.panels)) {
+        if (!canCommit()) return;
+        if (panel.privacy) {
+          this.removeBody(id);
+          panels[id] = privatePanelRecord(id);
+          continue;
         }
-        skel[id] = toSkeleton(p);
-      }
-      if (allOk) this.sweepBodies(skel);
-
-      const out = allOk ? { ...this.ws, panels: skel } : this.ws;
-      const json = JSON.stringify(out, null, 2);
-
-      if (dirty.length) {
-        await fs.promises.mkdir(bodyDir(), { recursive: true });
-        for (const [id, text] of dirty) {
-          await fs.promises.writeFile(bodyFile(id), text, 'utf8');
+        panels[id] = toSkeleton(panel);
+        const text = JSON.stringify(panel, null, 2);
+        // 每块序列化之间让出事件循环，文件内容也在后台写进临时文件。
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!canCommit()) return;
+        if (this.unchangedBody(id, text)) continue;
+        try {
+          const saved = await writeFileAtomic(bodyFile(id), text, { canCommit });
+          if (!saved || !canCommit()) return;
           this.bodyCache.set(id, text);
+        } catch (error) {
+          if (!canCommit()) return;
+          console.error('[面板] 正文写入失败，本次内联保存：', id, error);
+          panels[id] = JSON.parse(text) as Panel;
         }
       }
-      await fs.promises.writeFile(tmp, json, 'utf8');
-      // 已经有更晚的一次落盘跑过了 —— 它那份更新，这里别再改名把新的盖回旧的
-      if (my !== this.writeToken) {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-          /* 清不掉就算了，下次启动的清扫会收掉 */
-        }
-        return;
-      }
-      if (fs.existsSync(FILE())) await fs.promises.rename(FILE(), BAK());
-      await fs.promises.rename(tmp, FILE());
-    } catch (e) {
-      console.error('[工作区] 保存失败：', e);
+
+      if (!canCommit()) return;
+      const saved = await writeFileAtomic(workspaceFile(), JSON.stringify({ ...this.ws, panels }, null, 2), {
+        backup: this.recoveredWorkspace ? undefined : workspaceBackupFile(),
+        canCommit,
+      });
+      if (saved && canCommit()) this.finishFlush(panels);
+    } catch (error) {
+      console.error('[工作区] 保存失败：', error);
     }
-    this.syncCrafts();
   }
 
-  /** 同步落盘 —— 只给"退出/重启前必须已经写进去"那条路用（见 flushNow） */
-  private flushSync() {
-    const my = ++this.writeToken;
-    const tmp = `${FILE()}.tmp`;
+  private flushSync(): boolean {
+    this.writeToken++;
+    const panels: Record<string, Partial<Panel>> = {};
     try {
-      // 第一步：把每块面板的正文各自写进 panels/<id>.json —— **只写改动过的那几个**。
-      // 第二步：主文件只写骨架（toSkeleton 削掉了对话和压缩存档）。
-      const skel: Record<string, Partial<Panel>> = {};
-      let allOk = true;
-      for (const [id, p] of Object.entries(this.ws.panels) as [string, Panel][]) {
-        if (!this.writeBody(id, p)) allOk = false;
-        skel[id] = toSkeleton(p);
-      }
-      if (allOk) this.sweepBodies(skel);
-
-      // 有一块正文没写成 → 这次整体不拆，照旧把完整对象写进主文件（下次保存再试）
-      const out = allOk ? { ...this.ws, panels: skel } : this.ws;
-      fs.writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf8');
-
-      // 先把内容刷到磁盘再改名。否则可能出现"文件名已经换了、内容还在系统缓存里"，
-      // 断电时就是一个改了名却空着的文件。
-      try {
-        const fd = fs.openSync(tmp, 'r+');
-        fs.fsyncSync(fd);
-        fs.closeSync(fd);
-      } catch {
-        /* 刷不动就算了，至少还有改名这一层保护 */
-      }
-
-      // Windows 上杀毒/索引器/同步盘会短暂占住 workspace.json，rename 抛 EPERM ——
-      // 这一下失败 = "我明明选了工作区，重启就没了"，而且只在控制台留一行，界面毫无反应。
-      // 改名是纯元数据操作，歇一下再试通常就成了；重试也不行才落到最后那行报错。
-      const rename = (from: string, to: string) => {
-        for (let i = 0; ; i++) {
-          try {
-            fs.renameSync(from, to);
-            return;
-          } catch (e) {
-            if (i >= 4) throw e;
-            const till = Date.now() + 40;
-            while (Date.now() < till); // 只在失败路径上等，成功的保存一次都不多花
-          }
+      for (const [id, panel] of Object.entries(this.ws.panels)) {
+        if (panel.privacy) {
+          this.removeBody(id);
+          panels[id] = privatePanelRecord(id);
+          continue;
         }
-      };
-      if (fs.existsSync(FILE())) rename(FILE(), BAK());
-      rename(tmp, FILE());
-    } catch (e) {
-      console.error('[工作区] 保存失败：', e);
+        panels[id] = toSkeleton(panel);
+        const text = JSON.stringify(panel, null, 2);
+        if (this.unchangedBody(id, text)) continue;
+        try {
+          writeFileAtomicSync(bodyFile(id), text);
+          this.bodyCache.set(id, text);
+        } catch (error) {
+          console.error('[面板] 正文写入失败，本次内联保存：', id, error);
+          panels[id] = JSON.parse(text) as Panel;
+        }
+      }
+
+      writeFileAtomicSync(workspaceFile(), JSON.stringify({ ...this.ws, panels }, null, 2), {
+        backup: this.recoveredWorkspace ? undefined : workspaceBackupFile(),
+        flush: true,
+      });
+    } catch (error) {
+      console.error('[工作区] 保存失败：', error);
+      return false;
     }
-    // 主状态存下来之后，顺手把开着的组件的做法同步进那份可分发文件
-    this.syncCrafts();
+    this.finishFlush(panels);
+    return true;
   }
 }
 

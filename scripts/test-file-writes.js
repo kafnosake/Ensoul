@@ -27,6 +27,11 @@ function fixture() {
   const logs = [];
   const api = {
     workspace: root, dataPath: rel => runtimePath(rel, root), param: () => undefined, log: (...args) => logs.push(args.join(' ')),
+    // file-backup 靠它把每次写入记到发起它的面板头上（rollback_recent 只撤本面板的）
+    currentWrite: () => {
+      const me = fileWrites.current();
+      return me ? { toolCallId: me.id, toolName: me.name, panelId: me.panelId } : null;
+    },
     onFileWrite: (fn) => hooks.fileWrite.push(fn), onAfterTool: (fn) => hooks.afterTool.push(fn),
     onBeforeTool: (fn) => hooks.beforeTool.push(fn), onBeforeWrite: (fn) => hooks.beforeWrite.push(fn),
     addTool: (spec, handler) => hooks.tools.push({ spec, handler }),
@@ -64,15 +69,16 @@ test('同文件竞争在验收结束前拒绝，编辑器与确认入口也不�
   const gate = new Promise((resolve) => { release = resolve; });
   f.hooks.afterTool.unshift(async (done) => { if (done.name === 'write_file' && done.ctx.panelId === 'A') { arrived(); await gate; } });
   f.configure();
-  const first = write('A', '{bad'); await ready;
+  const first = write('A', '{"a":3}'); await ready;
   try {
     assert.equal(JSON.parse(await write('B', '{"b":2}')).code, 'FILE_CONFLICT');
     assert.equal(JSON.parse(await runToolConfirmed('write_file', { path: 'a.json', content: '{}' }, ctx('B'))).code, 'FILE_CONFLICT');
     assert.throws(() => writeText('a.json', '编辑器保存'), /其他调用/);
     assert.equal(f.records('open').length, 1);
   } finally { release(); }
-  assert.match(await first, /已撤回本次写入/);
-  assert.equal(f.read('a.json'), '{"a":1}');
+  assert.match(await first, /已写入/);
+  assert.equal(f.read('a.json'), '{"a":3}');
+  await read('B');
   assert.match(await write('B', '{"b":2}'), /已写入/);
   assert.equal(f.read('a.json'), '{"b":2}');
 });
@@ -101,7 +107,7 @@ test('每次调用有不同编号，记录跟随实际写入而不是工具参�
 test('留底后、提交前的外部更新不会被覆盖，也不会被回滚', async () => {
   const f = fixture(); f.put('a.json', '{"a":1}');
   f.hooks.fileWrite.push(() => f.put('a.json', '{"external":1}')); f.configure();
-  const out = await write('A', '{bad');
+  const out = await write('A', '{"a":2}');
   assert.match(out, /FILE_CONFLICT/); assert.equal(f.read('a.json'), '{"external":1}');
   assert.equal(f.records('conflicts').length, 1); assert.equal(f.records('open').length, 0);
 });
@@ -109,9 +115,10 @@ test('留底后、提交前的外部更新不会被覆盖，也不会被回滚',
 test('写后验收前发生后续修改，保留当前文件和独立冲突记录', async () => {
   const f = fixture(); f.put('a.json', '{"a":1}');
   f.hooks.afterTool.unshift((done) => { if (done.name === 'write_file') f.put('a.json', '{"other":2}'); });
-  f.configure(); const out = await write('A', '{bad');
+  const text = '{"a":2}';
+  f.configure(); const out = await write('A', text);
   assert.match(out, /保留现场/); assert.equal(f.read('a.json'), '{"other":2}');
-  const rec = f.records('conflicts')[0]; assert.equal(rec.before, '{"a":1}'); assert.equal(rec.afterHash, hash('{bad'));
+  const rec = f.records('conflicts')[0]; assert.equal(rec.before, '{"a":1}'); assert.equal(rec.afterHash, hash(text));
 });
 
 test('拦截、写入失败和未匹配 edit 均释放租约，不留下假事务', async () => {
@@ -126,9 +133,10 @@ test('拦截、写入失败和未匹配 edit 均释放租约，不留下假事�
   assert.match(await write('B', '{"b":2}'), /已写入/);
 });
 
-test('新建坏文件可以撤回，原本不合法的 JSON 方言不会误撤', async () => {
-  const f = fixture(); assert.match(await write('A', '{bad'), /已撤回本次写入/);
+test('新建坏文件在提交前被拒绝，原有 JSON 方言仍可编辑', async () => {
+  const f = fixture(); assert.match(await write('A', '{bad'), /WRITE_REJECTED/);
   assert.equal(fs.existsSync(path.join(f.root, 'a.json')), false);
+  assert.equal(f.records('open').length, 0);
   f.put('a.json', '// jsonc\n{}'); await read('A'); await write('A', '// 保留方言\n{}');
   assert.equal(f.read('a.json'), '// 保留方言\n{}');
 });
@@ -170,7 +178,13 @@ test('真实备份工具通过统一写入路径，批量回滚失败保留对�
   const journal = runtimePath('.ensoul/backups/_journal.json', f.root);
   const before = JSON.parse(fs.readFileSync(journal)); assert.equal(before.length, 1);
   const out = await runTool('rollback_recent', { steps: 1 }, ctx('A'));
-  assert.match(out, /未恢复 1 项/); assert.equal(JSON.parse(fs.readFileSync(journal)).length, 1); assert.equal(f.read('a.json'), '{"a":2}');
+  // 默认只撤本面板自己的写入：流水里那条是 B 的，A 撤不到，也不该撤
+  assert.match(out, /本面板没有可撤销的写入记录/);
+  assert.equal(JSON.parse(fs.readFileSync(journal)).length, 1); assert.equal(f.read('a.json'), '{"a":2}');
+  // 回滚失败要保留流水：B 写完又被外部改过，B 的基线已经过期 —— 回滚必须拒绝，不能盖掉别人的改动
+  f.put('a.json', '{"a":3}');
+  const failed = await runTool('rollback_recent', { steps: 1 }, ctx('B'));
+  assert.match(failed, /未恢复 1 项/); assert.equal(JSON.parse(fs.readFileSync(journal)).length, 1); assert.equal(f.read('a.json'), '{"a":3}');
   await read('A'); assert.match(await runTool('restore_backup', { path: 'a.json' }, ctx('A')), /回滚到/);
   assert.equal(f.read('a.json'), '{"a":1}');
 });

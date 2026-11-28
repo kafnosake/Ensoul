@@ -1,0 +1,29 @@
+.dui { width:100%; height:100%; min-width:0; min-height:0; overflow:hidden; color:var(--text); background:transparent; container-type:size; font:inherit; }
+.dui :where(button,textarea) { font:inherit; color:inherit; -webkit-app-region:no-drag; }
+.dui :where(button) { min-width:0; min-height:0; padding:0; background:transparent; border:0; border-radius:4px; cursor:pointer; }
+.dui :where(button:hover) { background:var(--card-2); }
+.dui-calendar { height:100%; display:grid; grid-template-rows:minmax(14px,0.8fr) minmax(8px,0.45fr) minmax(0,6fr); gap:clamp(1px,1cqb,6px); overflow:hidden; }
+.dui-calendar > header { display:grid; grid-template-columns:1fr 5fr 1fr; min-height:0; font-size:clamp(8px,5cqi,15px); }
+.dui-month { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dui-weekdays,.dui-days { display:grid; grid-template-columns:repeat(var(--dui-columns),minmax(0,1fr)); min-height:0; gap:clamp(1px,1cqi,5px); }
+.dui-days { grid-template-rows:repeat(6,minmax(0,1fr)); font-size:clamp(6px,min(5cqi,9cqb),15px); }
+.dui-weekdays,.dui-week { color:var(--dim); font-size:clamp(5px,3.8cqi,11px); }
+.dui-weekdays > span,.dui-week { display:grid; place-items:center; }
+.dui-days > button { line-height:1; border-radius:4px; }
+.dui-days > .is-other { opacity:0.4; }
+.dui-days > .is-today { color:var(--accent); font-weight:600; }
+.dui-days > [aria-pressed="true"] { box-shadow:inset 0 0 0 1px var(--accent); background:var(--card); }
+.dui-clock { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; }
+.dui-clock time { font-size:clamp(16px,min(18cqi,40cqb),64px); font-variant-numeric:tabular-nums; line-height:1.1; }
+.dui-label { color:var(--dim); font-size:clamp(8px,4cqi,13px); }
+.dui-text { white-space:pre-wrap; overflow:auto; height:100%; font-size:clamp(9px,4.5cqi,16px); }
+.dui-note { height:100%; display:flex; flex-direction:column; min-height:0; gap:6px; }
+.dui-note textarea { flex:1; min-height:0; width:100%; box-sizing:border-box; resize:none; border:0; outline:none; background:transparent; }
+.dui-column { height:100%; display:flex; flex-direction:column; gap:8px; }
+.dui-column > * { flex:1; min-height:0; }
+/* 便签冲突条 / 已失位的草稿条：都在原地、不弹窗、不抢焦点（见 panel.tsx 的 Note 与 OrphanDraft） */
+.dui-note-issue { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:4px 0; color:var(--accent); }
+.dui-note-issue > button,.dui-drafts-actions > button { padding:2px 6px; border:0; border-radius:4px; background:var(--card-2); cursor:pointer; font:inherit; font-size:clamp(8px,4cqi,13px); }
+.dui-drafts { max-height:45%; display:flex; flex-direction:column; min-height:0; gap:4px; border-top:1px solid var(--card-2); padding-top:4px; }
+.dui-drafts > textarea { flex:1; min-height:24px; width:100%; box-sizing:border-box; resize:none; border:0; border-radius:4px; outline:none; background:var(--card-2); }
+.dui-drafts-actions { display:flex; gap:6px; }

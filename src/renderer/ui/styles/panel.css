@@ -10,8 +10,14 @@
   min-width: 0;
   min-height: 0;
   background: var(--panel);
-  /* 定位参照：看图那一层是 absolute inset:0，就铺在这块面板上（见 ui/ImageView）。
-     面板不 relative 的话，那层会一路找到别的祖先上去 —— 又变成盖满窗口。 */
+  /* 定位参照：插件面板里那些铺满整块的浮层（含 note 气泡、灯箱）靠它。
+     面板不 relative 的话，那种 absolute inset:0 会一路找到别的祖先上去 —— 变成盖满窗口。
+
+     ==这里刻意不加 isolation: isolate==：
+     面板里的弹层（划词小条、引用卡片、消息标记…）是 position: fixed 的，
+     有几个会**伸到面板边界之外**（贴着右边缘选词时那一小条就伸出去了）。
+     给面板自成层叠上下文的话，它们会被后来的兄弟面板盖住 ——
+     看得见的问题没修好，又添一批看不见的。 */
   position: relative;
 }
 
@@ -172,4 +178,263 @@
   font-size: 10px;
   color: var(--accent);
   line-height: 1;
+}
+
+/*
+ * 「正在保存…」和未保存那个圆点**不同时出现**：圆点是"有草稿没落盘"，
+ * 这一句是"这一份正在落盘"。两件事同时亮着，用户没法判断到底存没存上。
+ */
+.editor-saving {
+  font-size: 11px;
+  color: var(--faint);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- 保存冲突 / 错误 */
+
+/*
+ * 冲突条与错误条必须**长得不一样**：冲突是"你来定"（有按钮），错误是"环境不给写"
+ * （只有原因）。两条都摆在路径那一行下面，不弹窗、不抢焦点 —— 草稿还在编辑区里。
+ */
+.editor-note,
+.editor-conflict {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--r-sm, 8px);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.editor-note {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 34%, transparent);
+  color: var(--danger);
+}
+
+.editor-conflict {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  color: var(--warn);
+  flex-wrap: wrap;
+}
+
+.editor-note > span,
+.editor-conflict-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.editor-note > button {
+  background: transparent;
+  border-color: transparent;
+  color: inherit;
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+/*
+ * 失败那条里的两颗动作（重试 / 另存副本）：**只认回执的三态**下，失败必须给出下一步，
+ * 不然草稿留着、人却不知道该干什么。它们跟冲突条那三颗按钮长得像，但颜色跟错误条走。
+ */
+.editor-note-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.editor-note-actions button {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, transparent);
+  background: var(--card);
+  color: var(--text);
+  border-radius: 7px;
+}
+
+.editor-note-actions button:hover {
+  border-color: var(--danger);
+}
+
+.editor-note-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.editor-conflict-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.editor-conflict-actions button {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  background: var(--card);
+  color: var(--text);
+  border-radius: 7px;
+}
+
+.editor-conflict-actions button:hover {
+  border-color: var(--warn);
+}
+
+.editor-conflict-actions button.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 48%, transparent);
+  color: var(--danger);
+}
+
+/* ---------------------------------------------------------------- 对比后合并 */
+
+.editor-merge {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm, 8px);
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.editor-merge-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.editor-merge-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+}
+
+.editor-merge-actions button {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+.editor-merge-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 0;
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.editor-merge-same {
+  padding: 2px 12px;
+  color: var(--faint);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.editor-merge-more {
+  padding: 3px 12px;
+  color: var(--faint);
+  font-style: italic;
+}
+
+.editor-merge-hunk {
+  margin: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--card);
+}
+
+.editor-merge-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+}
+
+.editor-merge-pick button {
+  padding: 2px 9px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.editor-merge-pick button.is-on {
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.editor-merge-which {
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.editor-merge-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  background: var(--line-soft);
+}
+
+.editor-merge-side {
+  min-width: 0;
+  background: var(--panel-2);
+  padding: 4px 8px;
+  color: var(--text-2);
+}
+
+.editor-merge-lines {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.editor-merge-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
+  color: var(--dim);
+  font: 10.5px var(--font-ui);
+}
+
+.editor-merge-pager button {
+  min-width: 24px;
+  min-height: 22px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-size: 14px;
+}
+
+.editor-merge-pager button:disabled {
+  opacity: 0.45;
+}
+
+.editor-merge-label {
+  display: block;
+  margin-bottom: 2px;
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  color: var(--faint);
 }

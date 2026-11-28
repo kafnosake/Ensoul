@@ -56,8 +56,12 @@ async function prepareBrandedRuntime() {
     : path.join(path.dirname(target.exe), 'resources', 'app');
   fs.writeFileSync(path.join(stage, 'index.js'), brandedEntrySource(applicationDirectory));
   console.log('[应用身份] 准备 ensoul 应用壳与系统图标（首次生成，随后复用）…');
-  process.env.ELECTRON_GET_USE_PROXY ||= '1';
-  process.env.GLOBAL_AGENT_HTTP_PROXY ||= process.env.HTTPS_PROXY || process.env.HTTP_PROXY || 'http://127.0.0.1:7897';
+  const { env } = process;
+  const proxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy;
+  if (proxy || env.GLOBAL_AGENT_HTTP_PROXY || env.GLOBAL_AGENT_HTTPS_PROXY) {
+    env.ELECTRON_GET_USE_PROXY ||= '1';
+    if (proxy) env.GLOBAL_AGENT_HTTP_PROXY ||= proxy;
+  }
   try {
     await packager({
       dir: stage, name: 'ensoul', executableName: 'ensoul',

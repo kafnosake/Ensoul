@@ -1,0 +1,161 @@
+/* marker.css —— 界面元素标记层（见 ui/MarkerLayer.tsx）
+   层次：候选框（软件自动框出来的）→ 已选中的框和序号 → 顶部那一行提示。
+   全部 position:fixed + 屏幕单位：覆盖层与 getBoundingClientRect 同一套坐标，
+   不需要 zoom-space 换算（判据见 ui/zoom-space.ts）。 */
+
+/*
+ * ── 三层，分工写在样式里（Snipaste 那套） ──────────────────────────────
+ *
+ *   第 0 层  底下的真实界面      正常可点、可滚 —— 从来不归这一层管
+ *   第 1 层  选框/遮罩           pointer-events:none，纯画给人看
+ *   第 2 层  框 + 提示条           **pointer-events:auto，永远最上层**
+ *
+ * 第 2 层就是"让你能接着做下一步"的那一层：框一画出来就必须能点，
+ * 否则框完等于白框。所以它不吃 Alt、不看状态，永远接指针。
+ * 而整层铺满视口的那个根**必须 none**，不然它把第 0 层整个盖住 ——
+ * 那就是"进了标记模式，软件点不动"。
+ */
+
+.ensoul-mark-root {
+  position: fixed;
+  inset: 0;
+  z-index: 999998; /* 压过面板与抽屉，但让设置弹层(999999)留在上面 */
+  /* 整层铺满视口 → 必须穿透；框和提示条各自把 auto 要回来 */
+  pointer-events: none;
+}
+
+/* 第 1 层：拖拽中的选框，只画，不吃指针 */
+.ensoul-mark-band {
+  position: fixed;
+  border: 1px dashed var(--accent);
+  background: rgba(var(--accent-rgb), 0.08);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+/*
+ * 第 2 层：候选框 —— "软件自动打给你看的框"，也是**唯一该接指针的那一层**。
+ *
+ * 永远 auto：不按 Alt 也接。框完松手就能点，不需要再按任何键 ——
+ * 它本来就是"让你继续下一步"的入口，藏起来就等于让你没下一步。
+ *
+ * 代价只有一个：框底下的东西这一下点不到（框的矩形 = 元素的矩形）。
+ * 这是**对的**——标记模式下点一个框，本意就是"指它"，不该顺手把它按下去。
+ * 想正常用界面就 Esc 退出，第 0 层一直都在。
+ */
+.ensoul-mark-box {
+  position: fixed;
+  border: 1px solid rgba(var(--accent-rgb), 0.55);
+  border-radius: 3px;
+  background: rgba(var(--accent-rgb), 0.06);
+  cursor: pointer;
+  pointer-events: auto;
+  transition:
+    border-color 0.12s ease,
+    background 0.12s ease;
+}
+
+/* 按着 Alt 只是换个光标：确实要重新框一片了 */
+.ensoul-mark-root.is-alt {
+  cursor: crosshair;
+}
+
+.ensoul-mark-box:hover {
+  border-color: var(--accent-hi);
+  background: rgba(var(--accent-rgb), 0.16);
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.25);
+}
+
+/* 已经编上号的：实线 + 更亮，跟"待选"一眼分得开 */
+.ensoul-mark-box.is-picked {
+  border: 1.5px solid var(--accent);
+  background: rgba(var(--accent-rgb), 0.1);
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.3);
+}
+
+/* 序号角标：贴左上角，压住框线也看得清 */
+.ensoul-mark-num {
+  position: absolute;
+  top: -9px;
+  left: -9px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+/*
+ * 操作条 —— 位置由 JS 算（贴选区右下角，见 MarkerLayer 的 hudStyle），这里只管长相。
+ *
+ * **必须 no-drag**：主窗口顶上 46px 是 `.titlebar` 的 `-webkit-app-region: drag`，
+ * 那是系统级拖拽区 —— 落在里面的元素，鼠标事件被系统直接吃掉，DOM 收不到，
+ * 按钮就"怎么点都没反应"。操作条虽然已经跟着选区走、平时不在那儿，
+ * 但选区可以贴着顶边，所以这里显式把它划成非拖拽区。
+ */
+.ensoul-mark-hud {
+  position: fixed;
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--pop-a);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow);
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: default;
+  /* 提示条要能点（按钮在里面），所以从 none 的祖先那里把指针要回来 */
+  pointer-events: auto;
+}
+
+.ensoul-mark-hint {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ensoul-mark-count {
+  flex: none;
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.ensoul-mark-btn {
+  flex: none;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ensoul-mark-btn:hover {
+  border-color: var(--line-hi);
+  color: var(--text);
+}
+
+.ensoul-mark-btn.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.ensoul-mark-btn.is-primary:hover {
+  background: var(--accent-hi);
+}

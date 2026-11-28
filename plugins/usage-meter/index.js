@@ -27,6 +27,12 @@ function add(acc, s) {
   acc.hit += h;
   acc.miss += s.cacheMiss ?? Math.max(0, (s.tokensIn ?? 0) - h);
   if (s.cacheHit != null) acc.cached += 1;
+  /*
+   * 前缀断点（见 src/main/prefix-guard.ts）：断一次 = 从断点往后的整段历史按全价重读。
+   * 它比命中率更硬 —— 命中率会被"这一轮本来就很短"稀释，次数不会。稳态应当为 0。
+   */
+  acc.breaks += s.prefixBreaks ?? 0;
+  acc.brokenTok += s.brokenTokens ?? 0;
 
   if (s.cost) {
     acc.billed += 1;
@@ -50,6 +56,8 @@ function sum(panel) {
     rounds: 0,
     billed: 0,
     cached: 0,
+    breaks: 0,
+    brokenTok: 0,
     price: null,
     /** 里面有没有"正在跑、还没跑完"的那一轮 */
     live: false,
@@ -88,6 +96,11 @@ module.exports = {
 
         const bits = [fmt(acc.inTok + acc.outTok)];
         if (acc.cached) bits.push(t('命中 {p}%', { p: Math.round((acc.hit / Math.max(1, acc.inTok)) * 100) }));
+        /*
+         * 断过前缀就**摆出来**，不是只写进日志：这个故障以前的表现只是"这一轮怎么贵了"，
+         * 除非有人去翻 jsonl 否则永远发现不了。摆在状态条上，改坏当场就看得见。
+         */
+        if (acc.breaks) bits.push(t('断前缀 {n} 次', { n: acc.breaks }));
         const sym = t('命中') !== '命中' ? '$' : '¥';
         if (acc.billed) bits.push(`${sym}${(acc.cHit + acc.cMiss + acc.cOut).toFixed(3)}`);
         // 还没跑完就标出来：数字是"到现在为止"，后面还会涨
@@ -119,6 +132,10 @@ module.exports = {
           }
         } else {
           lines.push(t('还没有可计费的轮次（旧记录里没记过账）'));
+        }
+        if (acc.breaks) {
+          lines.push(t('断前缀      {n} 次 · 白读 {t} token', { n: acc.breaks, t: fmt(acc.brokenTok) }));
+          lines.push(t('（断一次 = 从断点往后的整段历史按全价重读一次；明细在 cache-audit.jsonl）'));
         }
 
         const legacy = acc.rounds - acc.cached;

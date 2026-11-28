@@ -8,6 +8,9 @@
  * 多个对话面板共用 document 级注册表，所以这里按面板分份额维护、合并刷新。
  */
 
+import { findTextRange } from './find-text-range';
+import { revealTextMatch } from '../../ui/find-highlight';
+
 const shares = new Map<string, Range[]>();
 
 /** root 文本里到 (node, offset) 为止的纯文本字符数；找不到返回 -1 */
@@ -168,4 +171,11 @@ export function paintHighlights(
 export function clearHighlights(key: string) {
   shares.delete(key);
   flush();
+}
+
+/** 在长回复中把命中的那一行带入视口，代码块还有自己的滚动区域。 */
+export function revealFindResult(viewport: HTMLElement, message: HTMLElement, query: string, scale: number) {
+  const body = message.querySelector<HTMLElement>('.msg-body');
+  const range = body && findTextRange(body, query);
+  return revealTextMatch(viewport, range, scale, message);
 }

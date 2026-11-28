@@ -14,12 +14,12 @@ const ids = pages => Array.from(pages, page => page.id);
 
 test('插件分区可以紧接其他插件分区，且不受登记顺序影响', () => {
   const pages = [
-    { id: 'plugin:semantic-search:semantic-search', after: 'plugin:mcp:mcp-servers' },
-    { id: 'plugin:computer-control:settings' },
-    { id: 'plugin:mcp:mcp-servers' },
+    { id: 'plugin:fixture:advanced', after: 'plugin:fixture:general' },
+    { id: 'plugin:other:settings' },
+    { id: 'plugin:fixture:general' },
   ];
   assert.deepEqual(ids(placeSettingsSections([], pages)), [
-    'plugin:computer-control:settings', 'plugin:mcp:mcp-servers', 'plugin:semantic-search:semantic-search',
+    'plugin:other:settings', 'plugin:fixture:general', 'plugin:fixture:advanced',
   ]);
 });
 
@@ -30,7 +30,20 @@ test('内置锚点、同一锚点的兄弟分区和后续分区保留稳定顺�
   assert.deepEqual(ids(base), ['look', 'model', 'plugins']);
 });
 
-test('MCP未启用时语义搜索分区仍可见，未知与循环锚点不会丢页', () => {
+test('锚点不存在或形成循环时，插件分区仍然可见', () => {
   const sections = [{ id: 'search', after: 'missing' }, { id: 'a', after: 'b' }, { id: 'b', after: 'a' }, { id: 'self', after: 'self' }];
   assert.deepEqual(ids(placeSettingsSections([], sections)), ['search', 'a', 'b', 'self']);
+});
+
+test('从会话可直达模型设置，从齿轮仍打开通用设置', () => {
+  const filename = path.join(__dirname, '../src/renderer/shell/SettingsDialog.tsx');
+  const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    fileName: filename, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, esModuleInterop: true },
+  });
+  const exports = {};
+  const react = { createElement: (_type, props) => props, useState: value => [value, () => {}] };
+  vm.runInNewContext(outputText, { exports, require: name => name === 'react' ? react : {} });
+  const open = options => exports.SettingsDialog({ workspace: '/fixture', onClose() {}, ...options });
+  assert.equal(open({ initialPage: 'model' }).initialPage, 'model');
+  assert.equal(open({}).initialPage, 'look');
 });

@@ -6,14 +6,15 @@ import ReactDOM from 'react-dom/client';
 import './ui/styles.css';
 import { api } from './core/api';
 import { initTheme } from './ui/theme';
-// 插件面板的取词函数要先挂：插件模块一加载就取词，晚一步那批 label 就回落成中文。
-// 真正管用的是 core/plugin-i18n.ts 里那一下**模块顶层**的自装 —— 这个 import 的位置
-// 就是它比插件面板先跑的原因，别把它挪到 pluginPanels / MainShell 后面。
-import { installPluginI18n } from './core/plugin-i18n';
+// 内置类型和插件可以在模块求值时取词，先安装全局取词函数。
+import './core/plugin-i18n';
 import { initLang, onLang } from './core/i18n';
 import { refreshPluginPanels } from './panel/pluginPanels';
+import { installChunkGuard } from './core/lazy-chunk';
+import { sweepStalePins } from './ui/freeze-embeds';
 import { FloatingShell } from './shell/FloatingShell';
 import { MainShell } from './shell/MainShell';
+import { ShotShell } from './shell/ShotShell';
 import { WidgetShell } from './shell/WidgetShell';
 
 /**
@@ -22,12 +23,17 @@ import { WidgetShell } from './shell/WidgetShell';
  * 装好之后管理器会通知注册表，界面自己重画 —— 不用刷新窗口。
  */
 initTheme();
-// 取词函数已经在 core/plugin-i18n.ts 模块顶层挂好了（那才是抢在插件面板前面的那一下）；
-// 这里再挂一遍只是幂等，图个"入口处看得见"。
-installPluginI18n();
+// 上一版钉歪了没解开的 webview/iframe：先擦掉再画，否则它会把全屏、把窗口自适应一起吃掉
+sweepStalePins();
 // 语言的权威在主进程（见 main/lang.ts）。不 await —— 先按 localStorage 那份画，值回来自己重画。
 void initLang();
-void refreshPluginPanels();
+/*
+ * ==产物过期自愈==：每轮重建都会换掉 dist 里的文件名（vite emptyOutDir + hash），
+ * 而窗口要等这一轮跑完才 reload。那段窗口期里任何一次动态 import 都会 404，
+ * 用户看到的是"面板崩了，得重载一次"。这个监听替他做那次重载，见 core/lazy-chunk.ts。
+ */
+installChunkGuard();
+const pluginCatalog = refreshPluginPanels();
 
 /**
  * 一个渲染入口，**三种**角色：
@@ -56,7 +62,13 @@ const root = ReactDOM.createRoot(document.getElementById('root')!);
 root.render(
   <LangRoot
     render={() =>
-      api.mode === 'widget' && api.widgetPanel ? (
+      api.mode === 'shot' && api.shotPanel ? (
+        /*
+         * 截图窗：**只画那一块面板**，画完举手让主进程截走（见 shell/ShotShell.tsx）。
+         * 它在屏幕外、几秒后就销毁 —— 用户看到的还是他原来那块，标签一个都没切。
+         */
+        <ShotShell panelId={api.shotPanel} catalog={pluginCatalog} />
+      ) : api.mode === 'widget' && api.widgetPanel ? (
         <WidgetShell panelId={api.widgetPanel} />
       ) : api.mode === 'floating' && api.windowId ? (
         <FloatingShell windowId={api.windowId} />

@@ -243,6 +243,19 @@
 }
 
 /*
+ * 锁着的便签**能被键盘聚焦**（见 FloatPanel 的 tabIndex）—— 但只有"焦点真在这一格"
+ * 的那一下才描一圈，用来回答"我现在按 Shift+F10 是在对哪块面板说话"。
+ *
+ * 这不违反上面那条"锁着不描边"：`focus-visible` 只在键盘/读屏聚焦时出现，
+ * 鼠标点、触屏按住都不会亮；它不是**常驻**边框，锁着的面板平常仍然只剩内容本身。
+ * 要是连这一下都不给，键盘用户 Tab 过来之后屏幕上没有任何变化，等于白按。
+ */
+.float-panel.is-locked:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/*
  * 拖动带：**只有解开锁才渲染**（见 FloatPanel）。悬停时显形，告诉使用者"这里可以拖"。
  * 它顶上那排按钮占了右边一条，所以右边留白给它们让开。
  */
@@ -278,6 +291,10 @@
 
 .float-dot.st-working {
   animation: dot-breathe 1.4s ease-in-out infinite;
+}
+/* 等活那一档：慢呼吸，跟"完成"的静止和"在跑"的快呼吸都分得开（见 ui/status.ts） */
+.float-dot.st-awaiting {
+  animation: dot-breathe 2.8s ease-in-out infinite;
 }
 
 .float-title {

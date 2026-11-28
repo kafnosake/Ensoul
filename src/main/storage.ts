@@ -179,12 +179,28 @@ const breathe = (): Promise<void> => new Promise<void>((resolve) => setImmediate
  * 同时写那本 25 MB 的账本、互相盖掉刚提交的部分。
  */
 const migrationInFlight = new Map<string, Promise<MigrationReport>>();
+const migrationCompleted = new Set<string>();
+
+function migrationKey(workspace: string): string {
+  return workspace ? normalizedWorkspace(workspace) : 'unassigned';
+}
+
+/** 启动或切换工作区完成的迁移，插件首次挂载时也可以复用。 */
+export function hasMigratedRuntimeData(workspace: string): boolean {
+  return migrationCompleted.has(migrationKey(workspace));
+}
 
 export function migrateRuntimeData(workspace: string): Promise<MigrationReport> {
-  const key = workspace ? normalizedWorkspace(workspace) : 'unassigned';
+  const key = migrationKey(workspace);
   const running = migrationInFlight.get(key);
   if (running) return running;
-  const task = runMigration(workspace).finally(() => migrationInFlight.delete(key));
+  migrationCompleted.delete(key);
+  const task = runMigration(workspace)
+    .then(report => {
+      if (!report.errors.length) migrationCompleted.add(key);
+      return report;
+    })
+    .finally(() => migrationInFlight.delete(key));
   migrationInFlight.set(key, task);
   return task;
 }

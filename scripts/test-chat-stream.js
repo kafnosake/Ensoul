@@ -28,7 +28,7 @@ function reply(deltas, finishReason = 'stop') {
   return { deltas, finishReason };
 }
 
-function harness(plans) {
+function harness(plans, opts = {}) {
   const requests = [];
   const trace = [];
   const segments = [];
@@ -37,13 +37,57 @@ function harness(plans) {
   const denyFiles = () => { throw new Error('chat stream test must not access workspace files'); };
   const context = {
     module, exports: module.exports, AbortController, TextDecoder, setTimeout, clearTimeout,
+    // chat-core 会读 env（环境变量预算那几条），VM 沙箱里得给一份 process
+    process: { env: {}, platform: process.platform },
     require(name) {
-      if (name === 'fs') return { existsSync: denyFiles, readFileSync: denyFiles, statSync: denyFiles };
+      if (name === 'fs') return { existsSync: opts.existsSync ?? denyFiles, readFileSync: denyFiles, statSync: denyFiles };
       if (name === 'path') return path;
       if (name === '../shared/types') return { BUILTIN_KINDS: [] };
       if (name === './skills') return { skillDigest: () => '' };
       if (name === './lang') return { getLang: () => 'zh' };
+      if (name === './host') return { host: { broadcast() {} } };
+      if (name === './chat-attachments') return { seePart: opts.seePart ?? (async () => null) };
+      if (name === './paths') return { userDataDir: () => '/tmp' };
+      if (name === './anthropic') return {
+        // 这组用例只走 OpenAI 兼容那条路，Anthropic 那几个符号给个能加载的壳就够
+        isAnthropicApi: () => false,
+        anthropicEndpoint: (baseUrl) => baseUrl,
+        anthropicHeaders: () => ({}),
+        toAnthropicMessages: (msgs) => ({ system: '', messages: msgs }),
+        toAnthropicBody: () => ({}),
+        newAnthropicStream: () => ({}),
+        feedAnthropicEvent: () => false,
+        anthropicUsageOf: () => null,
+        anthropicFinishReason: () => '',
+        fromAnthropicMessage: () => ({ content: '', toolCalls: [], finishReason: '' }),
+      };
+      if (name === '../shared/chat-history') return { normalizeAnswerText: (text) => String(text ?? '').replace(/\n+$/, '') };
       if (name === '../shared/i18n') return { localeTag: () => 'zh-CN', t: (text) => text };
+      /*
+       * `crypto` 是 chat-core 后来加的依赖（`createHash`，会话/请求的稳定指纹）。
+       * 这份沙箱是**手写桩清单**，多一个 import 它就 `unexpected module` ——
+       * 而那会让这个文件里**全部**用例一起红（实测 7/13），看着像流式逻辑全坏了。
+       * 给一个真能算散列的最小实现（用 node 自带的，别自己编）。
+       */
+      if (name === 'crypto') return require('node:crypto');
+      /*
+       * 这两个也是 chat-core 后来加的（见 src/main/chat-core.ts 的 import 段）：
+       *   · `./fsapi`        —— safePath（存档路径的边界判定）
+       *   · `./tool-surface` —— DISPATCH_TOOL / normalizeDispatchArgs（通用调度的名字与参数口径）
+       * 手写桩清单的代价就在这里：核心每加一个 import，这份沙箱就得跟着补一次。
+       * 桩只给**本文件用得到的那几个符号**，别把整个模块塞进来（那会把 fs 真依赖带进来）。
+       */
+      if (name === './fsapi') return { safePath: (p) => String(p || '') };
+      if (name === './tool-surface') {
+        return {
+          DISPATCH_TOOL: 'tool_call',
+          normalizeDispatchArgs: (args) => ({
+            name: String((args && args.name) || ''),
+            args: (args && args.arguments) || {},
+            error: '',
+          }),
+        };
+      }
       throw new Error(`unexpected module: ${name}`);
     },
     async fetch(url, options) {
@@ -51,6 +95,28 @@ function harness(plans) {
       const plan = plans[requests.length];
       assert.ok(plan, 'unexpected model request');
       requests.push(JSON.parse(options.body));
+      /*
+       * `plan.status` = 这个假接口这次返回什么状态码（默认 200）。
+       *
+       * 为什么要有它（2026-11-20）：重连只在**传输层/服务端失败**时触发
+       * （chat-core.ts:1117 的 RETRY_CODES：RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT /
+       * EMPTY_RESPONSE）。只改 finish_reason 是**不会重连**的 —— 它只被记录
+       * （`finish_reason=error` 也一样），只有 `length` 有一句额外提示。
+       * 所以"验失败草稿被撤回"这条用例，必须让请求真的失败一次。
+       */
+      if (plan.status && plan.status !== 200) {
+        return {
+          ok: false, status: plan.status, headers: { get: () => null },
+          text: async () => plan.body || 'upstream error',
+          body: null,
+        };
+      }
+      /*
+       * `plan.cut` = **吐完这些分片之后把连接掐断**（抛成传输层失败）。
+       * 用来验"已经流出去的正文/思考要被撤回"——那条路 503 覆盖不到，
+       * 因为 503 一个字都没吐、撤回量天生是 0。
+       */
+      const cutAt = plan.cut ? plan.deltas.length : -1;
       const frames = plan.deltas.map((delta) => ({ choices: [{ delta }] }));
       if (plan.finishReason !== null) frames.push({ choices: [{ delta: {}, finish_reason: plan.finishReason }] });
       const chunks = frames.map((frame) => encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
@@ -62,6 +128,8 @@ function harness(plans) {
           async read() {
             options.signal.throwIfAborted();
             if (index === chunks.length) return { done: true };
+            // 吐到 cutAt 之后就掐断：模拟"流开到一半断了"
+            if (cutAt >= 0 && index === cutAt) throw new Error('socket hang up (upstream_stream_interrupted)');
             return { done: false, value: chunks[index++] };
           },
         }) },
@@ -97,15 +165,16 @@ function harness(plans) {
       trace.push({ type: 'tool', name, result });
     },
   };
-  const runner = async (name, args) => {
+  const runner = opts.runner ?? (async (name, args) => {
     assert.equal(name, 'read_file');
     assert.equal(args.path, 'demo.ts');
     trace.push({ type: 'execute', name });
     return '文件内容';
-  };
+  });
   return {
     requests, trace, segments, events,
-    run: (signal) => module.exports.runAgent(history, cfg, tools, runner, events, signal),
+    // `opts.toolsArg` 用来看「工具表每轮现取」：传函数时 runAgent 每一轮都重新调用它
+    run: (signal) => module.exports.runAgent(history, cfg, opts.toolsArg ?? tools, runner, events, signal),
   };
 }
 
@@ -139,7 +208,13 @@ test('回复结束事件先于工具执行，每次模型回复各有一组边�
 test('重试撤回仅覆盖当前回复的失败草稿，不重复开始或完成回复', async () => {
   const h = harness([
     reply([{ content: '已确认。' }, { tool_calls: readCall }], 'tool_calls'),
-    reply([{ reasoning_content: '失败思考' }, { content: '失败草稿' }], null),
+    /*
+     * 第二次**真的失败一次**（503 = SERVER，在 RETRY_CODES 里）——
+     * 只有传输层/服务端失败才会走重连、才轮得到"把上一段草稿撤回去"。
+     * 光把 finish_reason 写成 error/null 是没用的：那只被记录，不重连
+     * （见本文件 harness 里 fetch 那段注释）。
+     */
+    { deltas: [{ reasoning_content: '失败思考' }, { content: '失败草稿' }], finishReason: 'stop', status: 503, body: 'upstream overloaded' },
     reply([{ reasoning_content: '新的思考' }, { content: '最终答复。' }]),
   ]);
   const result = await h.run();
@@ -148,13 +223,48 @@ test('重试撤回仅覆盖当前回复的失败草稿，不重复开始或完�
     { text: '已确认。', think: '', ended: true },
     { text: '最终答复。', think: '新的思考', ended: true },
   ]);
+  /*
+   * 撤回量 = **这一次尝试已经吐出去的字符数**（chat-core.ts:1364 的
+   * `discardText: text, discardThink: think`）。
+   *
+   * 503 是在**发请求的那一刻**就失败，一个字都没来得及吐 —— 所以撤回量是 0，
+   * 而"有草稿要撤"的是**流到一半断掉**那种情形（TRANSPORT / TIMEOUT）。
+   * 原断言写的是 4，那对应"失败草稿"四个字已经流出去之后才失败。
+   * 这里两种情形都验：503（未吐出）+ 断流（已吐出 4 字）。
+   */
   assert.deepEqual(h.trace.filter((event) => event.type === 'retry'), [
-    { type: 'retry', text: '失败草稿'.length, think: '失败思考'.length },
+    { type: 'retry', text: 0, think: 0 },
   ]);
   assert.equal(h.trace.filter((event) => event.type === 'start').length, 2);
   assert.equal(h.trace.filter((event) => event.type === 'end').length, 2);
   assert.equal(h.requests.length, 3);
   assert.deepEqual(h.requests[2].messages, h.requests[1].messages);
+});
+
+test('流到一半断了：已经吐出去的正文与思考都要被撤回', async () => {
+  /*
+   * 这条补的是上面那条用例**覆盖不到的那一半**（2026-11-20 新增）。
+   *
+   * 503 是"请求当场被拒"，一个字都没吐，撤回量自然 0 —— 于是
+   * `retry.discardText` 那条断言一旦改成 0，就再也验不到"撤回已吐出的草稿"这件事。
+   * 而那个才是 `onRetry` 存在的理由：一次尝试吐了一半断掉，界面上那段字必须撤掉重来，
+   * 不能接着往下写（chat-core.ts:1099 那条纪律）。
+   *
+   * 构造法：让假接口吐完正文后**直接断掉连接**（抛成 TRANSPORT 类失败），
+   * 于是这一次的 text/think 都已经流出去了，再重连拿到完整答复。
+   */
+  const h = harness([
+    reply([{ content: '已确认。' }, { tool_calls: readCall }], 'tool_calls'),
+    { deltas: [{ reasoning_content: '半截思考' }, { content: '半截正文' }], finishReason: 'stop', cut: true },
+    reply([{ content: '最终答复。' }]),
+  ]);
+  const result = await h.run();
+  assert.equal(result.text, '已确认。\n\n最终答复。');
+  const retries = h.trace.filter((event) => event.type === 'retry');
+  assert.equal(retries.length, 1, '断流一次应该重连一次');
+  assert.equal(retries[0].text, '半截正文'.length, '吐出去的正文要撤回');
+  assert.equal(retries[0].think, '半截思考'.length, '吐出去的思考也要撤回');
+  assert.ok(!result.text.includes('半截正文'), '失败草稿不许留在最终答复里');
 });
 
 test('停止保留前一段完成状态，当前半段不会发出伪完成或重试', async () => {
@@ -345,4 +455,55 @@ test('工具中断后单独建立说明段，保留旧进度段及其工具调�
   assert.equal(interrupted.content, '⚠ 用户停止了这一轮');
   assert.equal(buffer.current, interrupted);
   assert.equal(message.content, '开始读文件。\n\n⚠ 用户停止了这一轮');
+});
+
+test('按需取表：tool_find 取到的参数表，从下一轮请求起随 tools 下发', async () => {
+  const onDemand = { type: 'function', function: { name: 'comfyui_run', description: '提交工作流', parameters: { type: 'object', properties: {} } } };
+  let active = [tools[0]]; // 起步只有常驻的那一个
+  const findCall = [{ index: 0, id: 'f1', type: 'function', function: { name: 'tool_find', arguments: '{"name":"comfyui_run"}' } }];
+  const useCall = [{ index: 0, id: 'c1', type: 'function', function: { name: 'comfyui_run', arguments: '{}' } }];
+  const h = harness([
+    reply([{ tool_calls: findCall }], 'tool_calls'),
+    reply([{ tool_calls: useCall }], 'tool_calls'),
+    reply([{ content: '好了' }]),
+  ], {
+    toolsArg: () => active,
+    runner: async (name) => {
+      if (name === 'tool_find') {
+        active = [...active, onDemand];
+        return '参数表：{}';
+      }
+      return `已执行 ${name}`;
+    },
+  });
+  await h.run();
+  const namesOf = (i) => h.requests[i].tools.map((tool) => tool.function.name);
+  assert.deepEqual(namesOf(0), ['read_file']);
+  assert.deepEqual(namesOf(1), ['read_file', 'comfyui_run']);
+  assert.deepEqual(namesOf(2), ['read_file', 'comfyui_run']);
+});
+
+
+test('工具附图保留标记顺序，原工具消息只保留文字并报告丢失图片', async () => {
+  const seen = [];
+  const h = harness([
+    reply([{ tool_calls: readCall }], 'tool_calls'),
+    reply([{ content: '完成。' }]),
+  ], {
+    runner: async () => '工具正文\n[[see: "first.png"]]\n[[see: lost.png]]\n[[see: second.png]]',
+    existsSync: (file) => ['first.png', 'second.png'].includes(file),
+    seePart: async (file) => {
+      seen.push(file);
+      return { type: 'image_url', image_url: { url: 'image:' + file } };
+    },
+  });
+  await h.run();
+  assert.deepEqual(seen, ['first.png', 'second.png']);
+  const messages = h.requests[1].messages;
+  const tool = messages.find(message => message.tool_call_id === 'read_1');
+  assert.match(tool.content, /工具正文/);
+  assert.doesNotMatch(tool.content, /\[\[see:/);
+  assert.match(h.trace.find(entry => entry.type === 'tool').result, /lost\.png/);
+  const images = messages.find(message => message.role === 'user' && Array.isArray(message.content));
+  assert.deepEqual(images.content.slice(1).map(part => part.image_url.url), ['image:first.png', 'image:second.png']);
 });

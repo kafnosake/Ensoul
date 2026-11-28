@@ -1,0 +1,301 @@
+/* 作品墙 —— 一堵网格墙 + 一层大图。
+ *
+ * 尺寸一律按自然像素写（见 make-plugin §四）：.gallery-wall 是 overflow:auto 的滚动层，
+ * 于是核心的 FitBox 一眼认出"滚得动" = 弹性内容，它退让、不缩放 —— 正是要的：
+ * 一堵墙装不下就该滚，而不是整块缩成芝麻。
+ */
+
+.gallery {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px 0;
+  gap: 8px;
+  background: var(--panel, #fff);
+  color: var(--fg, #222);
+}
+
+/* ── 顶栏 ─────────────────────────────────────────────── */
+
+.gallery-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  min-height: 24px;
+}
+
+.gallery-count {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-dim, #666);
+  font-variant-numeric: tabular-nums;
+}
+
+.gallery-spacer {
+  flex: 1 1 auto;
+}
+
+.gallery-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--line, #dcdcdc);
+  background: var(--btn-bg, #f6f6f6);
+  color: inherit;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.gallery-btn:hover {
+  background: var(--btn-hover, #ececec);
+}
+
+.gallery-chip {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--warn, #c46);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gallery-chip.on {
+  border-color: var(--warn, #c46);
+  background: rgba(204, 68, 102, 0.08);
+}
+
+/* ── 墙 ──────────────────────────────────────────────── */
+
+/* 滚动层：FitBox 看到 overflow:auto 就不再整块缩放（弹性内容） */
+.gallery-wall {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+  align-content: start;
+  padding-bottom: 12px;
+}
+
+.gallery-cell {
+  position: relative;
+  margin: 0;
+  border: 1px solid var(--line, #e2e2e2);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--cell-bg, #fafafa);
+  cursor: zoom-in;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.gallery-cell:hover {
+  border-color: var(--accent, #5b8cff);
+  transform: translateY(-1px);
+}
+
+.gallery-cell img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  background: var(--cell-bg, #f0f0f0);
+}
+
+.gallery-cell figcaption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  font-size: 11px;
+  color: var(--fg-dim, #777);
+  min-width: 0;
+}
+
+.gallery-src {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gallery-at {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+/* 文件不在了：整格变灰底，名字照样看得见。
+ * 只有 missing 这一档才藏图 —— 预览失败那一档要留着格子本身（见下面的 .gallery-bad）。 */
+.gallery-cell.missing img {
+  display: none;
+}
+
+.gallery-gone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  aspect-ratio: 1 / 1;
+  padding: 8px;
+  text-align: center;
+  color: var(--fg-dim, #999);
+}
+
+.gallery-gone-name {
+  font-size: 11px;
+  word-break: break-all;
+  opacity: 0.75;
+}
+
+.gallery-gone-note {
+  font-size: 11px;
+  color: var(--warn, #c46);
+}
+
+/* ── 预览加载失败（文件还在，只是这一次没取到 / 解不成码）────────────
+ *
+ * 跟 .gallery-gone 同一族（同样的 aspect-ratio、居中、小字），但**语义要一眼分得清**：
+ *   · 不灰底 —— 灰是「没了」的颜色，这张其实还在
+ *   · 用 --accent 而不是 --warn —— 红是「出事了」，蓝是「就差一步，点一下就回来」
+ *   · 斜纹 + 一个真按钮 —— 这是可以自己救回来的一档
+ */
+.gallery-bad {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  aspect-ratio: 1 / 1;
+  padding: 8px;
+  box-sizing: border-box;
+  text-align: center;
+  color: var(--fg-dim, #888);
+  background: repeating-linear-gradient(
+    135deg,
+    transparent 0 6px,
+    rgba(91, 140, 255, 0.06) 6px 12px
+  );
+}
+
+.gallery-bad-name {
+  font-size: 11px;
+  word-break: break-all;
+  opacity: 0.75;
+  max-width: 100%;
+}
+
+.gallery-bad-note {
+  font-size: 11px;
+  color: var(--accent, #5b8cff);
+}
+
+.gallery-bad-retry {
+  flex: 0 0 auto;
+  border: 1px solid var(--accent, #5b8cff);
+  background: transparent;
+  color: var(--accent, #5b8cff);
+  border-radius: 6px;
+  padding: 2px 10px;
+  font-size: 11px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.gallery-bad-retry:hover {
+  background: rgba(91, 140, 255, 0.12);
+}
+
+/* 大图那一层里的失败块：它不在格子里，别继承 aspect-ratio: 1/1 */
+.gallery-bad.big {
+  aspect-ratio: auto;
+  min-width: 220px;
+  min-height: 120px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.gallery-blank {
+  flex: 0 0 auto;
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--fg-dim, #999);
+}
+
+/* ── 大图层 ────────────────────────────────────────────── */
+
+.gallery-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+  overscroll-behavior: contain;
+  /* 大图自己吃鼠标：这块不在滚动链上，让 FitBox 当它是内容 */
+  pointer-events: auto;
+}
+
+.gallery-lightbox-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
+}
+
+.gallery-lightbox-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.gallery-lightbox-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40%;
+}
+
+.gallery-lightbox-meta {
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+.gallery-lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 140px);
+  object-fit: contain;
+  border-radius: 6px;
+  background: #111;
+  pointer-events: auto;
+}
+
+.gallery-lightbox-said {
+  flex: 0 0 auto;
+  max-height: 4.5em;
+  overflow: auto;
+  color: #ddd;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.85;
+}

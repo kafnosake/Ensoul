@@ -240,6 +240,40 @@
   border-color: var(--accent, #5b8cff);
 }
 
+/* ---------------------------------------------------------------- 截图窗 */
+
+/*
+ * 截图窗（mode=shot，见 main/shot.ts + shell/ShotShell.tsx）—— 一扇用户永远
+ * 看不见的隐藏窗，只用来把**某一块面板单独渲染一遍**再拍下来。
+ *
+ * 它铺满整扇窗、用窗口自己的底色（和主窗口那个 backgroundColor 一致）：
+ * 面板主体里那些带透明度的层（玻璃底、半透明卡片）需要一个真实的底才显得对。
+ */
+.shot-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+/* 面板铺满整扇截图窗 —— 这里只有这一块，留边就是多截一圈空 */
+.shot-shell > .panel-zoom-box {
+  height: 100%;
+  margin: 0;
+}
+
+/* 兜底页（面板被关掉 / 它的脸抛了异常）：一句人话，截图里看得见 */
+.shot-blank {
+  margin: auto;
+  padding: 24px;
+  color: var(--dim);
+  font-size: 13px;
+  text-align: center;
+}
+
 /* ---------------------------------------------------------------- 挂件窗口 */
 
 /*
@@ -432,6 +466,11 @@ html.widget-card-document #root {
   border-radius: 4px;
 }
 .desktop-content :where(button, a, input, textarea, select) { -webkit-app-region: no-drag; }
+/* 卡片上**纯展示的正文**要能选中复制（桌面组件里那几块字）。
+   卡面根上默认 `user-select: none`（拖动整张卡才是主操作），但"看着字想复制一句"
+   在这个软件里天天发生 —— 所以只给这些纯文本块放开，别的地方照旧不选。
+   放开了它，拖动也就不会再抢：useWidgetDrag 见到 user-select:text 就不把卡片拖起来。 */
+.desktop-content :where(.dui-text, .desktop-value, .desktop-label) { user-select: text; }
 
 .desktop-stack { display: flex; flex-direction: column; gap: var(--desktop-gap); }
 .desktop-row { display: flex; align-items: center; gap: var(--desktop-gap); }
@@ -442,6 +481,18 @@ html.widget-card-document #root {
 
 .widget-return-notice { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 12px; }
 .widget-return-notice > button { background: transparent; color: var(--accent); white-space: nowrap; }
+
+/* 外链没交出去时那一条（见 ui/external-link-notice.tsx）—— 跟上面那条回收提示同一个位子、同一套观感 */
+.external-link-notice { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 12px; max-width: min(560px, calc(100% - 32px)); padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 12px; }
+.external-link-notice .eln-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.external-link-notice .eln-url { margin-left: 6px; color: var(--dim); }
+.external-link-notice > button { background: transparent; color: var(--accent); white-space: nowrap; }
+
+/* 面板没关掉那一条（见 ui/panel-close-notice.tsx）—— 同一位子，但走警示色：这是失败 */
+.panel-close-notice { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 12px; max-width: min(560px, calc(100% - 32px)); padding: 8px 12px; border: 1px solid var(--danger); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 12px; }
+.panel-close-notice .pcn-text { min-width: 0; color: var(--text); }
+.panel-close-notice .pcn-title { margin-left: 6px; color: var(--dim); font-style: italic; white-space: nowrap; }
+.panel-close-notice > button { background: transparent; color: var(--accent); white-space: nowrap; }
 
 .widget-card:has(> .desktop-create) { gap: 8px; }
 .desktop-create {
@@ -472,6 +523,8 @@ html.widget-card-document #root {
 .desktop-create button.desktop-create-close { width: 22px; color: var(--dim); background: transparent; }
 .desktop-create:has(.desktop-create-error) { height: auto; min-height: 56px; }
 .desktop-create-error { padding: 2px 6px; color: var(--text-2); font-size: 11px; }
+.desktop-create-error button { margin-left: 6px; width: auto; height: 18px; padding: 0 6px; font-size: 11px; color: var(--text); background: var(--card); border-radius: 4px; }
+.desktop-create-hint { padding: 2px 6px; color: var(--dim); font-size: 11px; }
 .desktop-create-progress {
   position: absolute;
   bottom: 10px;
@@ -485,6 +538,13 @@ html.widget-card-document #root {
 }
 .desktop-create-cancel { position: absolute; bottom: 8px; right: 32px; z-index: 9; padding: 2px 4px; font-size: 11px; color: var(--dim); background: var(--card); border-radius: 4px; opacity: 0; }
 .widget-card:hover .desktop-create-cancel { opacity: 1; }
+/* 停止请求在飞：按钮看得见、但不许再点（连点两下只发一次） */
+.desktop-create-cancel:disabled { cursor: default; opacity: 1; color: var(--text-2); }
+/* 停止那两句提示：等在回执 / 已停止 / 这次配置已经结束，都落在卡面左下 */
+.desktop-create-stop-note { position: absolute; bottom: 8px; left: 8px; max-width: calc(100% - 78px); font-size: 11px; color: var(--text-2); }
+.desktop-create-stop-note.is-stopped { color: var(--accent); }
+/* 没停成的原因单独一行，压在状态说明上面（两者可以同时在场） */
+.desktop-create-stop-error { position: absolute; bottom: 26px; left: 8px; right: 8px; font-size: 11px; color: #ffb4b4; }
 @keyframes desktop-create-spin { to { transform: rotate(360deg); } }
 .desktop-create-repair { position: absolute; bottom: 8px; right: 8px; font-size: 11px; color: var(--text); background: var(--card); }
 

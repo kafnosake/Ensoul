@@ -3,12 +3,7 @@ import * as path from 'path';
 import { userDataPath } from './paths';
 import type { ChatCost, TokenPrice } from '../shared/types';
 import { readTextFile } from './chat-core';
-import {
-  keyOf as credentialOf,
-  setKey as setCredential,
-  writeAll as writeCredentials,
-  fileKeys as credentialFileKeys,
-} from './credentials';
+import { keyOf as credentialOf, mergeIn as mergeCredentialKeys, withKeyChanges } from './credentials';
 import { writeFileAtomicSync, withFileLockSync } from './atomic-write';
 import { t } from '../shared/i18n';
 
@@ -170,8 +165,8 @@ function normProvider(raw: unknown): Provider | null {
   };
 }
 
-/** 文件指纹：读不到就返回空串（当作"不知道"，别拿它去比） */
-function fileStamp(): string {
+/** 真的是现在这一刻的文件指纹 */
+function fileStampNow(): string {
   try {
     const s = fs.statSync(FILE());
     return `${s.mtimeMs}:${s.size}`;
@@ -181,190 +176,155 @@ function fileStamp(): string {
 }
 
 /**
- * 用户删掉过的预设提供方。
- *
- * 不记着这件事的话，删了也白删：`load()` 每次都照 PRESETS 把缺的预设补回来，
- * 表现就是"删不掉"。所以删除要在文件里留一条记录，加载时按它跳过。
- * 重新添加同一个 key 时这条记录就撤掉。
+ * 文件指纹（**1 秒 TTL**）：这个函数在 resolvePick/load 的热路径上，界面每次刷新模型名
+ * 都要走一遍。以前每次都查 realpath 一样去 statSync —— 2026-11-07 的 IO 探针里，
+ * 凭据那边同一套写法实测到 400 次/秒。外部改动晚 1 秒认出来没有代价。
  */
-let removedKeys: string[] = [];
+let stampCache = { at: 0, value: '' };
 
-function defaults(): Provider[] {
-  return PRESETS.filter((p) => p.builtin).map((p) => ({ ...p, apiKey: '' }));
+function fileStamp(): string {
+  const now = Date.now();
+  if (now - stampCache.at < 1000) return stampCache.value;
+  stampCache = { at: now, value: fileStampNow() };
+  return stampCache.value;
 }
 
+interface ProviderState {
+  list: Provider[];
+  removed: string[];
+  legacy: Record<string, string>;
+}
+
+function defaults(): Provider[] {
+  return PRESETS.filter(p => p.builtin).map(p => ({ ...p, apiKey: '' }));
+}
+
+function readProviderFile(): ProviderState {
+  let raw: { version?: number; providers?: unknown; removed?: unknown } = { providers: [] };
+  try {
+    raw = JSON.parse(readTextFile(FILE()));
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error(t('提供方配置格式无效。'));
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (!Array.isArray(raw?.providers)) throw new Error(t('提供方配置格式无效。'));
+  const removed = Array.isArray(raw.removed) ? raw.removed.filter((k): k is string => typeof k === 'string') : [];
+  const builtins = defaults().filter(p => !removed.includes(p.key));
+  const list: Provider[] = [];
+  const legacy: Record<string, string> = Object.create(null);
+  for (const entry of raw.providers) {
+    const p = normProvider(entry);
+    if (!p) continue;
+    if (p.apiKey) legacy[p.key] = p.apiKey;
+    p.apiKey = '';
+    const preset = builtins.find(b => b.key === p.key);
+    if (preset) {
+      p.builtin = true;
+      if ((raw.version ?? 1) < 2) p.baseUrl ||= preset.baseUrl;
+      // 旧配置未存目录才补预设。用户保存的空目录跨重启仍然是空的。
+      if (!Array.isArray(entry.models)) p.models = preset.models;
+      // v1 没有区分「缺旧版本预设单价」与「用户清空」。首次写 v2 后保留明确设置。
+      if ((raw.version ?? 1) < 2) p.models = p.models.map(model => {
+        const price = !model.price && preset.models.find(m => m.id === model.id)?.price;
+        return price ? { ...model, price } : model;
+      });
+    }
+    list.push(p);
+  }
+  list.push(...builtins.filter(p => !list.some(existing => existing.key === p.key)));
+  return { list, removed, legacy };
+}
+
+function writeProviderFile({ list, removed }: ProviderState) {
+  const providers = list.map(p => ({ ...p, apiKey: undefined }));
+  writeFileAtomicSync(FILE(), JSON.stringify({ version: 2, providers, removed }, null, 2), { mode: 0o600 });
+}
+
+/** 热路径按指纹缓存目录。环境变量不在指纹里，每次取用时解析有效密钥。 */
 export function load(): Provider[] {
-  /**
-   * 缓存失效：**文件一改就重读**。
-   * 以前这里是 `if (cache) return cache` —— 一次算好用到天荒地老。可 providers.json
-   * 是**多插件 + 主进程一起写**的（free-model-provider 就自己直写这份文件）。别人把文件修好了，
-   * 这边还抱着旧那份；反过来文件坏过一次，这份坏清单就再也换不掉 —— 界面上的表现正是
-   * "模型清单永远是空的、重启才好"。所以按 mtime+size 认版本。
-   */
   const stamp = fileStamp();
-  if (cache && stamp && stamp === cacheStamp) {
-    /**
-     * 缓存命中也要把密钥重取一遍：环境变量（`ENSOUL_KEY_<提供方>`）不属于文件，
-     * 它变了文件的指纹（mtime+size）一个字都不会动 —— 直接返回缓存的话，
-     * 换环境变量就得重启才认。
-     */
+  if (cache && stamp === cacheStamp) {
     for (const p of cache) p.apiKey = credentialOf(p.key);
     return cache;
   }
-  let list: Provider[] = [];
-  let removed: string[] = [];
-  /** 从旧文件里翻出来的明文密钥（key → 密钥）—— 升级到独立凭据库时要用 */
-  const legacy: Record<string, string> = {};
+  let state: ProviderState;
   try {
-    if (fs.existsSync(FILE())) {
-      const raw = JSON.parse(readTextFile(FILE()));
-      if (Array.isArray(raw?.providers)) {
-        for (const p of raw.providers) {
-          const k = p && typeof p.key === 'string' ? p.key : '';
-          const v = p && typeof p.apiKey === 'string' ? p.apiKey : '';
-          if (k && v) legacy[k] = v;
-          const n = normProvider(p);
-          // 内存里这份不带密钥 —— 它从凭据库现取（见下面 for 那一行）
-          if (n) list.push({ ...n, apiKey: '' });
-        }
-      }
-      if (Array.isArray(raw?.removed)) removed = raw.removed.filter((k: unknown): k is string => typeof k === 'string');
-    }
-  } catch (e) {
-    console.error('[提供方] 读取失败，用默认：', e);
-    // 读坏了：**别把这份空的记进缓存** —— 下一次再读一眼，别人修好了当场就自愈
+    state = readProviderFile();
+  } catch (error) {
+    console.error('[提供方] 读取失败，用默认：', error);
     return defaults();
   }
-  /**
-   * 旧版把明文密钥存在 providers.json 里，新版只存配置、密钥搬去 credentials.json。
-   * 这里把翻出来的那批并进凭据库（已有值的不覆盖），再把本文件洗一遍 ——
-   * 老的 providers.json 升级上来什么都不用做，密钥就换到新家了。
-   */
-  if (Object.keys(legacy).length) {
-    const had = credentialFileKeys();
-    const fresh: Record<string, string> = {};
-    for (const [k, v] of Object.entries(legacy)) if (!had[k]) fresh[k] = v;
-    if (Object.keys(fresh).length) writeCredentials({ ...had, ...fresh });
+  let migrated = false;
+  if (Object.keys(state.legacy).length) {
     try {
-      withFileLockSync(FILE(), () =>
-        writeFileAtomicSync(
-          FILE(),
-          JSON.stringify({ version: 1, providers: list.map((p) => ({ ...p, apiKey: undefined })), removed }, null, 2),
-          { mode: 0o600 },
-        ),
-      );
-    } catch (e) {
-      console.error('[提供方] 洗掉明文密钥没成功，下次启动再试：', e);
+      // 等锁期间别的写者可能已更新目录。只迁移锁内重读的快照。
+      withFileLockSync(FILE(), () => {
+        state = readProviderFile();
+        if (Object.keys(state.legacy).length) {
+          mergeCredentialKeys(state.legacy);
+          writeProviderFile(state);
+        }
+      });
+      migrated = true;
+    } catch (error) {
+      console.error('[提供方] 洗掉明文密钥没成功，下次启动再试：', error);
+      for (const p of state.list) p.apiKey = credentialOf(p.key) || state.legacy[p.key] || '';
+      return state.list;
     }
   }
-  removedKeys = removed;
-  const gone = new Set(removed);
+  for (const p of state.list) p.apiKey = credentialOf(p.key);
+  cache = state.list;
+  cacheStamp = migrated ? fileStampNow() : stamp;
+  if (migrated) stampCache = { at: Date.now(), value: cacheStamp };
+  return cache;
+}
 
-  // 删过的预设不再当预设看待：既不用它补回列表，也不拿它的目录去覆盖用户那份
-  const builtins = defaults().filter((b) => !gone.has(b.key));
-  for (const b of builtins) {
-    if (!list.some((p) => p.key === b.key)) list.push(b);
-  }
-  // 内置项的目录以代码为准，免得旧配置里少了模型；
-  // 顺带把代码里新加的单价补进旧配置 —— 老 providers.json 里没有 price，
-  // 不补的话计费会一直显示"未定价"，用户会以为是坏的和自己的配置没关系。
-  list = list.map((p) => {
-    const b = builtins.find((x) => x.key === p.key);
-    if (!b) return p;
-    const models = (p.models?.length ? p.models : b.models).map((m) => {
-      if (m.price) return m;
-      const pm = b.models.find((x) => x.id === m.id)?.price;
-      return pm ? { ...m, price: pm } : m;
-    });
-    return { ...p, builtin: true, label: p.label || b.label, baseUrl: p.baseUrl || b.baseUrl, models };
+/** 在同一把写锁里重读和提交，显式输入的密钥与这次目录改动一起结算。 */
+function editProviders(edit: (state: ProviderState) => Record<string, string>): Provider[] {
+  fs.mkdirSync(path.dirname(FILE()), { recursive: true });
+  withFileLockSync(FILE(), () => {
+    const state = readProviderFile();
+    if (Object.keys(state.legacy).length) mergeCredentialKeys(state.legacy);
+    const keys = edit(state);
+    withKeyChanges(keys, () => writeProviderFile(state));
+    cache = null;
+    stampCache = { at: 0, value: '' };
   });
-  // 密钥一律从凭据库现取 —— providers.json 里那份即使还带着明文也不算数。
-  // 放在这儿是为了把上面补进来的内置预制项也一起管上（它们只是没有密钥，不代表没配过）。
-  for (const p of list) p.apiKey = credentialOf(p.key);
-  cache = list;
-  cacheStamp = stamp;
-  return list;
+  return load();
 }
 
-/**
- * 落盘：**配置进 providers.json，密钥进 credentials.json**。
- *
- * 文件里一个密码都不留（配置和凭据分开住）。所以 providers.json 现在可以直接
- * 分享、进备份、进版本库都不出事 —— 密钥那一份才需要当心。
- */
+/** 替换整份目录。调用方从 load() 带回来的有效密钥可能仅来自环境变量。 */
 export function save(list: Provider[]) {
-  // 存之前也洗一遍：**进来的东西是外面给的**（表单、插件），脏的当场挡在门外
-  const incoming = list.map(normProvider).filter((p): p is Provider => Boolean(p));
-  // 密钥先搬去凭据库（空串 = 删掉这一条），内存那份照旧带着密钥给下游用
-  const keys = credentialFileKeys();
-  for (const p of incoming) {
-    const v = String(p.apiKey ?? '');
-    /**
-     * **空 = 不改它现在那把**，不是删掉。
-     *
-     * 界面上的表单本来就带不回原密钥（只显示"已配置"，占位符写着"输入新值可替换"），
-     * 传上来自然是空串 —— 当成删除的话，用户随便改一下地址就会把钥匙弄丢。
-     * 真删走 remove()，那里是显式的。
-     */
-    if (v) keys[p.key] = v;
-  }
-  writeCredentials(keys);
-  const clean = incoming.map((p) => ({ ...p, apiKey: undefined }));
-  cache = incoming;
-  try {
-    const text = JSON.stringify({ version: 1, providers: clean, removed: removedKeys }, null, 2);
-    withFileLockSync(FILE(), () => writeFileAtomicSync(FILE(), text, { mode: 0o600 }));
-  } catch (e: any) {
-    // 拿不到写锁也不让这次保存丢掉：孤儿锁由超时兜着，退成直接写
-    console.error('[提供方] 没拿到写锁，仍然直接写：', e?.message ?? e);
-    try {
-      writeFileAtomicSync(FILE(), JSON.stringify({ version: 1, providers: clean, removed: removedKeys }, null, 2), { mode: 0o600 });
-    } catch (e2) {
-      console.error('[提供方] 保存失败：', e2);
-    }
-  }
-  // 刚写出去的就是文件此刻的样子 —— 记上指纹，省得下一趟再读一遍
-  cacheStamp = fileStamp();
+  editProviders(state => {
+    state.list = list.map(normProvider).filter((p): p is Provider => !!p);
+    return Object.fromEntries(state.list.filter(p => p.apiKey && p.apiKey !== credentialOf(p.key)).map(p => [p.key, p.apiKey]));
+  });
 }
 
-/** 新增或更新一个提供方（key 相同就是更新；apiKey 传空表示不改） */
+/** 单项保存只修改本次表单填写的密钥，空串保留现有凭据。 */
 export function upsert(next: Provider) {
-  const list = [...load()];
-  const i = list.findIndex((p) => p.key === next.key);
-  if (i < 0) {
-    list.push({ ...next, key: next.key || `p-${Date.now().toString(36)}` });
-  } else {
-    const cur = list[i];
-    list[i] = {
-      ...cur,
-      ...next,
-      apiKey: next.apiKey ? next.apiKey : cur.apiKey,
-      builtin: cur.builtin,
-    };
-  }
-  // 重新加回来：撤销"删过它"的记录，并认回预设身份（这样下次启动不会又按预设重造一份）
-  if (removedKeys.includes(next.key)) {
-    removedKeys = removedKeys.filter((k) => k !== next.key);
-    const preset = PRESETS.find((p) => p.key === next.key);
-    const j = list.findIndex((p) => p.key === next.key);
-    if (preset && j >= 0) list[j] = { ...list[j], builtin: true };
-  }
-  save(list);
-  return list;
+  const key = next.key?.trim() || `p-${Date.now().toString(36)}`;
+  return editProviders(state => {
+    const index = state.list.findIndex(p => p.key === key);
+    const current = state.list[index];
+    const wasRemoved = state.removed.includes(key);
+    const p = normProvider({ ...current, ...next, key, builtin: current?.builtin ?? next.builtin })!;
+    if (wasRemoved) {
+      state.removed = state.removed.filter(k => k !== key);
+      if (PRESETS.some(preset => preset.key === key)) p.builtin = true;
+    }
+    if (index < 0) state.list.push(p);
+    else state.list[index] = p;
+    return p.apiKey ? { [key]: p.apiKey } : {};
+  });
 }
 
-/**
- * 删掉一个提供方 —— 预设也能删（用户删了就是不要了）。
- * 预设删完在文件里记一笔，否则 `load()` 下次又把它补回来。
- */
 export function remove(key: string) {
-  const list = load().filter((p) => p.key !== key);
-  const preset = PRESETS.find((p) => p.key === key && p.builtin);
-  if (preset && !removedKeys.includes(key)) removedKeys = [...removedKeys, key];
-  save(list);
-  // 这一条不要了，它那把钥匙也别留在凭据库里当孤儿
-  setCredential(key, '');
-  return list;
+  return editProviders(state => {
+    state.list = state.list.filter(p => p.key !== key);
+    if (PRESETS.some(p => p.key === key && p.builtin) && !state.removed.includes(key)) state.removed.push(key);
+    return { [key]: '' };
+  });
 }
 
 /**
@@ -461,7 +421,7 @@ export const DEFAULT_CONTEXT_WINDOW = 128_000;
  * 这个 pick 的上下文窗口（token）。条目没填就落回 DEFAULT_CONTEXT_WINDOW。
  *
  * 压缩阈值拿它当分母，**逐条模型生效**：同一台机器上换个模型，门槛就跟着换，
- * 不再是一个数管到底（32K 的免费模型和 1M 的长窗口模型共用一个分母，两边都是错的）。
+ * 不再是一个数管到底（32K 的短窗口模型和 1M 的长窗口模型共用一个分母，两边都是错的）。
  */
 export function contextWindowOf(pick: string): number {
   const i = pick.indexOf('::');

@@ -12,6 +12,8 @@ const a = path.join(box, 'a');
 const b = path.join(box, 'b');
 for (const dir of [app, a, b]) fs.mkdirSync(dir, { recursive: true });
 process.env.ENSOUL_WORKSPACE = a;
+// 忽略启动器传入的源码根，确保运行时使用下面的隔离目录。
+delete process.env.ENSOUL_SOURCE_ROOT;
 const electron = require.resolve('electron');
 require.cache[electron] = { id: electron, filename: electron, loaded: true, exports: {
   app: { getAppPath: () => app, getPath: () => path.join(box, 'userData'), getVersion: () => 'test' },
@@ -79,7 +81,7 @@ test('应用组件在外部工作区可见、能打开；同 id 的工作区做�
   assert.equal(store.componentCrafts().find((it) => it.id === 'shared').name, 'Application');
 });
 
-test('插件个人状态与参数跨工作区保留；项目数据与旧实例仍绑定原工作区', () => {
+test('插件个人状态与参数跨工作区保留；项目数据与旧实例仍绑定原工作区', async () => {
   const dir = path.join(app, 'plugins/fixture');
   fs.mkdirSync(dir, { recursive: true });
   global.__snapshotFixture = { hosts: [], disposed: 0 };
@@ -100,7 +102,12 @@ test('插件个人状态与参数跨工作区保留；项目数据与旧实例�
   json(path.join(a, '.ensoul/state/fixture-project.json'), { legacy: true });
   assert.equal(typeof preparePluginStorage, 'function', '插件声明需要先于迁移注册');
   preparePluginStorage(a);
-  migrateRuntimeData(a);
+  /*
+   * `migrateRuntimeData` 返回的**是 Promise**（storage.ts:183）—— 旧代码没 await，
+   * 于是断言在复制完成前就跑，读到 ENOENT（2026-11-20 修）。
+   * 这里要的正是"迁移完再读"，所以把用例本身也改成 async 并 await 它。
+   */
+  await migrateRuntimeData(a);
   assert.deepEqual(JSON.parse(fs.readFileSync(runtimePath('.ensoul/state/fixture-project.json', a))), { legacy: true });
   loadPlugins([]);
   const first = global.__snapshotFixture.hosts.at(-1);

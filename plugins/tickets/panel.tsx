@@ -338,7 +338,7 @@ function Row({
               className="tk-form-input"
               value={workSummary}
               onChange={(e) => setWorkSummary(e.target.value)}
-              placeholder={t('任务凝练成一句话，如：为八通出头像4版')}
+              placeholder={t('用一句话概括任务，如：制作四张头像')}
             />
           </div>
           <div className="tk-form-row">
@@ -347,7 +347,7 @@ function Row({
               className="tk-form-input"
               value={howSummary}
               onChange={(e) => setHowSummary(e.target.value)}
-              placeholder={t('工作流、规格或交付要点，如：使用 krea2 工作流...')}
+              placeholder={t('工作流、规格或交付要点')}
             />
           </div>
           <div className="tk-form-actions">

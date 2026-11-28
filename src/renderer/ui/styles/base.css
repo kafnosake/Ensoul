@@ -235,6 +235,11 @@ textarea:focus {
   background: transparent;
 }
 
+::highlight(ensoul-find-match) {
+  background-color: color-mix(in srgb, var(--accent) 35%, var(--panel));
+  color: var(--text);
+}
+
 .blank,
 .muted {
   color: var(--faint);

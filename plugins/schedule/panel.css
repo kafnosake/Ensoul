@@ -1,0 +1,681 @@
+/* ============================================================================
+   白板 —— 自然自由的便签画布
+   ========================================================================== */
+
+.wb-board {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  user-select: none;
+  overflow: hidden;
+}
+
+/* ── 顶栏：干净通透，融入宿主界面 ─────────────────────────────────── */
+
+.wb-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  height: 38px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  z-index: 10;
+}
+.wb-bar-title {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+.wb-drop-zone {
+  font-size: 11px;
+  color: var(--dim);
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--line);
+  background: var(--panel-2);
+  pointer-events: none;
+  transition: all 0.15s ease;
+}
+.wb-bar-grow { flex: 1; }
+
+.wb-bar-btn {
+  font: inherit;
+  font-size: 12px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: all 0.12s ease;
+}
+.wb-bar-btn:hover {
+  background: var(--panel-2);
+  border-color: var(--accent);
+  color: var(--accent-fg, var(--text));
+}
+
+/* ── 主画布 ───────────────────────────────────────────────────────── */
+
+.wb-main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.wb-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  cursor: grab;
+  /* 柔和点阵格线 */
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--line) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+.wb-wrap:active { cursor: grabbing; }
+
+.wb-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* ── 贝塞尔导线 ─────────────────────────────────────────────────────── */
+
+.wb-links {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+.wb-link {
+  fill: none;
+  stroke: var(--accent, #5b8cff);
+  stroke-width: 1.8;
+  opacity: 0.75;
+  transition: stroke 0.15s;
+}
+.wb-link:hover {
+  stroke-width: 2.4;
+  opacity: 1;
+}
+
+.wb-ghostline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+}
+.wb-ghostline line {
+  stroke: var(--accent, #5b8cff);
+  stroke-width: 1.8;
+  stroke-dasharray: 4 3;
+  opacity: 0.85;
+}
+
+/* ── 便签块 (Card)：自然、轻快、自由 ────────────────────────────── */
+
+.wb-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 130px;
+  min-height: 70px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  background: var(--card);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
+  cursor: grab;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.wb-card:hover {
+  border-color: var(--line-hi, var(--line));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+}
+.wb-card:active {
+  cursor: grabbing;
+}
+.wb-card.on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent-soft), 0 4px 14px rgba(0, 0, 0, 0.12);
+}
+.wb-card.live {
+  border-left-color: var(--ok, #3ecf8e);
+}
+.wb-card.blank {
+  border-left-color: var(--accent);
+}
+.wb-card.off {
+  opacity: 0.5;
+  border-style: dashed;
+}
+.wb-card.busy {
+  border-color: var(--busy, #5b8cff);
+  box-shadow: 0 0 0 2px var(--busy-soft);
+}
+
+/* 卡面文字正文 */
+.wb-body {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+  overflow-y: auto;
+  cursor: text;
+  user-select: none;
+}
+.wb-body.wb-editing {
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: none;
+  min-height: 26px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  user-select: text;
+}
+.wb-void {
+  display: inline-block;
+  color: var(--faint);
+  font-style: italic;
+  font-size: 12px;
+}
+
+/* ── 已经编译出的调度逻辑小说明条 ───────────────────────────────── */
+
+.wb-hook-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--line);
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.3;
+  width: 100%;
+  overflow: hidden;
+  user-select: none;
+}
+.wb-hook-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ok, #3ecf8e);
+  flex: none;
+}
+.wb-hook-text {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── 端口圆点 ─────────────────────────────────────────────────────── */
+
+.wb-dot {
+  position: absolute;
+  top: 50%;
+  margin-top: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--card);
+  border: 1.5px solid var(--accent);
+  opacity: 0;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  z-index: 2;
+}
+.wb-dot-in { left: -6px; }
+.wb-dot-out {
+  right: -6px;
+  cursor: crosshair;
+  background: var(--accent);
+}
+.wb-card:hover .wb-dot,
+.wb-card.on .wb-dot {
+  opacity: 1;
+}
+.wb-dot-out:hover {
+  transform: scale(1.35);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* ── 卡片右上角直出两个小按钮：[✨] [✕] ─────────────────────────── */
+
+.wb-card-actions {
+  position: absolute;
+  right: 4px;
+  top: -11px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  z-index: 4;
+}
+.wb-card:hover .wb-card-actions,
+.wb-card.on .wb-card-actions {
+  opacity: 1;
+}
+
+.wb-act-btn {
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  transition: all 0.12s ease;
+}
+.wb-act-ai:hover {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+.wb-act-del:hover {
+  background: var(--danger, #e5645f);
+  color: #fff;
+  border-color: var(--danger, #e5645f);
+}
+
+/* ── 空板引导 ─────────────────────────────────────────────────────── */
+
+.wb-hint {
+  position: absolute;
+  left: 40px;
+  top: 40px;
+  color: var(--faint);
+  font-size: 13px;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ── 侧边模板库浮层 ───────────────────────────────────────────────── */
+
+.wb-side {
+  position: absolute;
+  right: 12px;
+  top: 48px;
+  bottom: 12px;
+  z-index: 20;
+  width: 240px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-side-h {
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text);
+}
+.wb-side-h span { flex: 1; }
+.wb-side-empty {
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.wb-x {
+  font: inherit;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+}
+.wb-x:hover { color: var(--text); background: var(--panel-2); }
+
+.wb-tpl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+}
+.wb-tpl b {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-mini {
+  font: inherit;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+.wb-mini:hover { border-color: var(--accent); color: var(--accent); }
+.wb-kill:hover { border-color: var(--danger); color: var(--danger); }
+
+/* ── 右下角拉伸手柄 ─────────────────────────────────────────────────── */
+.wb-resize {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  opacity: 0;
+  transition: opacity 0.12s;
+  background-image: radial-gradient(circle at 8px 8px, var(--dim) 1.5px, transparent 1.5px),
+                    radial-gradient(circle at 4px 8px, var(--dim) 1.5px, transparent 1.5px),
+                    radial-gradient(circle at 8px 4px, var(--dim) 1.5px, transparent 1.5px);
+}
+.wb-card:hover .wb-resize,
+.wb-card.on .wb-resize {
+  opacity: 0.6;
+}
+.wb-resize:hover {
+  opacity: 1 !important;
+}
+
+/* ── 编译升格后的交互式功能组件卡片 ───────────────────────────────── */
+
+.wb-widget {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  gap: 8px;
+  user-select: none;
+}
+
+.wb-widget-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+  padding-bottom: 4px;
+}
+
+.wb-widget-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-widget-edit-btn {
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+}
+.wb-widget-edit-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.wb-widget-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  margin-top: 2px;
+}
+
+.wb-widget-label {
+  font-size: 11px;
+  color: var(--dim);
+  flex: none;
+}
+
+.wb-widget-input-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wb-widget-num {
+  font: inherit;
+  font-size: 12px;
+  width: 52px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  box-sizing: border-box;
+  outline: none;
+}
+.wb-widget-num:focus {
+  border-color: var(--accent);
+}
+
+.wb-widget-unit,
+.wb-widget-time {
+  font: inherit;
+  font-size: 11px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  box-sizing: border-box;
+  outline: none;
+  cursor: pointer;
+}
+.wb-widget-unit:focus,
+.wb-widget-time:focus {
+  border-color: var(--accent);
+}
+
+.wb-widget-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+  font-size: 10px;
+  color: var(--faint);
+}
+
+.wb-widget-state {
+  color: var(--ok, #3ecf8e);
+  font-weight: 500;
+  flex: none;
+}
+
+.wb-widget-raw {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.7;
+  text-align: right;
+  flex: 1;
+}
+
+/* ── 通用字段控件：块上画哪几个，由 hook.ui 那份清单说了算 ───────── */
+
+.wb-widget-pick,
+.wb-widget-text {
+  font: inherit;
+  font-size: 11px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  box-sizing: border-box;
+  outline: none;
+  min-width: 0;
+  flex: 1;
+  max-width: 62%;
+}
+.wb-widget-pick { cursor: pointer; }
+.wb-widget-pick:focus,
+.wb-widget-text:focus { border-color: var(--accent); }
+
+.wb-widget-field-wide {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.wb-widget-lines {
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  resize: none;
+  outline: none;
+  box-sizing: border-box;
+  width: 100%;
+}
+.wb-widget-lines:focus { border-color: var(--accent); }
+
+.wb-days {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.wb-day {
+  font: inherit;
+  font-size: 10px;
+  width: 18px;
+  height: 18px;
+  line-height: 1;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--dim);
+  cursor: pointer;
+}
+.wb-day:hover { border-color: var(--accent); color: var(--accent); }
+.wb-day.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.wb-toggle {
+  font: inherit;
+  font-size: 10px;
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--dim);
+  cursor: pointer;
+}
+.wb-toggle.on {
+  background: var(--ok, #3ecf8e);
+  border-color: transparent;
+  color: #fff;
+}
+
+.wb-widget-btn {
+  font: inherit;
+  font-size: 11px;
+  width: 100%;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px dashed var(--accent);
+  background: var(--panel-2);
+  color: var(--accent);
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.wb-widget-btn:hover {
+  background: var(--accent);
+  border-style: solid;
+  color: #fff;
+}
+
+.wb-widget-state {
+  font: inherit;
+  font-weight: 500;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}

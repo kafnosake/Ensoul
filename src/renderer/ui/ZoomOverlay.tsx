@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { clampZoom, PANEL_ZOOM_STEP } from '../../shared/panel-zoom';
 import { api } from '../core/api';
 import { t } from '../core/i18n';
 
@@ -15,12 +16,7 @@ import { t } from '../core/i18n';
  * 一遇到落点判定就会两边分家。
  */
 
-const MIN = 0.75;
-const MAX = 2;
-const STEP = 0.05;
-
-export const clampZoom = (n: number) =>
-  Math.round(Math.min(MAX, Math.max(MIN, Number.isFinite(n) ? n : 1)) * 100) / 100;
+export { clampZoom };
 
 /**
  * 全局缩放。别处改（另一个窗口、或者将来别处加的入口）靠 onZoom 跟上，
@@ -28,24 +24,31 @@ export const clampZoom = (n: number) =>
  */
 export function useGlobalZoom() {
   const [factor, setFactor] = useState(1);
-
-  useEffect(() => {
-    let alive = true;
-    void api.ui.getZoom().then((f) => {
-      if (alive) setFactor(f);
-    });
-    const off = api.ui.onZoom((f) => setFactor(f));
-    return () => {
-      alive = false;
-      off();
-    };
+  const [error, setError] = useState('');
+  const revision = useRef(0);
+  const request = useCallback(async (operation: () => Promise<number>) => {
+    const issued = ++revision.current;
+    setError('');
+    try {
+      const value = await operation();
+      if (issued === revision.current) setFactor(value);
+    } catch (reason) {
+      if (issued === revision.current) setError(t('操作没成功：') + String(reason instanceof Error ? reason.message : reason));
+    }
   }, []);
 
-  const apply = (next: number) => {
-    void api.ui.setZoom(clampZoom(next)).then(setFactor);
-  };
+  useEffect(() => {
+    const off = api.ui.onZoom(value => {
+      revision.current++;
+      setFactor(value);
+      setError('');
+    });
+    void request(() => api.ui.getZoom());
+    return () => { revision.current++; off(); };
+  }, [request]);
 
-  return { factor, apply };
+  const apply = (next: number) => void request(() => api.ui.setZoom(clampZoom(next)));
+  return { factor, error, apply };
 }
 
 /**
@@ -57,7 +60,7 @@ export function useGlobalZoom() {
 export function usePanelZoom() {
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
+      if (e.defaultPrevented || (!e.ctrlKey && !e.metaKey) || !e.deltaY) return;
       const host = (e.target as HTMLElement | null)?.closest?.('.panel-surface');
       if (!host) return;
       const panelId = host.getAttribute('data-panel-id');
@@ -65,9 +68,10 @@ export function usePanelZoom() {
       // 认领这一下：不然浏览器自己还会拿它去缩整页（那是另一种分家）
       e.preventDefault();
       e.stopPropagation();
-      window.dispatchEvent(
+      host.dispatchEvent(
         new CustomEvent('ensoul:panel-zoom', {
-          detail: { panelId, delta: e.deltaY < 0 ? STEP : -STEP },
+          bubbles: true,
+          detail: { panelId, delta: e.deltaY < 0 ? PANEL_ZOOM_STEP : -PANEL_ZOOM_STEP },
         }),
       );
     };
@@ -98,7 +102,10 @@ export function PanelZoomChip({ panelId, uiZoom }: { panelId: string; uiZoom?: n
       onClick={(e) => {
         // 头部整条是可点的（非满幅时点一下收起/展开），别让这一下跟着动
         e.stopPropagation();
-        if (!off) void api.panel.patch(panelId, { uiZoom: 1 });
+        const unclaimed = e.currentTarget.dispatchEvent(new CustomEvent('ensoul:panel-zoom', {
+          bubbles: true, cancelable: true, detail: { panelId, reset: true },
+        }));
+        if (unclaimed && !off) void api.panel.patch(panelId, { uiZoom: 1 });
       }}
       title={off ? t('Ctrl + 滚轮可放大这块面板') : t('点击还原到 100%')}
       tabIndex={-1}

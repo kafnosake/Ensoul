@@ -2,7 +2,7 @@ import React from 'react';
 import type { ChatMessage, Panel } from '../../../shared/types';
 import type { ToolStepMode } from '../../ui/theme';
 import { Message } from './Message';
-import { t } from '../../core/i18n';
+import { useLang } from '../../core/i18n';
 
 export function parseToolInfo(content: string) {
   const [headRaw, ...rest] = content.split('\n');
@@ -36,14 +36,10 @@ export function parseToolInfo(content: string) {
   return { verb, bad, out };
 }
 
-export interface ToolGroupProps {
+export interface ToolGroupProps extends Pick<React.ComponentProps<typeof Message>, 'onQuoteImage' | 'onEditUserMsg' | 'onResendUserMsg'> {
   tools: ChatMessage[];
   panel: Panel;
   stepMode: ToolStepMode;
-  onQuoteImage?: (imgUrl: string) => void;
-  onEditUserMsg?: (msgId: string, newText: string) => void;
-  /** 重新发送：与 Message 保持一致 —— 传的是正文（可带图），不是消息 id */
-  onResendUserMsg?: (content: string, images?: string[]) => void;
 }
 
 export const ToolGroup = React.memo(function ToolGroup({
@@ -54,6 +50,8 @@ export const ToolGroup = React.memo(function ToolGroup({
   onEditUserMsg,
   onResendUserMsg,
 }: ToolGroupProps) {
+  const { t } = useLang();
+  const [open, setOpen] = React.useState(false);
   if (tools.length === 0) return null;
 
   const count = tools.length;
@@ -71,8 +69,6 @@ export const ToolGroup = React.memo(function ToolGroup({
   const lastAt = tools[tools.length - 1].createdAt;
   const time = new Date(lastAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   const verbsSummary = verbList.slice(0, 4).join(', ') + (verbList.length > 4 ? '…' : '');
-
-  const [open, setOpen] = React.useState(false);
 
   return (
     <details

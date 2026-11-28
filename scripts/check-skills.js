@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 
 const APP_DIR = path.resolve(__dirname, '..');
-process.env.ENSOUL_WORKSPACE = path.resolve(process.argv[2] || 'D:\\WORK');
+process.env.ENSOUL_WORKSPACE = path.resolve(process.argv[2] || process.env.ENSOUL_WORKSPACE || process.cwd());
 
 const stub = (id, exports) => {
   const file = require.resolve(id);

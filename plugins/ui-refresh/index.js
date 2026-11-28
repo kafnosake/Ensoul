@@ -30,8 +30,7 @@
  * 判定的锚点是面板的 live —— 它的生命周期就是**整轮**（开跑挂上、轮末清掉，
  * 见核心 index.ts 的 setLiveStats），所以"没有面板在跑"就等于"它写完了"。
  * 取不到"轮末"这种事件，只能每秒看一眼（只读内存里那份快照，且只在有结果压着时才跑）。
- * 兜底：压过 MAX_HOLD_MS 还没等到轮末就先刷一次 —— 一轮可能跑几分钟（出图那种），
- * 总不能让界面上一直是旧的。
+ * 兜底：压过 MAX_HOLD_MS 还没等到轮末也会请求刷新。一旦到窗口本身，还要等本地编辑结束。
  *
  * ── 边界（故意的）────────────────────────────────────────────────────
  *
@@ -48,6 +47,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { fileURLToPath } = require('url');
 
 /** 改完等这么久没再动才动手：编辑器保存一次常常连着触发好几个事件 */
 const QUIET_MS = 800;
@@ -92,8 +92,8 @@ function relevant(rel) {
   const p = String(rel).split('\\').join('/');
   if (p.startsWith('dist/') || p.startsWith('node_modules/') || p.startsWith('.ensoul/') || p.startsWith('.')) return false;
   if (!EXTS.has(path.extname(p).toLowerCase())) return false;
-  // 插件的脑（index.js）住主进程，改了它不用重建界面；脸和皮才进构建
-  if (p.startsWith('plugins/')) return /^plugins\/[^/]+\/panel\.(tsx|css)$/.test(p);
+  // 插件的脑（*.js）住主进程，改了它不用重建界面；脸、弹窗与类型（.tsx/.ts/.css）才进渲染层构建
+  if (p.startsWith('plugins/')) return /^plugins\/[^/]+\/.*\.(tsx|ts|css)$/.test(p);
   return p.startsWith('src/renderer/') || p.startsWith('src/shared/');
 }
 
@@ -131,14 +131,13 @@ module.exports = {
     let building = false;
     let again = false;
     let fails = 0;
-    /** 上一次重建之后真刷新了几个窗口 —— 这个数字是"改动到底有没有上屏"的凭据 */
+    /** 上一次构建后接受刷新请求的窗口数。 */
     let lastReload = 0;
     let lastOut = '';
     /** 最近一次构建花了多少秒（压着的那次上屏时要写进状态文件） */
     let lastSecs = '0';
-    /** 已经构建好、但压着还没上屏 —— 等模型这一轮整个跑完再放出去 */
-    let held = false;
-    let heldAt = 0;
+    /** 最新一次构建待刷新的窗口。 */
+    let held = null;
     let holdTimer = null;
     const watchers = [];
 
@@ -154,7 +153,9 @@ module.exports = {
           fails
             ? `${lastOut.slice(-600)}`
             : held
-              ? t('界面已经构建好了，等这一轮跑完自动刷新窗口')
+              ? held.windows === null
+                ? t('界面已经构建好了，等这一轮跑完自动刷新窗口')
+                : `${t('界面待上屏')} · ${t('未保存')}`
               : t('界面源码改完会自动重建并刷新窗口'),
       });
     }
@@ -183,7 +184,6 @@ module.exports = {
           t('插件的 panel.tsx / panel.css）后不用要求用户构建或重启 —— 文件稳定且当前会话结束后，它请求共享构建服务完成类型门禁和界面构建。') +
           t('等你这一轮整个结束才一次性上屏（一轮里往往连改好几个文件，中途刷的全是半成品，') +
           t('还会把用户正看的滚动位置顶掉）。所以 read_logs 里看到「界面已重建」只等于编译过了，') +
-          t('看到「界面已上屏」才是真在窗口上了 —— 别对用户说"已经生效"，更别要求他点重启。') +
           t('只有改了 src/main 才必须真重启，那道确认要用户点。');
         return fails
           ? `${head}\n（上一次重建**失败**了，第 ${fails} 次，报错尾巴：\n\`\`\`\n${lastOut.slice(-800)}\n\`\`\`）`
@@ -208,56 +208,85 @@ module.exports = {
     }
 
     /**
-     * 构建好了，但模型这一轮还在跑：先压着，等它跑完再刷。
-     *
-     * 没有"轮末"的钩子可用，只能自己盯着 busy() 轮询 —— 每秒一次，读的是内存里那份
-     * 面板快照，而且只在有构建结果压着的时候才跑，不算负担。
+     * 有构建产物待上屏时，每秒检查一次。任务超时可以放行，编辑中的窗口始终由页面自己决定。
      */
     function holdUntilIdle() {
-      if (!held) {
-        held = true;
-        heldAt = Date.now();
-      }
       if (holdTimer) return;
       holdTimer = setInterval(() => {
-        const waited = Date.now() - heldAt;
-        if (busy() && waited < MAX_HOLD_MS) return;
-        clearInterval(holdTimer);
-        holdTimer = null;
-        flushHeld(waited >= MAX_HOLD_MS && busy() ? `压了 ${Math.round(waited / 1000)}s 还没等到轮末，先刷` : '等这一轮跑完才刷的');
+        if (building || !held) return;
+        const waited = Date.now() - held.at;
+        const running = busy();
+        if (running && waited < MAX_HOLD_MS) return;
+        const why = held.windows !== null
+          ? '编辑结束后'
+          : running ? `压了 ${Math.round(waited / 1000)}s 还没等到轮末` : '等这一轮跑完才刷的';
+        void flushHeld(why);
       }, HOLD_POLL_MS);
     }
 
-    /** 把压着的那次上屏放出去 */
-    function flushHeld(why) {
-      if (!held) return;
-      held = false;
-      const n = reload();
-      api.log(`界面已上屏（${why || t('等这一轮跑完才刷的')}），刷新了 ${n} 个窗口`);
-      note(true, lastSecs, '');
+    const rendererEntry = path.join(root, 'dist', 'renderer', 'index.html');
+    function applicationUrl(wc) {
+      const href = wc?.getURL();
+      try {
+        const url = new URL(href);
+        const mode = url.searchParams.get('mode');
+        if (url.protocol === 'file:' && path.relative(rendererEntry, fileURLToPath(url)) === '' &&
+            (mode === 'main' || mode === 'floating' || mode === 'widget')) return href;
+      } catch {
+        // 窗口可能尚未导航到应用界面。
+      }
+      return '';
     }
 
-    function reload() {
-      const e2 = safeRequire('electron');
-      const wins =
-        e2 && e2.BrowserWindow && typeof e2.BrowserWindow.getAllWindows === 'function'
-          ? e2.BrowserWindow.getAllWindows()
-          : [];
-      let n = 0;
-      for (const w of wins) {
-        try {
-          const wc = w && w.webContents;
-          if (!wc) continue;
-          // 一定要绕缓存：文件是新的，窗口里那份 html 可能还是旧的
-          if (typeof wc.reloadIgnoringCache === 'function') wc.reloadIgnoringCache();
-          else wc.reload();
-          n += 1;
-        } catch (err) {
-          api.log(`刷新窗口失败：${(err && err.message) || err}`);
-        }
+    async function requestRefresh(w) {
+      try {
+        const wc = w?.webContents;
+        if (!wc || wc.isDestroyed?.()) return 'outside';
+        const href = applicationUrl(wc);
+        if (!href) return 'outside';
+        // 执行时再次确认页面。检查输入和发起刷新在页面内同一回合完成。
+        const result = await wc.executeJavaScript(
+          `location.href === ${JSON.stringify(href)} && typeof window.__ensoulRequestRefresh === 'function'` +
+          ` ? window.__ensoulRequestRefresh() : 'unavailable'`,
+        );
+        return result === 'editing' || result === 'reloading' ? result : 'unavailable';
+      } catch (err) {
+        api.log(`刷新窗口失败：${(err && err.message) || err}`);
+        return 'unavailable';
       }
-      lastReload = n;
-      return n;
+    }
+
+    async function flushHeld(why) {
+      const update = held;
+      if (!update || update.refreshing || disposed) return;
+      update.refreshing = true;
+      const first = update.windows === null;
+      const windows = update.windows ?? el.BrowserWindow?.getAllWindows() ?? [];
+      const results = await Promise.all(windows.map(requestRefresh));
+      if (disposed || held !== update) return;
+
+      const ready = results.filter(result => result === 'reloading').length;
+      const unavailable = results.filter(result => result === 'unavailable').length;
+      lastReload += ready;
+      update.unavailable += unavailable;
+      update.windows = windows.filter((_, i) => results[i] === 'editing');
+      update.refreshing = false;
+      if (update.windows.length) {
+        if (first || ready || unavailable) {
+          api.log(`界面已重建，已请求刷新 ${lastReload} 个窗口，等待 ${update.windows.length} 个窗口完成编辑`);
+          note(true, lastSecs, '');
+        }
+        return;
+      }
+
+      held = null;
+      clearInterval(holdTimer);
+      holdTimer = null;
+      const skipped = update.unavailable ? `，${update.unavailable} 个窗口未能使用界面刷新保护，保留原界面` : '';
+      api.log(lastReload
+        ? `界面已重建，已请求 ${lastReload} 个窗口刷新（${why}）${skipped}`
+        : `界面已重建（${lastSecs}s），未刷新窗口${skipped}`);
+      note(true, lastSecs, '');
     }
 
     /** 最近一次结果落盘：想知道"到底重建了没有"，读这个文件就行，不用翻日志 */
@@ -274,7 +303,7 @@ module.exports = {
               fails,
               reloaded: lastReload,
               // 构建好了但压着没上屏（等模型这一轮跑完）：读这个文件的人别把它当"已生效"
-              held,
+              held: Boolean(held),
               out: String(out || '').slice(-1500),
             },
             null,
@@ -304,25 +333,21 @@ module.exports = {
         fails = 0;
         lastOut = '';
         lastSecs = secs;
+        held = { at: Date.now(), windows: null, refreshing: false, unavailable: 0 };
+        lastReload = 0;
+        holdUntilIdle();
         if (busy()) {
-          // 构建照做（模型自己要 read_logs 看编译过没过），但窗口先别动：
-          // 它这一轮还没写完，现在刷等于把半成品摆到用户眼前
           api.log(`界面已重建（${secs}s），先压着 —— 等这一轮跑完再上屏`);
-          holdUntilIdle();
+          note(true, secs, '');
         } else {
-          // 没人跑着（用户自己在编辑器里改的这类）：照旧立刻刷
-          if (holdTimer) clearInterval(holdTimer);
-          holdTimer = null;
-          held = false;
-          const n = reload();
-          api.log(`界面已重建（${secs}s），刷新了 ${n} 个窗口`);
+          await flushHeld('构建完成');
         }
       } else {
         fails += 1;
         lastOut = r.out;
         api.log(`界面重建失败（第 ${fails} 次，${secs}s）：\n${r.out}`);
+        note(false, secs, r.out);
       }
-      note(r.ok, secs, r.out);
 
       if (again) {
         again = false;
@@ -379,7 +404,7 @@ module.exports = {
       timer = null;
       if (holdTimer) clearInterval(holdTimer);
       holdTimer = null;
-      held = false;
+      held = null;
       for (const w of watchers) {
         try {
           w.close();

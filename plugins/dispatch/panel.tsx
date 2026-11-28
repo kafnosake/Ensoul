@@ -38,7 +38,10 @@ interface Card {
   pendingKits?: string[];
   hasPanel: boolean;
   /** 完成的工作 —— 确认有效的成功案例（存他工作区 work/名字/成功案例.json：只有做了什么+实现路径，没有上下文） */
-  cases: { at: number; work: string; how: string }[];
+  cases: { at: number; work: string; how: string; starred?: boolean }[];
+  /** **私人经验本** —— 他自己干过的活（自己记的 + 派单收工自动记的），只发标题 */
+  exp?: { at: number; title: string; starred?: boolean; ok?: boolean; from?: string }[];
+  expCount?: number;
   /** 学会的工作流 —— 跑通一条存一条（他自己的 learn 工具存的）：专属，可在这复制给别人 */
   learned?: { name: string; how: string; at: number }[];
   /** 调度中心合成好的总提示词（基础+部门简介+部门提示词+简介+职位提示词）—— 右栏预览用 */
@@ -71,7 +74,12 @@ interface Board {
   models: { pick: string; label: string }[];
   /** 可选的工具套件组 —— 面板画下拉用（含每组到底给了哪些工具） */
   kits: { key: string; label: string; when: string; tools: string[] }[];
-  feed: { at: number; text: string; ok: boolean }[];
+  /**
+   * 回执。**每条都带这次命令的 seq** —— 面板只认自己那一条：
+   * 另一张卡 / 别的操作的成功，不许算到这一张头上。
+   * 没带 seq 的是插件自己发的通知（如套件组生效、存了工作流），照旧当"后台回执"显示。
+   */
+  feed: { at: number; text: string; ok: boolean; seq?: number }[];
   /** 「这一下要打开谁」（设置里点「在调度中心中查看」时写进来的）—— 认过就回 clearFocus 销掉 */
   focus?: { id: string; at: number } | null;
 }
@@ -83,6 +91,7 @@ function parse(data: unknown): Board | null {
   if (!data || typeof data !== 'object') return null;
   const j = data as Partial<Board>;
   if (!Array.isArray(j.depts)) return null;
+  if (!Array.isArray(j.models)) j.models = [];
   if (!Array.isArray(j.kits)) j.kits = [];
   if (!Array.isArray(j.companies)) j.companies = [];
   return j as Board;
@@ -108,8 +117,15 @@ const initials = (name: string) => (String(name || '?').trim().slice(0, 1) || '?
 
 /** 命令排队：两次点击落在同一跳里也不会丢前一条（跟组件库同一套） */
 let chain: Promise<unknown> = Promise.resolve();
-function enqueue(fs: PanelFaceProps['fs'], payload: Record<string, unknown>) {
-  const run = async () => {
+/**
+ * 入队一条命令，**回这一次自己的结局**（`{ ok, error? }`），不是那条串行链的。
+ *
+ * 从前链尾挂的是 `.catch(() => {})`：写盘失败被吞掉、调用端拿不到结果 ——
+ * 于是"塞进去了"和"真写进去了"长得一模一样，界面就敢在点击那一刻显示"已保存"。
+ * 现在失败照旧不炸链（后一条还得能进去），但会把错误如实交回调用端。
+ */
+function enqueue(fs: PanelFaceProps['fs'], payload: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
+  const run = async (): Promise<{ ok: boolean; error?: string }> => {
     let cmds: unknown[] = [];
     try {
       const j = JSON.parse(await fs.read(CMD));
@@ -118,10 +134,15 @@ function enqueue(fs: PanelFaceProps['fs'], payload: Record<string, unknown>) {
       cmds = [];
     }
     cmds.push(payload);
-    await fs.write(CMD, JSON.stringify({ cmds: cmds.slice(-20) }));
+    const r = await fs.write(CMD, JSON.stringify({ cmds: cmds.slice(-20) }));
+    // 写结果拿到手才敢说成功：fs.write 回的是 { ok, error }
+    if (!r || r.ok !== true) return { ok: false, error: (r && r.error) || '' };
+    return { ok: true };
   };
-  chain = chain.then(run).catch(() => {});
-  return chain;
+  // 上一条失败不许把这一条也带下水：then 的第二个参数就是"前一条挂了也照样跑这一条"
+  const mine = chain.then(run, run);
+  chain = mine.catch(() => {});
+  return mine.catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
 }
 
 /**
@@ -156,7 +177,49 @@ type View =
   | { kind: 'company'; id: string } // 公司页：名字 / 简介 / 基础提示词 + 新建部门
   | { kind: 'dept'; name: string } // 部门页：简介 / 提示词（新建/挂载的入口在树的行右侧 ＋ ⧉）
   | { kind: 'emp'; id: string; from: string } // 员工卡；from = 在哪个部门点开的（兼职的人从那摘出）
-  | { kind: 'new'; dept: string }; // 新建员工（挂在哪；取消就退回那个部门页）
+  | { kind: 'new'; dept: string }; // 新建员工（挂在哪；取消就退回那个部门页
+
+/**
+ * 顶上那条提示。**请求态 / 成功态 / 失败态是三件事，不许再混成一句。**
+ *
+ * 从前 `send()` 一入队就 setNote(text) 就完事：命令只是落进了
+ * `.ensoul/state/dispatch.cmd.json`，插件下一跳才执行，还可能被业务拒绝
+ * （重名 / 空姓名 / 卡没了）—— 界面说"已保存"，工作区却还是旧卡。
+ */
+interface Note {
+  text: string;
+  /** ok = 真的存上了；bad = 这次没成（不自动消失）；info = 正在做 / 需要知道的一句 */
+  tone: 'info' | 'ok' | 'bad';
+  /** 失败时挂一个重试入口（目前只有保存角色卡这一种） */
+  retry?: boolean;
+}
+
+/**
+ * 一次保存等的是**哪一条命令**的回执。
+ *
+ * seq 对上才认：feed 里躺着的最新一条往往是别的卡、别的操作的 —— 拿它当自己这次的结果，
+ * 就是"别人的成功冒领"。
+ */
+interface SaveWait {
+  seq: number;
+  cardId: string;
+  name: string;
+  /** 提交那一刻草稿的指纹 —— 回执回来时拿它判"这之后又改了没" */
+  sig: string;
+}
+
+/** 入队后等回执的上限。超过就按"插件没认领"处理，别让"正在保存…"一直挂着 */
+const SAVE_WAIT_MS = 12000;
+
+/**
+ * 草稿指纹 —— **只用来判"提交之后有没有再改过"**，不参与任何写入。
+ * 头像按长度算：它可能是 400KB 的 data URL，整段塞进来比一遍纯属浪费。
+ */
+const draftSig = (c: Card): string =>
+  JSON.stringify([
+    c.id, c.name, c.intro, c.skills.join('，'), c.strength, c.model, c.prompt,
+    String(c.avatar || '').length, (c.kits || []).join(','),
+  ]);
 
 export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
   /**
@@ -184,7 +247,7 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
   const [addDeptCo, setAddDeptCo] = React.useState<string | null>(null);
   const [ndName, setNdName] = React.useState('');
   const [draft, setDraft] = React.useState<Card | null>(null); // 员工卡草稿（只在 view=emp 时有意义）
-  const [note, setNote] = React.useState('');
+  const [note, setNote] = React.useState<Note | null>(null);
   const [newCo, setNewCo] = React.useState('');
   /** 折叠状态：**各折各的**（数组）—— 点行只选中，箭头只管这一行的折叠，谁也不影响谁 */
   const [openCos, setOpenCos] = React.useState<string[]>(memoed ? memoed.openCos : []);
@@ -281,29 +344,203 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
     const hit = depts
       .map((d) => ({ from: d.name, card: [d.manager, ...d.members].filter(Boolean).find((c) => (c as Card).id === f.id) }))
       .find((x) => x.card);
-    if (hit && hit.card) {
+    if (f.id === '$new') {
+      setView({ kind: 'new', dept: '' });
+      setNote(null);
+    } else if (hit && hit.card) {
       setDraft(JSON.parse(JSON.stringify(hit.card)));
       setView({ kind: 'emp', id: f.id, from: hit.from });
-      setNote('');
+      setNote(null);
     }
     seq.current += 1;
     void enqueue(fs, { seq: Date.now() * 1000 + (seq.current % 1000), panelId: panel.id, cmd: 'clearFocus' });
   }, [board?.focus?.at]);
 
   const noteTimer = React.useRef<any>(null);
-  const send = (patch: Record<string, unknown>, text: string) => {
-    seq.current += 1;
-    void enqueue(fs, { seq: Date.now() * 1000 + (seq.current % 1000), panelId: panel.id, ...patch });
-    setNote(text);
+  /**
+   * 换一条提示。
+   *
+   * **失败态（和带重试入口的）一律不自动消失**：它后面还挂着一颗按钮，就是要用户下一手动它。
+   * 「正在做」4 秒、成功 8 秒之后自己收 —— 它们本来也就不该常驻，占着顶上那一行会挡住之后的后台回执。
+   */
+  const notify = (n: Note) => {
+    setNote(n);
     if (noteTimer.current) clearTimeout(noteTimer.current);
-    noteTimer.current = setTimeout(() => setNote(''), 4000);
+    const hold = n.tone === 'bad' || (n.tone === 'info' && !!n.retry);
+    noteTimer.current = hold ? null : setTimeout(() => setNote(null), n.tone === 'ok' ? 8000 : 4000);
   };
+
+  /**
+   * 塞一条命令进队列，**立刻显示"正在做"**（请求态，不是成功态）。
+   *
+   * 返回这次的 seq —— 要认回执的调用方（存角色卡）拿它对账。
+   * 入队本身失败（命令文件都没写进去）当场翻成失败态：那一下根本没发生，
+   * 不能留着"正在做…"骗人。
+   */
+  const send = (patch: Record<string, unknown>, text: string, onError?: () => void): number => {
+    seq.current += 1;
+    const mySeq = Date.now() * 1000 + (seq.current % 1000);
+    notify({ text, tone: 'info' });
+    void enqueue(fs, { seq: mySeq, panelId: panel.id, ...patch }).then((r) => {
+      if (r.ok) return;
+      onError?.();
+      notify({
+        text: t('命令没写进队列（{e}）—— 这一步没发生，再点一次。', { e: r.error || '写盘失败' }),
+        tone: 'bad',
+      });
+    });
+    return mySeq;
+  };
+
+  /** 草稿的最新一份（重试时要用**现在屏幕上**的，不是提交那一刻的） */
+  const draftRef = React.useRef<Card | null>(null);
+  draftRef.current = draft;
+  /** 这次保存还在等哪一条回执；等不到 / 等到了都清掉 */
+  const saveWait = React.useRef<SaveWait | null>(null);
+  /** 这一次保存的"再存一遍"动作 —— 回执落地时挂到失败提示上（用的是**当下**的草稿） */
+  const saveRetry = React.useRef<(() => void) | null>(null);
+  const saveTimer = React.useRef<any>(null);
+  /** 失败提示上那颗「重试」按什么 —— 只在提示还带着 retry 时有效 */
+  const retryRef = React.useRef<(() => void) | null>(null);
+
+  /**
+   * 收这一次保存的账（成功 / 失败都走这儿）。
+   * `retry` 给了就挂到提示上那颗按钮上；没给就说明这一下没有可重试的东西（比如已经成功了）。
+   */
+  const settleSave = (n: Note, retry?: () => void) => {
+    saveWait.current = null;
+    retryRef.current = retry || null;
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    notify(n);
+  };
+
+  /** 卸载时别让那两个计时器在面板没了之后还去 setNote */
+  React.useEffect(
+    () => () => {
+      if (noteTimer.current) clearTimeout(noteTimer.current);
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+    },
+    [],
+  );
+
+  /**
+   * 存角色卡 —— **点一下不等于存上了**。
+   *
+   * 入队只证明"命令排进去了"；真正的结果要看插件那条回执：它可能被业务拒绝
+   * （重名 / 空姓名 / 卡没了），也可能写盘就失败。所以这里的顺序是：
+   *   入队 → `saveWait` 记下这次的 seq 与草稿指纹 → 显示「等保存确认」
+   *   → 看板里出现**同 seq** 的那条回执才收账（见下面那个 effect）
+   * 别人的回执（另一张卡、别的操作）seq 对不上，一个字都不算在这一张头上。
+   */
+  const saveCard = (card: Card) => {
+    seq.current += 1;
+    const mySeq = Date.now() * 1000 + (seq.current % 1000);
+    const wait: SaveWait = { seq: mySeq, cardId: card.id, name: card.name, sig: draftSig(card) };
+    saveWait.current = wait;
+    const retry = () => {
+      const now = draftRef.current;
+      if (now && now.id === wait.cardId) saveCard(now);
+    };
+    saveRetry.current = retry;
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      if (!saveWait.current || saveWait.current.seq !== wait.seq) return;
+      settleSave(
+        {
+          text: t('没等到「{name}」的保存确认（{s} 秒内没有回执）—— 卡还没改成，草稿还在，可以再存一次。', {
+            name: wait.name,
+            s: Math.round(SAVE_WAIT_MS / 1000),
+          }),
+          tone: 'bad',
+          retry: true,
+        },
+        retry,
+      );
+    }, SAVE_WAIT_MS);
+    notify({ text: t('正在保存「{name}」的角色卡…（等插件确认）', { name: wait.name }), tone: 'info' });
+    void enqueue(fs, {
+      seq: mySeq,
+      panelId: panel.id,
+      cmd: 'saveCard',
+      id: card.id,
+      name: card.name,
+      intro: card.intro,
+      skills: card.skills.join('，'),
+      strength: card.strength,
+      model: card.model,
+      prompt: card.prompt,
+      avatar: card.avatar,
+      kits: card.kits || [],
+    }).then((r) => {
+      if (r.ok) return;
+      if (!saveWait.current || saveWait.current.seq !== mySeq) return;
+      settleSave(
+        {
+          text: t('「{name}」的命令没写进队列（{e}）—— 卡还没改成，草稿还在，可以再存一次。', {
+            name: wait.name,
+            e: r.error || '写盘失败',
+          }),
+          tone: 'bad',
+          retry: true,
+        },
+        retry,
+      );
+    });
+  };
+
+  /**
+   * **只认自己那一条回执**：看板里出现 `seq` 与本次保存一致的那条才算数。
+   *
+   * 三件必须分清：
+   *   · 成功 —— 这条命令真跑完了，卡已落盘；
+   *   · 业务拒绝 —— 插件如实回了 ok:false（重名 / 空姓名 / 卡没了），把它的原话摆出来；
+   *   · 迟迟没回执 —— 由 `saveCard` 里的 12 秒计时器负责，不在这里。
+   * 另外：**回执回来时草稿已经又改过**（指纹对不上），说明存下的是旧版本 ——
+   * 这时不许说"已保存"了事，得说清"屏幕这份还没存"。
+   */
+  React.useEffect(() => {
+    const w = saveWait.current;
+    if (!w) return;
+    const hit = (board?.feed || []).filter((f) => Number(f.seq) === w.seq).pop();
+    if (!hit) return;
+    const now = draftRef.current;
+    const sameCard = !!now && now.id === w.cardId;
+    const editedSince = sameCard && draftSig(now as Card) !== w.sig;
+    /** 重试只对"还是这张卡、草稿还在"有意义 —— 换了页面重试就没对象了 */
+    const again = sameCard ? saveRetry.current ?? undefined : undefined;
+    if (hit.ok === false) {
+      settleSave(
+        { text: t('「{name}」没存上：{why}', { name: w.name, why: hit.text }), tone: 'bad', retry: !!again },
+        again,
+      );
+      return;
+    }
+    if (editedSince) {
+      // 存下去的确实是当时那一版，但屏幕上又改了 —— 不能说"已保存"就完事
+      settleSave(
+        {
+          text: t('「{name}」提交的那一版已保存；你之后又改了，现在屏幕上这份还没存 —— 再存一次。', { name: w.name }),
+          tone: 'info',
+          retry: !!again,
+        },
+        again,
+      );
+      return;
+    }
+    settleSave({ text: hit.text, tone: 'ok' });
+  }, [board?.feed]);
 
   /** 点开一个人：把他的卡拷进草稿（之后改的是草稿，保存才写回去）。from = 他在树上的哪个部门下 */
   const open = (c: Card, from: string) => {
     setDraft(JSON.parse(JSON.stringify(c)));
     setView({ kind: 'emp', id: c.id, from });
-    setNote('');
+    setNote(null);
+    // 换了页面，上一条提示的重试对象就不存在了 —— 别让那颗按钮指回上一张卡
+    retryRef.current = null;
+    saveRetry.current = null;
   };
   /** 新建 / 挂载的取消与完成都退回**进来时那个部门页** —— 不会露出生疏的"下一层页面" */
   const backToDept = (name: string) => setView({ kind: 'dept', name });
@@ -317,12 +554,11 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
   };
 
   // 回执 / 提示展示逻辑：
-  // 1. lastFeed 增加过期机制（8 秒内才算新鲜回执，超时不再显示）
-  // 2. 本地操作触发的 note 具有最高优先级；无本地操作时才展示后台回执
+  // 1. 自己这一下触发的 note 有最高优先级（它可能是"正在做/成功/失败"三态之一）
+  // 2. 没有本地提示时才展示后台回执（8 秒内才算新鲜，超时不再显示）
   const rawFeed = board?.feed?.length ? board.feed[board.feed.length - 1] : null;
   const lastFeed = rawFeed && (Date.now() - (Number(rawFeed.at) || 0) < 8000) ? rawFeed : null;
-  const activeText = note || (lastFeed ? lastFeed.text : '');
-  const isBad = !note && lastFeed ? lastFeed.ok === false : false;
+  const shown: Note | null = note || (lastFeed ? { text: lastFeed.text, tone: lastFeed.ok === false ? 'bad' : 'ok' } : null);
 
   if (board === undefined) {
     return (
@@ -352,9 +588,20 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
         <div className="dp-stats">
           {t('{c} 家公司 · {d} 个部门 · {n} 名员工 · 一人一张角色卡', { c: companies.length, d: depts.length, n: total })}
         </div>
-        {activeText ? (
-          <div className={`dp-note${isBad ? ' bad' : ''}`}>
-            {activeText}
+        {board && <button className="dp-primary dp-add-person" onClick={() => {
+          setView({ kind: 'new', dept: view?.kind === 'dept' ? view.name : '' });
+          setNote(null);
+        }}>{t('新建员工')}</button>}
+        {/* 顶上那一条：请求态 / 成功态 / 失败态。失败态**不会自己消失**，还带一颗「重试」——
+            草稿一直都在（这块面板里那棵树没动过），重试就是把现在屏幕上这份再存一次 */}
+        {shown ? (
+          <div className={`dp-note${shown.tone === 'bad' ? ' bad' : ''}`}>
+            {shown.text}
+            {shown.retry && retryRef.current ? (
+              <button className="dp-mini dp-retry" onClick={() => retryRef.current && retryRef.current()}>
+                {t('重试保存')}
+              </button>
+            ) : null}
           </div>
         ) : null}
         {/* 快照读坏了 —— 必须说出来：不说的话，界面看着就是"编制空了" */}
@@ -389,7 +636,7 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
                   onClick={() => {
                     setView({ kind: 'company', id: co.id });
                     setDraft(null);
-                    setNote('');
+                    setNote(null);
                     setOpenCos((s) => (s.includes(co.id) ? s : [...s, co.id]));
                   }}
                 >
@@ -453,7 +700,7 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
                             onClick={() => {
                               setView({ kind: 'dept', name: d.name });
                               setDraft(null);
-                              setNote('');
+                              setNote(null);
                               setOpenDepts((s) => (s.includes(d.name) ? s : [...s, d.name]));
                             }}
                           >
@@ -524,7 +771,7 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
           <div className="dp-newdept">
             <input
               value={newCo}
-              placeholder={t('新公司名，如「星海互动」')}
+              placeholder={t('公司名')}
               onChange={(e) => setNewCo(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && newCo.trim()) {
@@ -547,32 +794,19 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
 
         {/* ------------------------------------------------ 中：当前页面（同时只有一张） */}
         <div className="dp-card">
-          {!companies.length ? (
+          {!companies.length && view?.kind !== 'new' ? (
             <div className="dp-empty">
-              {t('编制还是空的。先在左栏建一家公司 —— 再往里加部门，部门会**连经理一起建出来**。')}
+              {t('点击「新建员工」，填写姓名和职责即可开始。')}
             </div>
           ) : view?.kind === 'new' ? (
             <NewAgent
+              key={view.dept}
+              board={board!}
               dept={view.dept}
-              models={board.models}
-              onCancel={() => backToDept(view.dept)}
-              onSave={(c) => {
-                send(
-                  {
-                    cmd: 'addAgent',
-                    dept: view.dept,
-                    name: c.name,
-                    intro: c.intro,
-                    skills: c.skills.join('，'),
-                    strength: c.strength,
-                    model: c.model,
-                    prompt: c.prompt,
-                    avatar: c.avatar,
-                  },
-                  t('正在为「{name}」建角色卡…', { name: c.name }),
-                );
-                backToDept(view.dept);
-              }}
+              onCancel={() => view.dept ? backToDept(view.dept) : setView(null)}
+              onSave={(fields, fail) => send({ ...fields, cmd: 'addAgent', openPanel: false, createDefaultDept: true },
+                t('正在创建员工…'), fail)}
+              onCreated={c => open(c, c.dept)}
             />
           ) : coSel ? (
             <CompanyEditor
@@ -593,9 +827,9 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
           ) : sel && view?.kind === 'emp' ? (
             <CardEditor
               key={sel.id}
-              kits={board.kits}
+              kits={board?.kits ?? []}
               card={sel}
-              models={board.models}
+              models={board?.models ?? []}
               people={depts.flatMap((d) => [d.manager, ...d.members]).filter(Boolean) as Card[]}
               onCopy={(from, to, name) =>
                 send({ cmd: 'copySkill', from, to, name }, `正在把「${name}」复制过去…`)
@@ -611,23 +845,7 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
                     }
                   : undefined
               }
-              onSave={() =>
-                send(
-                  {
-                    cmd: 'saveCard',
-                    id: sel.id,
-                    name: sel.name,
-                    intro: sel.intro,
-                    skills: sel.skills.join('，'),
-                    strength: sel.strength,
-                    model: sel.model,
-                    prompt: sel.prompt,
-                    avatar: sel.avatar,
-                    kits: sel.kits || [],
-                  },
-                  t('已保存「{name}」的角色卡…', { name: sel.name }),
-                )
-              }
+              onSave={() => saveCard(sel)}
               onRemove={() => {
                 if (window.confirm(`把「${sel.name}」移出编制？（角色卡会删掉，他那块面板还开着）`)) {
                   send({ cmd: 'removeAgent', id: sel.id }, `正在移除「${sel.name}」…`);
@@ -639,20 +857,11 @@ export default function DispatchPanel({ panel, fs }: PanelFaceProps) {
             />
           ) : (
             <div className="dp-empty">
-              {t('左边点公司改它的名字/简介/基础提示词、点部门改部门简介/提示词、点一个人改他的卡 —— 右边始终是他最终收到的总提示词。')}
-              <br />
-              <br />
-              {board.models.length ? '' : t('（提示：模型清单是空的，先去设置里配一个提供方，角色卡才能指定模型。）')}
+              {t('选一名员工查看职责，或点「新建员工」。')}
             </div>
           )}
+          {sel && view?.kind === 'emp' && <PromptPane card={sel} board={board!} />}
         </div>
-
-        {/* 右：总提示词（只读预览 —— 定义在左栏和中间） */}
-        <PromptPane
-          key={sel?.id || 'none'}
-          card={sel}
-          board={board}
-        />
       </div>
     </div>
   );
@@ -703,12 +912,12 @@ function CompanyEditor({ co, onSave }: { co: Co; onSave(name: string, intro: str
             placeholder={t('公司是干什么的、怎么运转（一两句话）')}
             onChange={(e) => setIntro(e.target.value)}
           />
-          <div className="dp-help">{t('跟在基础提示词后面，全公司的人都吃这一段。')}</div>
+          <div className="dp-help">{t('公司简介对全体员工可见。')}</div>
         </div>
       </div>
 
       <div className="dp-field">
-        <label>{t('基础提示词')}</label>
+        <label>{t('公司规则')}</label>
         <div className="dp-in">
           <textarea
             className="prompt"
@@ -716,7 +925,7 @@ function CompanyEditor({ co, onSave }: { co: Co; onSave(name: string, intro: str
             placeholder={t('全体员工的通用几条：怎么干活、不许虚报、排版……')}
             onChange={(e) => setBase(e.target.value)}
           />
-          <div className="dp-help">{t('只写全员共用的；部门的事写在部门、岗位的事写在卡上 —— 各段不重复。')}</div>
+          <div className="dp-help">{t('全公司共用。规则冲突时，公司优先，其次是主部门，最后是员工。')}</div>
         </div>
       </div>
 
@@ -760,8 +969,7 @@ function DeptEditor({
     <React.Fragment>
       <div className="dp-card-head">
         <div>
-          <div className="dp-card-title">{name} · 部门提示词</div>
-          <div className="dp-card-sub">{t('本部门合成时的第二、三段 —— 简介')}{intro.length} 字 · 提示词 {prompt.length} 字</div>
+          <div className="dp-card-title">{name}</div>
         </div>
       </div>
       <div className="dp-field">
@@ -769,14 +977,15 @@ function DeptEditor({
         <div className="dp-in">
           <textarea
             value={i}
-            placeholder={t('这个组怎么运转、用什么工作流（如：出图走无限画布 + ComfyUI 接口）')}
+            placeholder={t('说明部门职责和工作流程')}
             onChange={(e) => setI(e.target.value)}
           />
           <div className="dp-help">{t('经理和员工都吃这一段。')}</div>
         </div>
       </div>
+      <details className="dp-fold"><summary>{t('自定义部门规则')}{p.trim() ? ' · ' + t('已设置') : ''}</summary>
       <div className="dp-field">
-        <label>{t('部门提示词')}</label>
+        <label>{t('部门规则')}</label>
         <div className="dp-in">
           <textarea
             value={p}
@@ -786,6 +995,7 @@ function DeptEditor({
           <div className="dp-help">{t('只发给员工 —— 经理挑人派活，不吃这段。')}</div>
         </div>
       </div>
+      </details>
       <div className="dp-card-foot">
         <button className="dp-primary" disabled={!dirty} onClick={() => onSave(i, p)}>
           {t('保存（本部门重算）')}
@@ -796,38 +1006,20 @@ function DeptEditor({
   );
 }
 
-/**
- * 右栏：这个人**最终收到的**总提示词 —— **只预览，不在这儿定义**。
- * 定义入口在左栏：公司行改基础提示词、部门行改部门简介/提示词、中间角色卡改简介/职位提示词。
- * 合成在插件主进程做（composePrompt），脸只管展示，两边不重复实现。
- */
-function PromptPane({ card, board }: { card: Card | null; board: Board }) {
-  // 预览要拿**看板上最新那份**（card 是打开时拷的草稿，存完不会自己刷新）
-  const fresh = card
-    ? (board.depts.flatMap((d) => [d.manager, ...d.members]).find((c) => c && c.id === card.id) ?? null)
-    : null;
-  const composed = fresh?.composed || '';
-
-  return (
-    <div className="dp-prompt">
-      <div className="dp-pt-head">
-        总提示词 {composed ? <span className="dp-pt-count">{composed.length} 字</span> : null}
-      </div>
-
-      <div className="dp-pt-sec grow">
-        <div className="dp-pt-label">{t('合成结果（他实际收到的）')}</div>
-        <pre className="dp-pt-prev">
-          {card
-            ? composed || t('（还没合成 —— 保存任意一段就会生成）')
-            : t('左边点一个员工，这里显示他最终收到的总提示词。')}
-        </pre>
-        <div className="dp-help">
-          {t('固定顺序：基础提示词 → 姓名 → 简介 → 隶属公司 → 部门 → 职能（职位提示词）——')}
-          {t('改公司 / 部门 / 角色卡上任意一段，这里自动重算。')}
-        </div>
-      </div>
-    </div>
-  );
+function PromptPane({ card, board }: { card: Card; board: Board }) {
+  const dept = board.depts.find(d => d.name === card.dept);
+  const co = board.companies.find(c => c.id === dept?.company);
+  const saved = dept && [dept.manager, ...dept.members].find(c => c?.id === card.id);
+  return <details className="dp-fold">
+    <summary>{t('规则来源')}</summary>
+    <dl className="dp-rules">
+      <dt>{t('公司规则')} · {co?.name}</dt><dd>{co?.base || board.base}</dd>
+      <dt>{t('部门规则')} · {card.dept}</dt>
+      <dd>{card.role === 'manager' ? t('经理使用公司和个人规则。') : dept?.prompt || t('未设置')}</dd>
+      <dt>{t('员工规则')} · {card.name}</dt><dd>{card.prompt || t('未设置')}</dd>
+    </dl>
+    {saved?.composed && <details><summary>{t('上次保存的岗位提示词')}</summary><pre className="dp-pt-prev">{saved.composed}</pre></details>}
+  </details>;
 }
 
 /** 组织树里的一行：头像 + 名字（经理挂个标签），头像是上传过的就显示图 */function EmpRow({ c, on, onClick }: { c: Card; on: boolean; onClick(): void }) {
@@ -1069,37 +1261,7 @@ function CardEditor({
       </div>
 
       <div className="dp-field">
-        <label>{t('简介')}</label>
-        <div className="dp-in">
-          <textarea value={card.intro} placeholder={t('这个人是干什么的，一句话')} onChange={(e) => set({ intro: e.target.value })} />
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('能力范围')}</label>
-        <div className="dp-in">
-          <input
-            type="text"
-            value={card.skills.join('，')}
-            placeholder={t('逗号分隔：角色立绘，场景概念图，UI图标')}
-            onChange={(e) => set({ skills: e.target.value.split(/[，,、]/).map((s) => s.trim()).filter(Boolean) })}
-          />
-          <div className="dp-help">{t('写能被需求直接命中的词 —— 派单和经理挑人都照它认。')}</div>
-        </div>
-      </div>
-
-      {/* 特长只给员工 —— 经理挑人派活，这栏对他没意义（职位提示词经理照写，在下面） */}
-      {card.role === 'manager' ? null : (
-        <div className="dp-field">
-          <label>{t('特长')}</label>
-          <div className="dp-in">
-            <input type="text" value={card.strength} placeholder={t('最拿手的那一手')} onChange={(e) => set({ strength: e.target.value })} />
-          </div>
-        </div>
-      )}
-
-      <div className="dp-field">
-        <label>{t('固定模型')}</label>
+        <label>{t('推理模型')}</label>
         <div className="dp-in">
           <select value={card.model} onChange={(e) => set({ model: e.target.value })}>
             <option value="">{t('（没指定 —— 开不了工）')}</option>
@@ -1110,11 +1272,36 @@ function CardEditor({
             ))}
           </select>
           <div className="dp-help">
-            {t('这个岗位**固定**用这只模型，会话区不给换 —— 模型是岗位的属性，不是每次随手挑的。')}
+            {t('负责理解任务和调用工具。')}
           </div>
         </div>
       </div>
 
+      <div className="dp-field">
+        <label>{t('岗位职责')}</label>
+        <div className="dp-in">
+          <textarea value={card.intro} placeholder={t('用一句话写他负责的工作')} onChange={e => set({intro:e.target.value})} />
+        </div>
+      </div>
+      <details className="dp-fold"><summary>{t('自定义员工规则')}{card.prompt.trim() ? ' · ' + t('已设置') : ''}</summary>
+      {/* 职位提示词：**经理也写** —— 挑人标准、派单写法、回执要求就是他的职位本身（saveCard 已放行） */}
+      <div className="dp-field">
+        <label>{t('员工规则')}</label>
+        <div className="dp-in">
+          <textarea
+            className="prompt"
+            value={card.prompt}
+            placeholder={t('他是谁、接什么活、不接什么、交付到哪……')}
+            onChange={(e) => set({ prompt: e.target.value })}
+          />
+          <div className="dp-help">
+            {t('有额外的交付格式或业务约束时填写。')}
+          </div>
+        </div>
+      </div>
+
+      </details>
+      <details className="dp-fold"><summary>{t('工具与权限')}</summary>
       {/* 工具套件组：**这是每轮都要重发一遍的固定税** —— 一个人只该拿到他岗位真用得上的那几个。
           清单在轮与轮之间换（下一轮就生效），正在跑的那一轮不受影响。 */}
       <div className="dp-field">
@@ -1156,21 +1343,30 @@ function CardEditor({
         </div>
       </div>
 
-      {/* 职位提示词：**经理也写** —— 挑人标准、派单写法、回执要求就是他的职位本身（saveCard 已放行） */}
+      </details>
+      <details className="dp-fold"><summary>{t('员工资料与经验')}</summary>
       <div className="dp-field">
-        <label>{t('职位提示词')}</label>
+        <label>{t('能力范围')}</label>
         <div className="dp-in">
-          <textarea
-            className="prompt"
-            value={card.prompt}
-            placeholder={t('他是谁、接什么活、不接什么、交付到哪……')}
-            onChange={(e) => set({ prompt: e.target.value })}
+          <input
+            type="text"
+            value={card.skills.join('，')}
+            placeholder={t('逗号分隔：角色立绘，场景概念图，UI图标')}
+            onChange={(e) => set({ skills: e.target.value.split(/[，,、]/).map((s) => s.trim()).filter(Boolean) })}
           />
-          <div className="dp-help">
-            {t('只写他**自己**那一份 —— 它和基础/部门/简介几段一起合成总提示词（右栏可预览），各段不重复。')}
-          </div>
+          <div className="dp-help">{t('写能被需求直接命中的词 —— 派单和经理挑人都照它认。')}</div>
         </div>
       </div>
+
+      {/* 特长只给员工 —— 经理挑人派活，这栏对他没意义（职位提示词经理照写，在下面） */}
+      {card.role === 'manager' ? null : (
+        <div className="dp-field">
+          <label>{t('特长')}</label>
+          <div className="dp-in">
+            <input type="text" value={card.strength} placeholder={t('最拿手的那一手')} onChange={(e) => set({ strength: e.target.value })} />
+          </div>
+        </div>
+      )}
 
       {/* 学会的工作流：经历 + 能力范围各一份，专属；要用就在这复制给谁 */}
       {card.role !== 'manager' && (card.learned || []).length ? (
@@ -1209,6 +1405,31 @@ function CardEditor({
         </div>
       ) : null}
 
+      {card.exp && card.exp.length ? (
+        <div className="dp-field">
+          <label>
+            {t('私人经验（{n} 条）', { n: card.expCount ?? card.exp.length })}
+          </label>
+          <div className="dp-in">
+            <ul className="dp-hist">
+              {card.exp.map((e, i) => (
+                <li key={`x${i}`}>
+                  <time>{e.at ? new Date(e.at).toLocaleDateString('zh-CN') : ''}</time>
+                  {' '}
+                  {e.starred ? '⭐ ' : ''}
+                  {e.ok === false ? '✗ ' : ''}
+                  {e.title}
+                  {e.from ? <div className="dp-case-how">{e.from === 'self' ? t('自己派的分身') : e.from === 'manual' ? t('自己记的') : t('派单收工自动记')}</div> : null}
+                </li>
+              ))}
+            </ul>
+            <div className="dp-help">
+              {t('这是他**一个人**的账：只落 .ensoul/state/experience/姓名.json，**不进**全公司技能库。派单收工时自动记，用户让他记的时候他也会自己补。经理派活前用 recall({"emp":"姓名","q":"关键词"}) 查的就是这份。')}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {card.cases && card.cases.length ? (
         <div className="dp-field">
           <label>{t('完成的工作')}</label>
@@ -1227,6 +1448,8 @@ function CardEditor({
           </div>
         </div>
       ) : null}
+
+      </details>
 
       <div className="dp-card-foot">
         <button className="dp-primary" onClick={onSave}>
@@ -1252,137 +1475,76 @@ function CardEditor({
 }
 
 /** 新员工：先填卡，保存时一并建卡 + 开工作面 */
-function NewAgent({
-  dept,
-  models,
-  onCancel,
-  onSave,
-}: {
+function NewAgent({ dept, board, onCancel, onSave, onCreated }: {
   dept: string;
-  models: { pick: string; label: string }[];
+  board: Board;
   onCancel(): void;
-  onSave(c: { name: string; intro: string; skills: string[]; strength: string; model: string; prompt: string; avatar: string }): void;
+  onSave(fields: Record<string, unknown>, fail: () => void): number;
+  onCreated(c: Card): void;
 }) {
   const [name, setName] = React.useState('');
-  const [intro, setIntro] = React.useState('');
-  const [skills, setSkills] = React.useState('');
-  const [strength, setStrength] = React.useState('');
-  const [model, setModel] = React.useState('');
-  const [prompt, setPrompt] = React.useState('');
-  const [avatar, setAvatar] = React.useState('');
-  const fileRef = React.useRef<HTMLInputElement>(null);
-
-  const pickAvatar = (f: File | null) => {
-    if (!f) return;
-    /** 同上：这里只挑图，落盘与"卡上不留 base64"由插件的 writeCard 负责 */
-    const r = new FileReader();
-    r.onload = () => {
-      const url = String(r.result || '');
-      if (url.length > 400 * 1024) {
-        window.alert(t('这张图太大了（超过 400KB）—— 换一张小点的。'));
-        return;
-      }
-      setAvatar(url);
-    };
-    r.readAsDataURL(f);
+  const [duty, setDuty] = React.useState('');
+  const [model, setModel] = React.useState(board.models.length === 1 ? board.models[0].pick : '');
+  const [kits, setKits] = React.useState<string[]>([]);
+  const [group, setGroup] = React.useState(dept ? 'd:' + dept : 'c:' + (board.companies[0]?.id || ''));
+  const [waiting, setWaiting] = React.useState(0);
+  const [error, setError] = React.useState('');
+  React.useEffect(() => {
+    if (!waiting) return;
+    const receipt = board.feed.find(f => f.seq === waiting);
+    if (!receipt) return;
+    setWaiting(0);
+    if (!receipt.ok) { setError(receipt.text); return; }
+    const person = board.depts.flatMap(d => d.members).find(c => c.name === name.trim());
+    if (person) onCreated(person);
+    else onCancel();
+  }, [waiting, board, name, onCreated, onCancel]);
+  React.useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => {
+      setWaiting(0);
+      setError(t('尚未收到创建回执，请查看名册后重试。'));
+    }, SAVE_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (waiting || !name.trim()) return;
+    setError('');
+    const selectedDept = group.startsWith('d:') ? group.slice(2) : '';
+    const company = selectedDept ? board.depts.find(d => d.name === selectedDept)?.company : group.slice(2);
+    setWaiting(onSave({ name: name.trim(), intro: duty.trim(), dept: selectedDept, company, model, kits }, () => setWaiting(0)));
   };
-
-  return (
-    <React.Fragment>
-      <div className="dp-card-head">
-        <div className="dp-avwrap" onClick={() => fileRef.current?.click()} title={t('点一下传头像')}>
-          {avatar ? (
-            <img className="dp-av big" src={avatar} alt="" />
-          ) : (
-            <span className="dp-av big ghost">＋</span>
-          )}
-          <input ref={fileRef} type="file" accept="image/*" onChange={(e) => pickAvatar(e.target.files?.[0] ?? null)} />
-        </div>
-        <div>
-          <div className="dp-card-title">{t('新员工')}</div>
-          <div className="dp-card-sub">{t('加入')}{dept} · 建卡的同时把工作面开出来</div>
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('姓名')}</label>
-        <div className="dp-in">
-          <input type="text" autoFocus value={name} placeholder={t('如「原画师」')} onChange={(e) => setName(e.target.value)} />
-          <div className="dp-help">{t('路由认这个名字 —— 要唯一。')}</div>
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('简介')}</label>
-        <div className="dp-in">
-          <textarea value={intro} placeholder={t('这个人是干什么的，一句话')} onChange={(e) => setIntro(e.target.value)} />
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('能力范围')}</label>
-        <div className="dp-in">
-          <input type="text" value={skills} placeholder={t('角色立绘，场景概念图，UI图标')} onChange={(e) => setSkills(e.target.value)} />
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('特长')}</label>
-        <div className="dp-in">
-          <input type="text" value={strength} placeholder={t('最拿手的那一手')} onChange={(e) => setStrength(e.target.value)} />
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('固定模型')}</label>
-        <div className="dp-in">
-          <select value={model} onChange={(e) => setModel(e.target.value)}>
-            <option value="">{t('（没指定 —— 开不了工）')}</option>
-            {models.map((m) => (
-              <option key={m.pick} value={m.pick}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <div className="dp-field">
-        <label>{t('专属提示词')}</label>
-        <div className="dp-in">
-          <textarea
-            className="prompt"
-            value={prompt}
-            placeholder={t('他是谁、接什么活、不接什么、交付到哪……')}
-            onChange={(e) => setPrompt(e.target.value)}
-          />
-          <div className="dp-help">{t('只写他自己那一份；通用提示词每轮由系统另外叠。')}</div>
-        </div>
-      </div>
-
-      <div className="dp-card-foot">
-        <button
-          className="dp-primary"
-          disabled={!name.trim()}
-          onClick={() =>
-            onSave({
-              name: name.trim(),
-              intro,
-              skills: skills.split(/[，,、]/).map((s) => s.trim()).filter(Boolean),
-              strength,
-              model,
-              prompt,
-              avatar,
-            })
-          }
-        >
-          建卡并开工
-        </button>
-        <button className="dp-danger" onClick={onCancel}>
-          取消
-        </button>
-        {!model ? <span className="dp-foot-note">{t('没指定模型的话，卡会建好，但工作面先不开。')}</span> : null}
-      </div>
-    </React.Fragment>
-  );
+  return <form className="dp-create" onSubmit={submit}>
+    <h2>{t('新建员工')}</h2>
+    <fieldset disabled={!!waiting}>
+      <label>{t('姓名')}<input type="text" required autoFocus value={name} onChange={e => setName(e.target.value)} /></label>
+      <label>{t('岗位职责')}<input type="text" value={duty} onChange={e => setDuty(e.target.value)}
+        placeholder={t('例如：把参考图缩成商品缩略图')} /></label>
+      <label>{t('推理模型')}<select value={model} onChange={e => setModel(e.target.value)}>
+        <option value="">{t('稍后指定')}</option>
+        {board.models.map(m => <option key={m.pick} value={m.pick}>{m.label}</option>)}
+      </select></label>
+      <details className="dp-fold"><summary>{t('部门与工具权限')}</summary>
+      {board.companies.length > 0 && <label>{t('所属部门')}<select value={group} onChange={e => setGroup(e.target.value)}>
+        {board.companies.map(co => {
+          const groups = board.depts.filter(d => d.company === co.id);
+          return <optgroup key={co.id} label={co.name}>
+            <option value={'c:' + co.id}>{t('自动归入通用部门')}</option>
+            {groups.map(d => <option key={d.name} value={'d:' + d.name}>{d.name}</option>)}
+          </optgroup>;
+        })}
+      </select></label>}
+      {board.kits.length > 0 && <details className="dp-fold"><summary>{t('工具权限')} · {kits.length || t('按岗位分配')}</summary>
+        {board.kits.map(k => <label key={k.key} className="dp-kit"><input type="checkbox" checked={kits.includes(k.key)}
+          onChange={e => setKits(e.target.checked ? [...kits,k.key] : kits.filter(v => v !== k.key))} /> {k.label}</label>)}
+      </details>}
+      </details>
+    </fieldset>
+    {error && <div role="alert" className="dp-note bad">{error}</div>}
+    <div className="dp-card-foot">
+      <button type="submit" className="dp-primary" disabled={!!waiting || !name.trim()}>{waiting ? t('创建中…') : t('创建员工')}</button>
+      <button type="button" className="dp-mini" disabled={!!waiting} onClick={onCancel}>{t('取消')}</button>
+    </div>
+  </form>;
 }

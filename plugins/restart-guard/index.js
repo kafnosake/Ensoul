@@ -16,8 +16,7 @@
  * 所以：
  *   · npm run build、git、跑测试、跑自检一律放行；
  *   · Get-Process / Get-CimInstance / Select-String / Test-Path 这类**只读查询**
- *     即使提到 ensoul.exe 也放行（2026-10-09 修：上一版把只读查询也拦了，
- *     agent 连"现在有几个实例、日志写了什么"都查不了）；
+ *     即使查询包含 ensoul.exe 也放行；
  *   · taskkill / Stop-Process / start / schtasks / Invoke-CimMethod Create、
  *     直接执行 scripts/launch.js、直接起 ensoul.exe —— 只要沾上 ensoul 就挡下。
  *
@@ -94,10 +93,10 @@ function unpackBlobs(text, acc) {
 /**
  * 命令里显式执行的脚本文件，读进来一起看。
  * 路径先按 workdir 折绝对，再洗掉 cmd 转义留下的引号 / 反斜杠 —— 不洗的话
- * `node \"D:\x.ps1\"` 这种写法会对不上真文件（这正是上一版的漏网）。
+ * 例如路径包含空格时，仍需保留完整的文件名。
  */
 function unpackScripts(text, acc, base) {
-  // cmd / PowerShell 里转义过的引号（node \"D:\x.ps1\"）先还原 ——
+  // 先还原 cmd 和 PowerShell 中转义过的引号。
   // 不还原的话路径会在反斜杠处断开，真文件永远对不上（上一版的漏网就在这）
   const clean = text.replace(/\\(["'])/g, '$1');
   const FORMS = [

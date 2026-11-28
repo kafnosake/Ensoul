@@ -3,6 +3,7 @@ import type { Panel, PanelSpec } from '../../shared/types';
 import { defaultLook } from '../../shared/types';
 import { FileTree } from './FileTree';
 import { EditorBody } from './EditorBody';
+import { BrowserView } from './BrowserView';
 import { api } from '../core/api';
 import { t } from '../core/i18n';
 
@@ -29,13 +30,27 @@ export interface PanelTypeDef {
   /** 新建这种面板时的初始内容 */
   create(): Partial<Panel> & { kind: string };
   /** 主体怎么渲染。外观、对话区、回退由 PanelSurface 统一负责 */
-  body(props: { panel: Panel; setText(text: string): void }): React.ReactNode;
+  body(props: {
+    panel: Panel;
+    hostKey?: string;
+    setText(text: string): void;
+    /**
+     * **定点**改桌面组件里某一张便签的文本（可选 —— 只有桌面组件那种脸会用到）。
+     * 走主进程现合并，不拿渲染层这份快照整份回写（见 shared/desktop-note）。
+     */
+    patchNote?(path: number[], value: string, baseline?: string | null): Promise<import('../../shared/desktop-note').NotePatchResult>;
+  }): React.ReactNode;
   /**
    * 这种面板浮起来时，壳上**不画底**、透明处也**不吃鼠标**（漏给底下的面板）——
    * 只有"整块内容浮在别的面板上面"的挂件才声明它。
    * 会话、文件这些浮起来照样是实心一块：里面是要读的正文，透上来就没法看。
    */
   floatBare?: boolean;
+  /**
+   * 切走标签时这块脸**不卸载**（只隐藏）：见 PluginPanelDecl.keepAlive，
+   * 为什么默认关、什么时候该开都写在那儿。
+   */
+  keepAlive?: boolean;
 }
 
 const registry = new Map<string, PanelTypeDef>();
@@ -119,7 +134,9 @@ registerPanelType({
   label: t('文件'),
   hint: t('工作区目录树，点文件就打开'),
   create: () => ({ kind: 'files', title: t('文件'), look: noChat, spec: spec('messages') }),
-  body: () => <FileTree />,
+  body: ({ panel, hostKey }) => (
+    <FileTree from={panel.id} browseKey={JSON.stringify(['panel', hostKey, panel.id, panel.createdAt])} />
+  ),
 });
 
 registerPanelType({
@@ -180,8 +197,9 @@ registerPanelType({
   kind: 'web',
   label: t('网页'),
   hint: t('内嵌一个网址'),
-  create: () => ({ kind: 'web', title: t('网页'), look: noChat, spec: spec('web', 'https://') }),
-  body: ({ panel }) => <iframe className="body-web" src={panel.spec.text} title={panel.title} />,
+  create: () => ({ kind: 'web', title: t('网页'), look: noChat, spec: spec('web') }),
+  keepAlive: true,
+  body: ({ panel }) => <BrowserView panelId={panel.id} url={panel.spec.text} compact />,
 });
 
 // 便利贴（便签）**不在这儿** —— 它本来就是 plugins/notes 的一份声明，

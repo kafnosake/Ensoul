@@ -15,6 +15,8 @@
   border-radius: 18px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
   transition: border-color var(--ease), box-shadow var(--ease);
+  /* 隔离输入框重排与重绘，打字时不触发外部大消息树全局布局 */
+  contain: layout style;
   /* 工具栏按**这一条本身**有多宽分档（见文件末尾那些 @container）。
      起个名免得以后别处加了容器互相串味。 */
   container: composer / inline-size;
@@ -29,11 +31,16 @@
   border: none;
   background: transparent;
   padding: 5px 8px 0;
-  min-height: 38px;
-  max-height: 30vh;
+  min-height: calc(2lh + 5px);
+  max-height: min(30vh, calc(6lh + 5px));
+  overflow-y: auto;
   resize: none;
   line-height: 1.6;
   font-size: 12.5px;
+}
+
+.composer > textarea:not(:placeholder-shown) {
+  field-sizing: content;
 }
 
 .composer > textarea:focus {
@@ -54,6 +61,7 @@
    所以 white-space: nowrap 是底线，剩下的靠下面那些分档把字让掉。 */
 .cbtn,
 .send,
+.handoff,
 .perm,
 .perm-chip,
 .mode-chip,
@@ -64,7 +72,8 @@
 
 /* 按钮是圆形的、宽度是死的，一格都不许缩 */
 .cbtn,
-.send {
+.send,
+.handoff {
   flex: none;
 }
 
@@ -179,6 +188,11 @@
   flex: none;
 }
 
+.chip-dot.is-unknown {
+  background: var(--faint);
+  box-shadow: none;
+}
+
 .model-chip.is-bare .chip-dot {
   background: var(--danger);
   box-shadow: 0 0 8px rgba(229, 100, 95, 0.7);
@@ -211,6 +225,107 @@
   color: var(--faint);
   border-color: transparent;
   box-shadow: none;
+}
+
+/*
+ * 搬运气泡：跟发送那几颗**刻意长得不一样**。
+ *
+ * 它是"换个地方接着写"，既不是发出去、也不是排队 —— 用发送那种实心圆按钮
+ * 会让人以为按下去就发出去了。所以它是一枚描边的圆钮，颜色也淡一档：
+ * 一眼分得清"这颗只管搬家"。
+ */
+.handoff {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+  background: transparent;
+  border-color: transparent;
+  color: var(--dim);
+}
+
+.handoff svg {
+  width: 15px;
+  height: 15px;
+}
+
+.handoff:hover {
+  background: var(--card);
+  border-color: var(--line-soft);
+  color: var(--text);
+}
+
+/* 搬运进行中：这一枚按不动（连点两下会建出两块面板）。不置灰也不消失，只是淡一档 ——
+   那几百毫秒里它仍在原位，用户看得出"正在办"，而不是以为按钮丢了。 */
+.handoff:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.handoff:disabled:hover {
+  background: transparent;
+  border-color: transparent;
+  color: var(--dim);
+}
+
+/*
+ * 右上角那两个"整份操作"的位置：
+ *   · 有引用时 —— 气泡 + 清空 并排在引用条右端（quotes-acts）；
+ *   · 没引用、只有图时 —— 气泡摆在图那一排的右端（shots-row）。
+ *
+ * 为什么只有图才单摆这一枚：字是自己打的，要搬不用找按钮；
+ * 而图上面本来没有任何操作入口，它挤在这一排右端才看得见。
+ * 两种情况下气泡都**正好坐在输入框那一行的最上面**，也就贴着右上角 ——
+ * 而且都不额外占一行：这一排本来就在。
+ */
+.quotes-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+/* 图一排 + 右侧那枚气泡：气泡竖直居中，跟缩略图同高，不把这一排撑高 */
+.shots-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+
+.shots-row .shots {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.shots-row > .handoff {
+  flex: none;
+  align-self: flex-start;
+}
+
+/*
+ * 「正在读取 N 张…」—— 图还在读的时候，它跟缩略图排在**同一排**（同一套换行与间距）。
+ *
+ * 为什么要一块正经的位子，而不是等图读完再出现：这段时间里发送/排队/插话全都是禁用的。
+ * 不给任何可见证据，用户看到的就是"拖进来了、按钮却灰了"，只能猜。
+ * 高度与 .shot img 对齐（62px），所以图陆续到位时这一排不会跳。
+ */
+.shot.is-reading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 62px;
+  height: 62px;
+  padding: 0 10px;
+  font-size: 11px;
+  line-height: 1.3;
+  text-align: center;
+  color: var(--dim);
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: var(--card);
 }
 
 /* ---------------------------------------------------------------- 工具栏分档
@@ -247,23 +362,32 @@
 }
 
 @container composer (max-width: 430px) {
-  /* 最窄的时候模型名也让掉，只留那颗状态点 + 箭头 */
-  .model-chip .chip-name {
-    display: none;
+  .model-chip {
+    max-width: 104px;
+    padding-inline: 8px;
+    gap: 5px;
+    overflow: hidden;
   }
-  /* 模式名也让掉，只留那个小箭头 */
   .mode-chip .m-name {
     display: none;
   }
 }
 
-/* 输入框上弹出的浮层：模型选择 / 文件引用 */
+@container composer (max-width: 300px) {
+  .model-chip .chip-name {
+    display: none;
+  }
+}
+
+/* 输入框上弹出的浮层：模型选择 / 文件引用
+   **位置不在这儿定** —— 它们是 portal 到 body 的锚点浮层（见 ui/popover.tsx），
+   位置/宽度/最大高度由那一段按锚点和视口算好写在 style 上。这里只管长相：
+   以前这里写的 `position:absolute; bottom: calc(100% - 4px)` 会被面板里那些
+   overflow:hidden 和 .composer 的 contain:layout 裁掉，被裁的部分收不到指针
+   事件 —— 指针往上挪一下就触发 mouseleave，浮层自己关掉。 */
 .model-list,
 .ref-picker {
-  position: absolute;
-  right: 8px;
-  bottom: calc(100% - 4px);
-  z-index: 70;
+  position: fixed;
   width: 272px;
   padding: 10px;
   background: var(--pop);
@@ -274,6 +398,142 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* 内容再多也自己滚，别长出视口 */
+  overflow: auto;
+}
+
+.rp-add-images {
+  flex: none;
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  text-align: start;
+  color: var(--text);
+  background: var(--bg-soft);
+}
+
+.rp-add-images:hover,
+.rp-add-images:focus-visible {
+  background: var(--tint-b);
+}
+
+/* 列表区里那几句"不可点"的状态话（加载中 / 空目录 / 读取失败 / 没有匹配）。
+   跟 .rp-row 的区别是它们不带 hover、点不动 —— 尤其失败那一句：
+   旧列表必须消失，否则人会在新目录的标题下照着旧列表点进另一个目录的同名文件。 */
+.rp-note {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--faint);
+  text-align: center;
+}
+
+.rp-note.is-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.rp-note.is-error button {
+  padding: 2px 9px;
+  font-size: 11px;
+  background: transparent;
+  border-radius: 999px;
+}
+
+/* 大目录才出现的那一排：过滤框 + 计数 + 显示更多。
+   以前这里**什么都没有** —— 第 201 项以后直接不画，人看不到任何"还有"的迹象。
+   三样都只在 > 200 项的目录里出现，小目录不长出额外交互。 */
+.ml-search,
+.rp-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ml-filter,
+.rp-filter {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--text);
+}
+
+/* 焦点样式跟 base.css / .ft-filter 保持一致，别另起一套 */
+.ml-filter:focus,
+.rp-filter:focus {
+  outline: none;
+  border-color: var(--focus-line);
+  background: var(--bg);
+}
+
+.ml-filter::placeholder,
+.rp-filter::placeholder {
+  color: var(--faint);
+}
+
+/* 搜索框自带的清除小手柄在这个 272px 的浮层里太挤，用自己的 ✕ */
+.ml-filter::-webkit-search-cancel-button,
+.rp-filter::-webkit-search-cancel-button {
+  display: none;
+}
+
+.ml-clear,
+.rp-clear {
+  flex: none;
+  padding: 0 6px;
+  height: 24px;
+  font-size: 11px;
+  line-height: 1;
+  background: transparent;
+  border-radius: var(--r-sm);
+  color: var(--faint);
+}
+
+.ml-clear:hover,
+.rp-clear:hover {
+  color: var(--text);
+  background: var(--tint-b);
+}
+
+/* 摆在列表**外面**：滚到列表底也不用回头找「还有没有」。
+   左边计数、右边按钮，按钮是真 <button>，Tab / 回车都能到。 */
+.rp-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.rp-count {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-more {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 9px;
+  font-size: 11px;
+  background: transparent;
+  border-radius: 999px;
+}
+
+.rp-more:hover {
+  color: var(--text);
+  background: var(--tint-b);
 }
 
 .ml-head,
@@ -300,12 +560,40 @@
   line-height: 1.55;
 }
 
+/* 模型列表读不上来：它跟「加载中」「空目录」不是一回事 —— 是错的，而且得能点。
+   长相照 .rp-note.is-error（那也是为「读取失败 + 重试」写的），别另起一套颜色。 */
+.ml-note.is-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.ml-note.is-error button {
+  padding: 2px 9px;
+  font-size: 11px;
+  background: transparent;
+  border-radius: 999px;
+}
+
 .ml-items {
   max-height: 260px;
   overflow: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.ml-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ml-row.is-active {
+  outline: 1px solid var(--focus-line);
+  outline-offset: -1px;
 }
 
 .ml-group {
@@ -541,6 +829,11 @@
   color: var(--faint);
 }
 
+/* 正在改的那一行：把整行让给输入框，别跟序号/时间挤在一起 */
+.outbox-row.is-editing {
+  align-items: center;
+}
+
 .outbox-edit {
   flex: 1;
   min-width: 0;
@@ -550,6 +843,67 @@
   border: 1px solid var(--line);
   border-radius: 8px;
 }
+
+/* 这一条没存上的原因 —— 挂在**它自己**这一行上（整条队列那个说法在 .outbox-err） */
+.outbox-edit-err {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: #f0b775;
+}
+
+/* 原条目已经离队：改写的那段字兜在这儿，让人复制走或自己粘回输入框 */
+.outbox-orphan {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 2px 2px 4px;
+  padding: 5px 8px;
+  border: 1px solid rgba(240, 183, 117, 0.4);
+  border-radius: 8px;
+  background: rgba(240, 183, 117, 0.07);
+}
+
+.outbox-orphan-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 10.5px;
+}
+
+.outbox-orphan-tag {
+  flex: none;
+  color: #f0b775;
+  letter-spacing: 0.04em;
+}
+
+.outbox-orphan-why {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
+}
+
+.outbox-orphan-text {
+  font-size: 12px;
+  color: var(--text);
+  max-height: 4.8em;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.outbox-orphan-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 
 .outbox-btn {
   flex: none;
@@ -665,6 +1019,80 @@
   user-select: text;
 }
 
+/* 附件被拒（拖进来 / 粘进来的文件没进附件队列）：跟"没发出去"同一个位置同一个色系 ——
+   都是"你刚做的那一下没成"。点一下收起，所以给个手型光标。 */
+.composer-send-err.is-attach {
+  cursor: pointer;
+}
+
+/*
+ * 搬运失败、旧稿停在旁边等用户来接的那一条。
+ *
+ * 它比别的提示多两件事：**说清旧稿还在**（不然用户以为字没了）、给一个「接到框里」。
+ * 不给自动合并 —— 那一刻框里是他正写的新东西，替他合并等于替他决定句子顺序。
+ * 按钮做成紧跟文字的实心小片：这一行本来就是"要你动手"的，不该长得像纯提示。
+ *
+ * `is-submit-lost` 是同一条规矩的另一处：发送 / 排队 / 插话失败时框里已经有新输入，
+ * 没发出去的那一份停在这儿等他接。两处外观和按键完全一致 —— 用户看到的是
+ * "有一份东西等你接"，不该因为来源不同而换一套长法。
+ */
+.composer-send-err.is-handoff-lost,
+.composer-send-err.is-submit-lost {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.composer-send-err.is-handoff-lost > span,
+.composer-send-err.is-submit-lost > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.handoff-lost-take {
+  flex: none;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+  cursor: pointer;
+}
+
+.handoff-lost-take:hover {
+  background: color-mix(in srgb, var(--warn) 20%, transparent);
+}
+
+.handoff-lost-drop {
+  flex: none;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.handoff-lost-drop:hover {
+  color: var(--text);
+}
+
+/* 被读取闸挡下：不是错误、也不是"你刚做的那下没成"，是"还没轮到发"。
+   所以给中性色（不抢错误的黄），读完这一行自己就消失（见 readHint 的 effect）。 */
+.composer-send-err.is-read {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--dim);
+  border-left-color: var(--line);
+  background: var(--card);
+}
+
 .composer-foot {
   display: flex;
   align-items: center;
@@ -719,6 +1147,27 @@
   color: var(--dim);
   cursor: default;
   transition: color var(--ease);
+}
+
+/* 跑动节奏：几轮 · 几步 · tok/s —— 一排读数，不抢眼。
+   跑着的时候那颗点点亮一点，让人知道这数字是**此刻**的，不是上一轮的存档。 */
+.composer-foot-item.pace-meter {
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-foot-item.pace-meter .pace-dot {
+  opacity: 0.5;
+  margin: 0 1px;
+}
+
+.composer-foot-item.pace-meter.is-live {
+  color: var(--text);
+}
+
+.composer-foot-item.pace-meter.is-live > svg {
+  opacity: 1;
+  color: var(--accent);
 }
 
 .composer-foot-item:hover {

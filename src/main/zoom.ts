@@ -1,7 +1,6 @@
-import { BrowserWindow, app } from 'electron';
+import type { BrowserWindow } from 'electron';
 import { userDataPath } from './paths';
 import * as fs from 'fs';
-import * as path from 'path';
 
 /**
  * 界面缩放 —— **一个乘区，主进程说了算**。
@@ -38,25 +37,24 @@ export function getZoom(): number {
   return factor;
 }
 
-/** 把一个窗口的乘区套成当前值 */
-export function applyTo(win: BrowserWindow | null | undefined): void {
-  if (!win || win.isDestroyed()) return;
-  try {
-    const query = new URL(win.webContents.getURL() || 'about:blank').searchParams;
-    const desktop = query.get('mode') === 'widget' && query.get('edit') !== '1';
-    win.webContents.setZoomFactor(desktop ? 1 : factor);
-  } catch {
-    /* 窗口正处在销毁/重载的空档：下一轮 applyAll 会补上 */
-  }
+/** 只登记工作台创建的窗口。原生工具和插件窗口各自管理内容的缩放。 */
+const workbenchWindows = new Map<BrowserWindow, boolean>();
+
+function applyWindowZoom(win: BrowserWindow, fixed: boolean): void {
+  if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+  win.webContents.setZoomFactor(fixed ? 1 : factor);
 }
 
-export function applyAll(): void {
-  for (const win of BrowserWindow.getAllWindows()) applyTo(win);
+export function registerWindowZoom(win: BrowserWindow, fixed: boolean): void {
+  if (workbenchWindows.has(win)) return;
+  workbenchWindows.set(win, fixed);
+  win.webContents.on('did-finish-load', () => applyWindowZoom(win, fixed));
+  win.once('closed', () => workbenchWindows.delete(win));
 }
 
 export function setZoom(next: number): number {
   factor = clamp(next);
-  applyAll();
+  for (const [win, fixed] of workbenchWindows) applyWindowZoom(win, fixed);
   try {
     fs.writeFileSync(FILE(), JSON.stringify({ factor }));
   } catch {

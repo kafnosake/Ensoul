@@ -1,118 +1,73 @@
-# ensoul
+# <img src="assets/brand/png/app-icon-64.png" alt="" width="40" height="40"> Ensoul
 
-> [简体中文](README.zh-CN.md) | **English**
+**Ensoul is a desktop AI workspace.** Each panel can use its own model. Keep files, a terminal, a browser, and image workflows next to the conversation, or hand a task to another agent.
 
-**Open a panel on a whim, embed tools into conversations, and let panels collaborate.**
+[简体中文](README.zh-CN.md) · [Tour chapters](#tour-chapters) · [Quick start](#quick-start) · [Development](#development) · [MIT license](LICENSE)
 
-![ensoul: a conversation with an embedded widget](docs/assets/showcase/cover.png)
+<a href="docs/assets/showcase/demo.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/showcase/cover.png">
+    <img src="docs/assets/showcase/demo.gif" alt="A tour of Ensoul in a film club project: open the poster, check a playlist in the terminal, read the venue website, inspect video cuts, and delegate work.">
+  </picture>
+</a>
 
-[Core Experience](#experience-how-panels-work-together) · [Quick Start](#quick-start) · [Development & Extension](#development--extension) · [License](#license)
+[Play the full tour (MP4, 1:08)](docs/assets/showcase/demo.mp4) · [Open the GIF](docs/assets/showcase/demo.gif) · [English captions (VTT)](docs/assets/showcase/tour.en.vtt) · [About the footage](docs/showcase.md)
 
-## Experience how panels work together
+## Tour chapters
 
-When a new thought strikes, click `+` to open a panel. Embed handy widgets directly inside conversation tabs, or drag sticky-note tasks over to an AI agent. The task enters their workflow, the result is delivered back, and the original sticky note gets stamped upon completion.
+The film club is opening at 19:00 on Saturday. Someone put 19:30 in the playlist. Follow the same project through the workspace, or play a chapter on its own.
 
-![Core experience demo: quick new panel, embedded todo widget, sticky-note delegation and completion stamp](docs/assets/showcase/demo.gif)
+| Start | Chapter | What happens |
+| --- | --- | --- |
+| 0:00 | [Panels, models, and local files](docs/assets/showcase/tour/workspace.mp4) | Dock a calendar in a conversation, detach the chat, switch its model, and open a project file. |
+| 0:13 | [Permissions and local execution](docs/assets/showcase/tour/execution.mp4) | Inspect the panel’s permissions and run a playlist check in the terminal. Fix the half-hour discrepancy and run it again. |
+| 0:19 | [Turn a chat into a component](docs/assets/showcase/tour/components.mp4) | Turn a conversation into a shift table with times, duties, and owners. Keep the chat and save the panel for reuse. |
+| 0:25 | [Web search and browser actions](docs/assets/showcase/tour/web.mp4) | Search from chat, read the page text, then follow the program link in the built-in browser. |
+| 0:32 | [Inspect a local video](docs/assets/showcase/tour/frames.mp4) | Extract frames from the opening reel and inspect the cuts on a timestamped contact sheet. |
+| 0:37 | [ComfyUI workflows and artwork](docs/assets/showcase/tour/comfyui.mp4) | Inspect a workflow graph, browse posters, open character and style cards, and apply a style to the generation settings. |
+| 0:47 | [Staff, experience, and subagents](docs/assets/showcase/tour/staff.mp4) | Send a sticky note to the floor manager, inspect the receipt and saved experience, then review a subagent’s execution record and accept its result. |
+| 0:57 | [Schedule a task with Ebot](docs/assets/showcase/tour/ebot.mp4) | Open the pre-show reminder, inspect its schedule, and read the run record. Ebot runs while Ensoul is open. |
+| 1:03 | [Plugins and skills](docs/assets/showcase/tour/extensions.mp4) | Inspect the plugin list and open a bundled skill to read the instructions available to the model. |
 
-*Real UI, mock data, and scripted playback. Window creation, docking guides, and sticky delivery leverage real frontend interactions. Drag trails are synthesized animations. Does not invoke live APIs; animation duration does not reflect real-time inference latency.* [Watch smooth 30fps MP4](docs/assets/showcase/demo.mp4)
+Video extraction requires FFmpeg and ffprobe. Contact sheets also use sharp. The ComfyUI manager connects to your own running server. This recording uses offline web fixtures, sample model replies, and local artwork. It does not call a live model or submit an image generation job.
 
-## Open a panel on a whim — no need to define it beforehand
+## Quick start
 
-A panel is an evolving canvas: each with its own conversation thread, model, and context window. Open one for an impromptu question, split-screen when multitasking, stack into tabs, or undock into standalone floating windows.
+Version 0.2.0 runs from source. Download and extract the source, then use the launcher for your system in the project folder. The first installation needs an internet connection.
 
-You can also prompt it directly: *"Turn this panel into a Pomodoro timer."* Start with templates or plugins, then tune specifications or modify code on the fly. Layouts, features, and sessions persist together — no rebuilding your workspace every morning.
+| System | First run | Later launches |
+| --- | --- | --- |
+| Windows | Double-click `安装.cmd` | Double-click `启动.cmd` |
+| macOS | Double-click `安装.command` | Double-click `启动.command` |
 
-## Panels can nest inside panels
+The installer sets up Node.js 22+ and Electron, installs dependencies, builds Ensoul, and opens the app. If macOS reports a permissions error after extracting the ZIP, run `chmod +x 安装.command 启动.command` in the source folder. If your network requires a proxy, set `HTTPS_PROXY` before installation.
 
-Writing an article? Drag a todo panel right into the conversation viewport and drop it. Panels can strip their frames away to leave only minimal controls; chat goes on while tasks stay at your fingertips.
+**From a terminal (including Linux)**
 
-![A borderless todo panel embedded inside a writing conversation](docs/assets/showcase/embed.png)
+Install Node.js 22+ and npm, then run these commands from the source folder. On subsequent launches, the second command opens the existing build.
 
-These embedded widgets remain fully standalone panels with independent sessions and capabilities. They anchor to their parent tab group and reposition dynamically with window layouts. Frequently used panels can be tucked into the top component deck, or exported and shared via component packs.
-
-## Seamless inter-panel delegation
-
-A sticky note can become an entry point for a task, an AI agent's panel receives it, and the deliverables report back to the original card. Tools and plugins turn them into a cohesive workflow.
-
-**Write sticky note → Drag to agent on left → Agent receives task context → Stamp original card when resolved.** The card retains the assignee and history; double-clicking a resolved card jumps straight into the task log.
-
-![Task enters agent chat, original sticky note displays assignee and completion seal](docs/assets/showcase/collaborate.png)
-
-Inter-panel communication yields tangible results: wherever you jot down a task is where you watch it finish.
-
-| Experience | Capability |
-| --- | --- |
-| Spawn instantly | Independent threads & context; customizable models & reasoning depth |
-| Keep tools inside chat | Embedded widgets anchored to conversation views |
-| Delegate across panels | Sticky-note dispatch, agent conversations, task lifecycle & receipts |
-| Reshape workspace at will | Splits, tab groups, floating windows, component docking & packs |
-| Expand on demand | Plugin-powered tools & panels, dynamic skills loaded just-in-time |
-
-Themes, accents, typography, and interface zoom levels can all be customized in Settings.
-
-## Built on plugins, configured by you
-
-The repository includes out-of-the-box plugins for Pomodoro timers, task boards, sticky notes, token/cost counters, web browsers, and task dispatching. Plugins provide tools, states, settings, and full custom UI panels, while skills arm the models with runtime capabilities.
-
-Architectural philosophy: **Start with plugins, reuse panel layouts, and extend common runtime capabilities when needed.** Never reinvent window management for a single tool.
-
-ensoul is built on **Electron + React + TypeScript + Node.js**. Panels can point to different model providers; a headless [RPC / daemon entrypoint](docs/rpc.md) is also available.
-
-Currently in **0.1.x active development**, run directly from source.
-
-## Quick Start
-
-Run the automated installer on first launch to bootstrap the environment and start the application:
-
-- **Windows**: Double-click `安装.cmd` in the root directory.
-- **macOS**: Double-click `安装.command` in the root directory (run `chmod +x *.command` first if downloaded from ZIP without execute permissions).
-
-The installer reuses local Node.js 22+ if present; otherwise, it downloads a portable Node.js runtime into `.runtime/` without requiring administrator privileges or global installations. It then configures npm dependencies, downloads Electron, compiles code, and launches. Network access is required on first run (supports `HTTPS_PROXY` and tries `127.0.0.1:7897` automatically).
-
-Subsequently, use `启动.cmd` / `启动.command` for daily instant launch without reinstalling dependencies.
-
-If you already have **Node.js 22+** and **npm** installed, launch via CLI:
-
-```bash
-git clone https://github.com/kafnosake/Ensoul.git
-cd Ensoul
+```sh
 npm run setup
 npm run app
 ```
 
-`npm run setup` installs dependencies, verifies Electron, and builds packages; `npm run app` launches existing builds.
+**Your first conversation**
 
-On your first launch:
-1. Select a workspace folder in the top-left corner.
-2. Go to **Settings → Models** to configure your model providers, API endpoints, and keys.
-3. Open a new chat panel and select a model.
-4. Try saying: *"Help me organize today's tasks."* You can also add a Pomodoro timer or Todo list from the menu and refine it via conversation.
+1. Use the workspace picker in the upper left to choose a project folder.
+2. Open **Settings → Models** in the upper right. Choose or add a provider, check its API endpoint, enter a key if required, and add the model you want to its catalog.
+3. Click **＋** in the tab bar to open a panel, choose the model next to the message box, and ask “Which file should I read first to understand this project?”
 
-## Development & Extension
+To change the app language, open **Settings → General → Interface language**.
 
-| Resource | Scope |
-| --- | --- |
-| [Development Guide](docs/development.md) | Entrypoints, code boundaries, scoped updates |
-| [Plugin Specification](docs/plugin-spec.md) | Tools, states, settings & panel integration |
-| [File Safety & Leases](docs/file-write-safety.md) | Concurrency leases and conflict prevention |
-| [Reliable Tasks](docs/reliable-tasks.md) | Request IDs, async dispatch, cancellations & recovery |
-| [Runtime Hardening](docs/runtime-hardening.md) | Implemented safeguards & current limitations |
-| [Agent Scheduling](docs/agent-scheduling.md) / [Architecture Review](docs/architecture-review.md) | Future roadmap & technical debt review |
-| [Showcase Assets](docs/showcase.md) | Cover, video specs, and reproduction steps |
+## Development
 
-```bash
-npm run dev              # Renderer dev server
-npm run build:main       # Build main process & preload
-npm run build:renderer   # Build renderer bundle
-npm run test:runtime     # Runtime regression test
-```
+Ensoul is built with Electron, React, TypeScript, and Node.js. To add a tool, start with `plugins/<name>/index.js`. A bundled plugin can provide a panel UI in a sibling `panel.tsx`. Skills in `skills/` supply instructions the model can load when needed.
 
-Plugin backends live in `plugins/<name>/index.js`, frontends in `plugins/<name>/panel.tsx` / `panel.css`, and state files write to `.ensoul/state/`.
+The following contributor guides are in Chinese.
 
-## License
+- [Development guide](docs/development.md) covers source entry points, build commands, and tests.
+- [Plugin specification](docs/plugin-spec.md) describes how to declare tools, add panels, and distribute extension packages.
+- [Task handling](docs/reliable-tasks.md) and [file writes](docs/file-write-safety.md) explain dispatch, cancellation, and concurrent edits.
+- [Data storage](docs/storage-scope.md) lists the locations of personal settings, workspace data, and app caches.
 
-[MIT](LICENSE)
-
----
-
-*介绍页由chatgpt6.1sol生成。*
+The original README was written by ChatGPT 6.1 Sol.

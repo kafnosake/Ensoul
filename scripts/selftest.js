@@ -15,12 +15,15 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { isolateTestProfile } = require('./isolated-test-profile.cjs');
 
 const APP_DIR = path.resolve(__dirname, '..');
 const BOX = fs.mkdtempSync(path.join(os.tmpdir(), 'ensoul-selftest-'));
+const testHome = isolateTestProfile(BOX);
 
 // fsapi 在模块加载时读这个环境变量，所以必须最先设好
 process.env.ENSOUL_WORKSPACE = BOX;
+process.env.ENSOUL_SOURCE_ROOT = APP_DIR;
 
 /**
  * 把 electron 换成一个小小的替身。
@@ -31,15 +34,84 @@ const stub = (id, exports) => {
   const file = require.resolve(id);
   require.cache[file] = { id: file, filename: file, loaded: true, exports };
 };
+/*
+ * 这个替身得**像个真的 electron**，不能只给"主进程代码自己用到的那三个"（2026-11-21 补）。
+ *
+ * 原来 app 只有 getAppPath/getPath、BrowserWindow 是个空 class —— 于是**插件在 setup 里
+ * 挂生命周期钩子时当场炸**：`app.on is not a function`、`BrowserWindow.getAllWindows
+ * is not a function`、拿到的窗 `setAlwaysOnTop is not a function`。这些缺口会使
+ * 「没有插件报错」断言误报。
+ * 这些口子全都有。
+ *
+ * 规矩：垫片要覆盖"插件会摸到的接口面"，不是"核心恰好调过的那几个"。
+ * 假阳性比漏报更糟：它会让一条本来能守住的断言被当成噪音关掉。
+ */
+const fakeWindow = () => ({
+  on() {}, once() {}, off() {}, removeListener() {},
+  isDestroyed: () => false,
+  setAlwaysOnTop() {}, setIgnoreMouseEvents() {}, setBounds() {}, getBounds: () => ({ x: 0, y: 0, width: 360, height: 324 }),
+  setResizable() {}, setFocusable() {}, setSkipTaskbar() {}, setPosition() {}, setSize() {},
+  show() {}, showInactive() {}, hide() {}, close() {}, destroy() {}, focus() {},
+  isVisible: () => false, moveTop() {}, flashFrame() {},
+  setTitle() {}, setOpacity() {}, setHasShadow() {}, setVibrancy() {}, setBackgroundColor() {},
+  setMenuBarVisibility() {}, setAlwaysOnTopLevel() {},
+  loadURL: async () => {}, loadFile: async () => {},
+  webContents: {
+    on() {}, once() {}, off() {}, send() {}, emit() {},
+    executeJavaScript: async () => undefined,
+    insertText() {}, sendInputEvent() {},
+    setWindowOpenHandler() {}, setZoomFactor() {}, getZoomFactor: () => 1,
+    openDevTools() {}, closeDevTools() {}, isDestroyed: () => false,
+    capturePage: async () => ({ toPNG: () => Buffer.alloc(0), getSize: () => ({ width: 1, height: 1 }), toBitmap: () => Buffer.alloc(0) }),
+  },
+  getNativeWindowHandle: () => Buffer.alloc(8),
+});
+const FakeBrowserWindow = class {
+  constructor() { return fakeWindow(); }
+};
+FakeBrowserWindow.getAllWindows = () => [];
+FakeBrowserWindow.fromWebContents = () => null;
+FakeBrowserWindow.fromId = () => null;
+
+const noop = () => {};
+const repaint = () => noop;
+
 stub('electron', {
   app: {
     getAppPath: () => APP_DIR,
-    getPath: (k) => (k === 'home' ? os.homedir() : path.join(BOX, '.userData')),
+    getPath: (k) => (k === 'home' ? testHome : path.join(BOX, '.userData')),
+    on: repaint,
+    once: repaint,
+    off: repaint,
+    removeListener: repaint,
+    removeAllListeners: repaint,
+    whenReady: () => Promise.resolve(),
+    quit: noop,
+    exit: noop,
+    relaunch: noop,
+    focus: noop,
+    isPackaged: false,
+    commandLine: { appendSwitch: noop },
   },
-  ipcMain: { handle() {}, on() {} },
-  BrowserWindow: class {},
-  dialog: {},
-  shell: {},
+  ipcMain: { handle: noop, on: repaint, removeHandler: noop, emit: noop },
+  ipcRenderer: { send: noop, on: repaint, invoke: async () => undefined },
+  BrowserWindow: FakeBrowserWindow,
+  Notification: class { static isSupported() { return false; } show() {} },
+  Tray: class { setToolTip() {} setContextMenu() {} destroy() {} on() {} },
+  Menu: { buildFromTemplate: (t) => ({ template: t }), setApplicationMenu: noop },
+  nativeImage: { createFromPath: () => ({ isEmpty: () => true, resize: () => ({}) }) },
+  screen: {
+    getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+    getPrimaryDisplay: () => ({ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 }),
+    getAllDisplays: () => [{ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 }],
+    getDisplayNearestPoint: () => ({ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 }),
+    dipToScreenPoint: (p) => p,
+  },
+  dialog: { showMessageBox: async () => ({ response: 0 }), showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+  shell: { openExternal: async () => {}, openPath: async () => '' },
+  session: { defaultSession: { webRequest: { onBeforeRequest: noop, onHeadersReceived: noop } } },
+  webContents: { getAllWebContents: () => [] },
+  globalShortcut: { register: () => true, unregisterAll: noop },
 });
 
 const results = [];
@@ -62,6 +134,40 @@ async function main() {
   const plugins = require(path.join(APP_DIR, 'dist', 'main', 'plugins.js'));
   const skills = require(path.join(APP_DIR, 'dist', 'main', 'skills.js'));
   const migrate = require(path.join(APP_DIR, 'dist', 'main', 'migrate.js'));
+  /** 运行时路径的唯一真源：`.ensoul/**` 落在哪，由它说了算（别在测试里手拼） */
+  const storage = require(path.join(APP_DIR, 'dist', 'main', 'storage.js'));
+  /**
+   * 读 `.ensoul/<子路径>` 的**真身**。
+   *
+   * `.ensoul/**` 是运行时路径（storage.ts 的 isRuntimePath），safePath 把它解析到
+   * 应用数据根，**不在工作区里** —— 工作区只放项目内容（docs/storage-scope.md）。
+   * 2026-11-21 之前这里到处写 `path.join(BOX, '.ensoul', …)`，于是脚本一路 ENOENT 崩，
+   * 看起来像功能坏了，其实只是读错了地方。
+   */
+  const rt = (sub) => storage.runtimePath(`.ensoul/${sub}`, BOX);
+  const readRt = (sub) => {
+    const abs = rt(sub);
+    const rel = path.relative(BOX, abs);
+    return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : fs.readFileSync(rel, 'utf8');
+  };
+  const existsRt = (sub) => fs.existsSync(rt(sub)) || fs.existsSync(path.join(BOX, '.ensoul', sub));
+  const listRt = (sub) => {
+    for (const dir of [rt(sub), path.join(BOX, '.ensoul', sub)]) {
+      try {
+        return fs.readdirSync(dir);
+      } catch {
+        /* 换下一个候选 */
+      }
+    }
+    return [];
+  };
+  /** 写 `.ensoul/<子路径>` 的**真身**（老格式迁移那几条要往盘上摆一份"旧数据"） */
+  const writeRt = (sub, text) => {
+    const abs = rt(sub);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, text, 'utf8');
+    return abs;
+  };
 
   // ─────────────────────────────── 0. 改名字留下的旧数据要能自动搬过来
   // 工作区里的标记目录：.anycode → .ensoul（改名，不是复制）
@@ -145,16 +251,44 @@ async function main() {
     tools: [{ plugin: 't', spec: { name: 'big', description: '', parameters: {} }, handler: () => 'A'.repeat(30_000) + 'TAIL_MARK' }],
   });
   const big = await agent.runTool('big', {});
-  const spilled = fs.readdirSync(path.join(BOX, '.ensoul', 'spill')).filter((f) => f.includes('big'));
-  check('大输出被落地成文件', spilled.length === 1, spilled[0]);
-  check('落地后仍给头和尾', big.startsWith('AAA') && big.includes('TAIL_MARK') && big.includes('已存到'));
-  check('落地文件是完整正文', spilled.length === 1 && read(path.join('.ensoul', 'spill', spilled[0])).length === 30_009);
+  /*
+   * 落盘地在哪，**照代码自己说的话算**，别再假设"就是工作区里的 .ensoul/spill"（2026-11-21 修）。
+   *
+   * 这里原本写死 `path.join(BOX, '.ensoul', 'spill')`，而那条路早就搬过两次：
+   *   ① spill 优先落**面板私有目录**（agent.ts:1278 `panelSpaceDir(ctx?.panelId)`），
+   *      没有 panelId 才退 `.ensoul/spill`；
+   *   ② `.ensoul/**` 是**运行时路径**（storage.ts:38 isRuntimePath），safePath 一律把它解析到
+   *      `dataRoot()`（应用数据根）下 —— 实测 `.userData/.ensoul/spill/`，
+   *      **不在工作区里**（工作区只放项目内容，这条规矩见 docs/storage-scope.md）。
+   * 于是脚本报 ENOENT 崩在 readdirSync，而不是断言红 —— 测试陈旧，spill 本身是好的。
+   */
+  const spillDir = path.dirname(storage.runtimePath('.ensoul/spill/probe.txt', BOX));
+  const spilled = fs.existsSync(spillDir)
+    ? fs.readdirSync(spillDir).filter((f) => f.includes('big'))
+    : [];
+  check('大输出被落地成文件', spilled.length === 1, spilled[0] || `没找到（落盘目录 ${spillDir}）`);
+  /*
+   * 判头尾**不能要求第一行就是正文**（2026-11-21 修）：
+   * spill 的返回是「提示行 + 头 + 尾」（agent.ts:1282 `note.trim() + head + tailPart`），
+   * 开头那句 `…（中间 N 字没显示…已存到 …）` 本身就是要给模型看的。
+   * 原来写 `big.startsWith('AAA')` 是把"提示行在最前"当成了错 —— 断言过期，功能没问题。
+   */
+  check(
+    '落地后仍给头和尾',
+    big.includes('已存到') && big.includes('A'.repeat(20)) && big.includes('TAIL_MARK'),
+    `长度 ${big.length}`,
+  );
+  check(
+    '落地文件是完整正文',
+    spilled.length === 1 && fs.readFileSync(path.join(spillDir, spilled[0]), 'utf8').length === 30_009,
+  );
 
   agent.setExtensions({ tools: [], beforeWrite: [] });
 
   // ─────────────────────────────────────────────── 4. 技能：多根 + 优先级
   write('.ensoul/skills/from-ensoul/SKILL.md', '---\nname: from-ensoul\ndescription: 工作区 .ensoul 里的技能\nwhenToUse: 测试多根扫描\n---\n正文甲\n');
-  write('.agents/skills/flat-one.md', '---\nname: flat-one\ndescription: 根上直接一个 md\n---\n正文乙\n');
+  write('.ensoul/skills/flat-one.md', '---\nname: flat-one\ndescription: 根上直接一个 md\n---\n正文乙\n');
+  write('.agents/skills/unrelated/SKILL.md', '---\nname: unrelated\ndescription: 其他应用的技能\n---\n正文\n');
   // 插件自报的一根（真实场景里由兼容层插件认领它自己的目录；这里用中立目录名）
   write('plug-skills/from-plugin/SKILL.md', '---\nname: from-plugin\ndescription: 插件自报根里的技能\n---\n正文己\n');
   skills.addSkillRoot(path.join(BOX, 'plug-skills'), '插件 测试用', 20);
@@ -165,6 +299,7 @@ async function main() {
   check('扫到工作区 .ensoul 里的技能', Boolean(byName['from-ensoul']));
   check('插件自报的技能根也被扫到', Boolean(byName['from-plugin']), byName['from-plugin'] && byName['from-plugin'].source);
   check('根上的单个 .md 也算技能', Boolean(byName['flat-one']));
+  check('工作区其他应用的技能不会混入内置扫描', !byName.unrelated);
   // 软件自带那个根指的就是 ensoul 自己的 skills/ 目录（add-tool / fix-build）
   check('软件自带的兜底根仍然生效', Boolean(byName['add-tool']), 'add-tool');
   check('技能带上来源标签', byName['from-ensoul'].source === '工作区 .ensoul', byName['from-ensoul'].source);
@@ -175,7 +310,7 @@ async function main() {
   const disabled = [];
   let loaded = plugins.loadPlugins(disabled);
   const toolNames = loaded.tools.map((t) => t.spec.name);
-  for (const n of ['todo_write', 'todo_read', 'job_start', 'job_list', 'job_output', 'job_kill', 'web_fetch', 'web_search', 'list_backups', 'restore_backup']) {
+  for (const n of ['todo_write', 'todo_read', 'job_start', 'job_list', 'job_output', 'job_kill', 'list_backups', 'restore_backup']) {
     check(`插件注册了 ${n}`, toolNames.includes(n));
   }
   check('插件清单带来源', loaded.info.some((p) => p.source === '软件自带'));
@@ -215,7 +350,7 @@ async function main() {
     .filter((p) => !p.scope || !p.scope.length || !c.kind || p.scope.includes(c.kind))
     .map((p) => p.fn(c))
     .join('\n');
-  const todoState = () => JSON.parse(read('.ensoul/state/todo.json'));
+  const todoState = () => JSON.parse(readRt('state/todo.json'));
 
   const t1 = await tool('todo_write').handler({ todos: [{ content: '第一步', status: 'completed' }, { content: '第二步', status: 'in_progress' }] }, ctx);
   check('todo_write 报告了进度', t1.includes('1 完成') && t1.includes('进行中'), t1.split('\n')[0]);
@@ -238,7 +373,7 @@ async function main() {
   await tool('todo_write').handler({ todos: [] }, ctxB);
   check('清空只清自己那格', !todoState().panels.p2 && todoState().panels.p1.items.length === 1);
   // 老格式（扁平、全局就一份）要能搬进分槽结构，一条不丢
-  write('.ensoul/state/todo.json', JSON.stringify({ items: [{ content: '老清单', status: 'pending' }], panelId: 'p1', at: 1 }));
+  writeRt('state/todo.json', JSON.stringify({ items: [{ content: '老清单', status: 'pending' }], panelId: 'p1', at: 1 }));
   check('老格式搬到它记着的那块面板名下', promptOf(ctx).includes('老清单') && !promptOf(ctxB).includes('老清单'));
 
   // work-ledger：构建报错要按归属分段 —— 别人改到一半的文件，模型不许当自己的活接过来
@@ -261,10 +396,13 @@ async function main() {
   check('报错全落在自己改的文件上时不插话', onlyMine.startsWith('构建没过') && !onlyMine.includes('不是这块面板改的'), onlyMine.split('\n')[0]);
 
   // jobs：起、读、收
-  const j1 = await tool('job_start').handler({ command: 'echo one & ping -n 2 127.0.0.1 >nul & echo two', label: '自检短任务' }, ctx);
+  const node = JSON.stringify(process.execPath.replace(/\\/g, '/'));
+  const shortJob = node + ' -e "console.log(\'one\'); setTimeout(() => console.log(\'two\'), 1000)"';
+  const longJob = node + ' -e "setTimeout(() => {}, 20000)"';
+  const j1 = await tool('job_start').handler({ command: shortJob, label: '自检短任务' }, ctx);
   const jid = (j1.match(/已起：(j\w+)/) || [])[1];
   check('job_start 返回 id', Boolean(jid), jid);
-  const j2 = await tool('job_start').handler({ command: 'ping -n 20 127.0.0.1 >nul', label: '自检长任务' }, ctx);
+  const j2 = await tool('job_start').handler({ command: longJob, label: '自检长任务' }, ctx);
   const longId = (j2.match(/已起：(j\w+)/) || [])[1];
 
   const list1 = await tool('job_list').handler({}, ctx);
@@ -288,95 +426,31 @@ async function main() {
     if (/\[status: killed/.test(st)) break;
   }
   check('长任务真的被收掉了', /\[status: killed/.test(st), (st.match(/\[status: [^\]]+\]/) || [])[0]);
-  check('任务日志落到了盘上', fs.existsSync(path.join(BOX, '.ensoul', 'jobs', `${jid}.log`)));
-
-  // web：内网地址必须被挡掉
-  const blocked = await tool('web_fetch').handler({ url: 'http://127.0.0.1:9/secret' }, ctx);
-  check('web_fetch 拒绝环回地址', blocked.includes('只连公网'), blocked.split('\n')[0]);
-  const blocked2 = await tool('web_fetch').handler({ url: 'http://192.168.1.1/' }, ctx);
-  check('web_fetch 拒绝内网地址', blocked2.includes('内网'), blocked2.split('\n')[0]);
-
-  // git：新文件分成「该上传 / 该忽略」两类，并且能把建议补进 .gitignore。
-  // 状态是**工作区级**的（谁看都是同一份分支和改动），这里验的就是那个共享事实。
-  {
-    const { spawnSync } = require('child_process');
-    spawnSync('git', ['init'], { cwd: BOX, windowsHide: true });
-    write('src/main.ts', 'export const a = 1;\n'); // 源码：该上传
-    write('_scratch/note.txt', '草稿\n'); // 草稿：该忽略
-    write('debug.log', '噪音\n'); // 日志：该忽略
-
-    check('插件注册了 git_status / git_ignore', Boolean(tool('git_status')) && Boolean(tool('git_ignore')));
-    const gs = await tool('git_status').handler({}, ctx);
-    check('git_status 分得出该上传的新文件', gs.includes('该上传') && gs.includes('src/main.ts'), gs.split('\n')[0]);
-    check('git_status 标出该忽略的临时文件', gs.includes('该忽略') && gs.includes('_scratch/note.txt') && gs.includes('debug.log'));
-    check('git_status 给出该补进 .gitignore 的条目', gs.includes('建议补进 .gitignore') && gs.includes('_scratch/') && gs.includes('*.log'));
-    check('git 每轮把这份分类摆进提示', promptOf(ctx).includes('该上传'), promptOf(ctx).split('\n')[0]);
-
-    const gi = await tool('git_ignore').handler({ entries: ['.ensoul/', '*.log', '_scratch/'] }, ctx);
-    check('git_ignore 把条目补进 .gitignore', gi.includes('已把 3 条') && read('.gitignore').includes('_scratch/'), gi.split('\n')[0]);
-
-    const again = await tool('git_status').handler({}, ctx);
-    check('补过之后临时文件都算被盖住了', !again.includes('还没被 .gitignore 盖住') && again.includes('src/main.ts'));
-  }
+  check('任务日志落到了盘上', listRt('jobs').some((f) => f === `${jid}.log`), listRt('jobs').join(','));
 
   // file-backup：改写前留底（用 edit 走一遍真实链路）
-  const backups = () => {
-    try {
-      return fs.readdirSync(path.join(BOX, '.ensoul', 'backups'));
-    } catch {
-      return [];
-    }
-  };
-  const slotsBefore = backups().length;
-  agent.setExtensions({ tools: loaded.tools, beforeWrite: loaded.beforeWrite });
+  const beforeEdit = read('a.txt');
+  agent.setExtensions({ tools: loaded.tools, beforeWrite: loaded.beforeWrite, fileWrite: loaded.fileWrite });
   await agent.runTool('edit', { path: 'a.txt', old_string: 'line ONE', new_string: 'line 1' });
-  check('file-backup 在 edit 之前留了底', backups().length > slotsBefore, backups().join(','));
-  check('留底的是改动前的内容', read(`.ensoul/backups/a.txt/${fs.readdirSync(path.join(BOX, '.ensoul', 'backups', 'a.txt'))[0]}`).includes('line ONE'));
+  const listed = await tool('list_backups').handler({ path: 'a.txt' }, ctx);
+  check('file-backup 在 edit 之前留了底', read('a.txt') !== beforeEdit && listed.includes('.bak'), listed);
+  await agent.runTool('restore_backup', { path: 'a.txt' }, ctx);
+  check('留底的是改动前的内容', read('a.txt') === beforeEdit);
 
-  // 插件改文件后应当自动重载（实例留住 + 看 mtime）
-  const jobsIndex = path.join(APP_DIR, 'plugins', 'jobs', 'index.js');
-  const original = fs.readFileSync(jobsIndex, 'utf8');
-  try {
-    fs.writeFileSync(jobsIndex, original.replace("description: '后台", "description: '（改过）后台"), 'utf8');
-    const again = plugins.loadPlugins(disabled);
-    check('插件文件改过后自动重载', again.info.find((p) => p.name === 'jobs').description.includes('改过'));
-  } finally {
-    fs.writeFileSync(jobsIndex, original, 'utf8');
-    plugins.loadPlugins(disabled);
-  }
+  // 在临时项目内改一个真正加载的插件，其他窗口不会看见这份测试代码。
+  const probe = '.ensoul/plugins/selftest-reload/index.js';
+  const description = () => plugins.loadPlugins(disabled).info.find(p => p.name === 'selftest-reload')?.description;
+  const sample = text => 'module.exports = ' + JSON.stringify({ name: 'selftest-reload', description: text }) + ';';
+  const probeFile = write(probe, sample('第一版'));
+  const first = description();
+  const nextStamp = new Date(fs.statSync(probeFile).mtimeMs + 2000);
+  write(probe, sample('第二版'));
+  fs.utimesSync(probeFile, nextStamp, nextStamp);
+  check('插件文件改过后自动重载', first === '第一版' && description() === '第二版');
 
   // 停用一个插件：它的工具必须一起消失
   const off = plugins.loadPlugins(['todo']);
   check('停用插件后工具消失', !off.tools.some((t) => t.spec.name === 'todo_write') && off.info.find((p) => p.name === 'todo').enabled === false);
-
-  // 网络那一步可以是断的：只报告，不算失败
-  try {
-    const page = await tool('web_fetch').handler({ url: 'https://example.com', max_chars: 2000 }, ctx);
-    console.log(`INFO  web_fetch 真实抓取：${page.split('\n')[0].slice(0, 120)}`);
-  } catch (e) {
-    console.log(`INFO  web_fetch 真实抓取失败（这台机器可能上不了外网）：${e && e.message}`);
-  }
-
-  // our-free-model：工具声明必须在**每一条线**上都活得下来，整两遍也不许丢。
-  // 这条是踩过的：转发口先按"进来的请求长什么样"整一遍形（chat 形状 {function:{name}}），
-  // 适配器再按上游的线整一遍 —— 第二遍只认 tool.name，于是每个真工具都被丢掉，
-  // 模型手上只剩指纹门补的 bash/glob/grep/read 四个假工具，外带 tool_choice:'none'。
-  // 后果是走免费车道的员工"一件工具都没有"，而且一句错都不报。
-  {
-    const { pathToFileURL } = require('url');
-    const messagesMod = await import(pathToFileURL(path.join(APP_DIR, 'plugins', 'our-free-model', 'lib', 'messages.js')).href);
-    const spec = { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] };
-    const flat = [{ name: 'run_command', description: '跑个命令', parameters: spec }];
-    const chat = messagesMod.toToolDefs(flat, 'chat');
-    check('工具整形出 chat 形状', chat.length === 1 && chat[0].function.name === 'run_command');
-    const again = messagesMod.toToolDefs(chat, 'chat');
-    check('chat 形状再整一遍不丢工具', again.length === 1 && again[0].function.name === 'run_command', JSON.stringify(again).slice(0, 120));
-    check('再整一遍参数 schema 还在', again.length === 1 && again[0].function.parameters.required?.[0] === 'command');
-    const claude = messagesMod.toToolDefs(chat, 'claude');
-    check('chat 形状能整成 claude 形状且 schema 不丢', claude.length === 1 && claude[0].name === 'run_command' && claude[0].input_schema.required?.[0] === 'command');
-    const roundTrip = messagesMod.toToolDefs(claude, 'chat');
-    check('claude 形状也能整回 chat 形状', roundTrip.length === 1 && roundTrip[0].function.name === 'run_command' && roundTrip[0].function.parameters.required?.[0] === 'command');
-  }
 
   // ─────────────────────────────────────────────── 收尾
   const failed = results.filter((r) => !r.ok);

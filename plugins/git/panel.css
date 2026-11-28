@@ -1,0 +1,187 @@
+/* ============================================================================
+   Git 面板
+   读的是插件写下的 `.ensoul/state/git.json`。
+
+   分两栏的用意：**该上传**和**该忽略**是这个面板存在的理由（哪几个新文件要进仓库、
+   哪几个是临时产物），它们排在最上面、各带一个色条；已暂存 / 工作区改动是常见的
+   git status，退到后面当背景。安静为主，别让一块面板上五颜六色。
+
+   内容会长 —— 这里不自己管滚动条，交给宿主那一层 `.panel-scroll`（核心的自适应层
+   看见"滚得动"的层就当弹性内容，一根手指都不碰，见 src/renderer/panel/FitBox.tsx）。
+   所以尺寸按自然尺寸写，别乘倍率。
+   ========================================================================== */
+
+.git-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 20px;
+}
+
+/* ---------------------------------------------------------------- 头一行 */
+
+.git-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.git-branch {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 领先 / 落后上游：数字小、单独成块，扫一眼就知道要不要推 */
+.git-track {
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--line-soft);
+}
+
+.git-when {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.git-clean {
+  font-size: 13px;
+  color: var(--ok);
+}
+
+/* ---------------------------------------------------------------- 每一段 */
+
+.git-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.git-sec h4 {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dim);
+}
+
+.git-sec h4 b {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+/* 说明文字（"没被 .gitignore 盖住"这种）：跟标题同排，但要退到背景里 */
+.git-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--faint);
+}
+
+/* 两栏各自的色条：该上传 = 绿（要提交），该忽略 = 黄（别提交） */
+.git-sec.is-add,
+.git-sec.is-ignore {
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+}
+
+.git-sec.is-add {
+  border-left-color: var(--ok);
+}
+
+.git-sec.is-ignore {
+  border-left-color: var(--warn);
+}
+
+.git-sec ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.git-sec li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dim);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.git-sec li:last-child {
+  border-bottom: none;
+}
+
+/* 单字状态（改 / 增 / 删）：定宽，路径才排得齐 */
+.git-mark {
+  flex: none;
+  width: 1.1em;
+  text-align: center;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+/* 路径放得下就不折行 —— 一个文件名断成两截比看不见还难认 */
+.git-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+}
+
+/* 为什么算临时（规则名 + 盖住没有）：挂在行尾，长就省略 */
+.git-why {
+  margin-left: auto;
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+/* ---------------------------------------------------------------- 那个按钮 */
+
+.git-act {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.git-btn {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel, transparent);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.git-btn:hover {
+  border-color: var(--line-hi);
+  background: var(--line-soft);
+}
+
+.git-more,
+.git-foot {
+  font-size: 11px;
+  color: var(--faint);
+}

@@ -1,0 +1,49 @@
+/* side-head.css —— 面板顶那一行里的三个入口（浏览器 / 文件树 / 刚打开的文件）
+   组件在 src/renderer/panel/SideDock.tsx 的 SideDockHead。
+
+   ==从右边缘竖轨搬过来的==。旧竖轨的问题有两条，都记在这儿免得有人搬回去：
+   1. 它占一整列高（22px，后来 36px），把会话区永久压窄 —— 而它绝大多数时候
+      什么都没显示（只是一个"能点开抽屉"的把手）。
+   2. 抽屉一收，那三个图标跟着消失，于是"收起之后没法再打开"。
+   现在它们是头栏里的一排小按钮：头栏永远在、入口永远在，也不吃正文的宽度。 */
+
+.pane-head-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  /* 跟右边那几块（git 状态 / 缩放）之间留一道呼吸缝 */
+  margin-right: 6px;
+  flex: none;
+}
+
+.pane-head-btn {
+  width: 26px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  transition: color var(--ease), background var(--ease);
+}
+
+.pane-head-btn:hover:not(:disabled) {
+  background: var(--tint-c);
+  color: var(--text);
+}
+
+/* 开着的那一页亮起来 —— 一眼能看出"右边现在是什么" */
+.pane-head-btn.is-on {
+  color: var(--accent-fg);
+  background: var(--accent-soft);
+}
+
+/* 没有文件可看时那个图标只是灰掉，**不消失**：多一个少一个会让整行抖 */
+.pane-head-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}

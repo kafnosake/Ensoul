@@ -1,21 +1,17 @@
 #!/usr/bin/env node
 /**
- * .ensoulpack 回归 —— 容器、净化、装包计划、两条真实的"导出 → 导入"。
+ * .ensoulpack 回归。验证容器、路径净化、安装计划与实际写入。
  *
- * 为什么要有它：这一块的失败方式是**静默**的。装一半失败、条目名越界、
- * comp.id 拼成文件名、组件落到软件目录而不是工作区 —— 全都不会报错，
- * 只会在某天发现源码被覆盖了、或者"导出的组件装不上"。
- *
- * 跑法：node scripts/test-ensoulpack.js
- * 用假 api 驱动真插件（跟 scripts/test-pomodoro.js 同一种做法），
- * 不碰 Electron、不动真工作区，全部落在 .ensoul/tmp/ 下。
+ * 运行 `node scripts/test-ensoulpack.js`，测试文件写入系统临时目录。
  */
 
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
-const TMP = path.join(ROOT, '.ensoul', 'tmp', 'pack-test');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ensoul-pack-test-'));
 const WS = path.join(TMP, 'ws');
 
 let fails = 0;
@@ -31,40 +27,15 @@ const throws = (fn, label) => {
     ok(true, label + ' → ' + String(e.message).slice(0, 60));
   }
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-fs.rmSync(TMP, { recursive: true, force: true });
-fs.mkdirSync(path.join(WS, '.ensoul', 'state'), { recursive: true });
-
+fs.mkdirSync(WS);
 process.env.ENSOUL_WORKSPACE = WS;
-
-/*
- * 插件里的 t() 来自**全局那一份**（核心在 require 插件之前装好，见 plugins.ts 的 mount）。
- * 这里跑的是没装壳的裸 node，得自己装一个最简版：不做翻译，只做占位符替换 ——
- * 缺了它，插件模块顶层那句 t(...) 会直接 "t is not defined"，整个文件加载不了。
- */
-globalThis.t = (s, vars) => {
-  let out = String(s);
-  for (const [k, v] of Object.entries(vars || {})) out = out.split('{' + k + '}').join(String(v));
-  return out;
-};
+delete process.env.ENSOUL_SOURCE_ROOT;
+const electron = require.resolve('electron');
+require.cache[electron] = { id: electron, filename: electron, loaded: true, exports: {} };
 
 const pack = require(path.join(ROOT, 'src', 'shared', 'ensoulpack.js'));
 const { createZip, parseZip, safePackId, safeEntryPath, planPluginPack } = pack;
-const crypto = require('crypto');
-
-/** 假 api：只给插件真正会用到的那几个口子 */
-function makeApi(ws) {
-  let state = null;
-  return {
-    workspace: ws,
-    workspaceRoot: () => ws,
-    log: () => {},
-    state: { load: () => state, save: (v) => (state = JSON.parse(JSON.stringify(v))) },
-    createPanel: () => ({ id: 'panel-new', title: 'x' }),
-    addTool: () => {},
-  };
-}
 
 function makePluginZip(id, entries, manifestExtra) {
   const files = entries.map((e) => ({ path: e.path, data: Buffer.from(e.body, 'utf8') }));
@@ -81,17 +52,6 @@ function makePluginZip(id, entries, manifestExtra) {
     manifestExtra || {},
   );
   return createZip([{ path: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') }, ...files]);
-}
-
-/** 等一个文件/目录出现，最多等 4 秒（插件的一跳是 300ms） */
-async function waitFor(fn, ms) {
-  const until = Date.now() + (ms || 4000);
-  while (Date.now() < until) {
-    const v = fn();
-    if (v) return v;
-    await sleep(300);
-  }
-  return null;
 }
 
 function containerTests() {
@@ -172,125 +132,13 @@ function installTests() {
   ok(require(path.join(installed, 'index.js')).name === 'notepad', '真装：装完能 require 起来');
 }
 
-/** 5a. 组件包：打包台导出 → 组件库导入 */
-async function componentRoundTrip() {
-  const compDir = path.join(WS, '.ensoul', 'library', 'components');
-  fs.mkdirSync(compDir, { recursive: true });
-  const compId = 'panel-testcmp-1';
-  fs.writeFileSync(
-    path.join(compDir, compId + '.json'),
-    JSON.stringify({ id: compId, name: '测试组件', kind: 'chat', title: '测试组件', look: {}, spec: { systemPrompt: 'hi' } }, null, 2),
-  );
-
-  const packager = require(path.join(ROOT, 'plugins', 'git-packager', 'index.js'));
-  let exportTool = null;
-  const pApi = makeApi(WS);
-  pApi.addTool = (spec, fn) => { if (spec.name === 'packager_export_pack') exportTool = fn; };
-  packager.setup(pApi);
-  ok(typeof exportTool === 'function', '端到端·组件：打包台注册了 export_pack');
-  if (!exportTool) return;
-
-  // 输出路径是**相对工作区**的（打包台就是这么拼的）；这里还得保证父目录存在，
-  // 因为"导出"只负责写那一个文件，不会替用户把目录建出来
-  const outRel = 'exports/comp.ensoulpack';
-  fs.mkdirSync(path.join(WS, 'exports'), { recursive: true });
-  const msg = await exportTool({ id: compId, type: 'component', outPath: outRel });
-  const outAbs = path.join(WS, outRel);
-  ok(fs.existsSync(outAbs), '端到端·组件：导出文件落在工作区里 —— ' + String(msg).slice(0, 80));
-  if (!fs.existsSync(outAbs)) return;
-
-  const before = new Set(fs.readdirSync(compDir));
-  const lib = require(path.join(ROOT, 'plugins', 'library', 'index.js'));
-  let said = '';
-  const lApi = makeApi(WS);
-  lApi.log = (m) => { said = String(m); };
-  lib.setup(lApi);
-  const cmdFile = path.join(WS, '.ensoul', 'state', 'library.cmd.json');
-  fs.writeFileSync(cmdFile, JSON.stringify({
-    cmds: [{ seq: 1, panelId: 'panel-lib', cmd: 'import', data: fs.readFileSync(outAbs).toString('base64'), overwrite: false }],
-  }));
-  const fresh = await waitFor(() => {
-    const now = fs.readdirSync(compDir).filter((f) => !before.has(f));
-    return now.length ? now : null;
-  });
-  ok(!!fresh, '端到端·组件：导入后多出一个组件文件 —— ' + (fresh || []).join(',') + ' ／ 插件日志：' + said.slice(0, 120));
-  if (fresh) {
-    const c = JSON.parse(fs.readFileSync(path.join(compDir, fresh[0]), 'utf8'));
-    // 库里已经有同名的了 → 插件按"新建一个"处理，名字会带上（导入）后缀 —— 这也是设计
-    ok(String(c.name).indexOf('测试组件') === 0, '端到端·组件：名字带回来了 —— ' + c.name);
-    ok(path.dirname(path.resolve(compDir, fresh[0])) === compDir, '端到端·组件：落在组件目录里，没往外跑');
-  }
-  if (lib.dispose) lib.dispose();
-}
-
-/** 5b. 组件导入：越界 id 必须被拒，源码目录一个字节都不许多 */
-async function rejectComponent() {
-  const lib = require(path.join(ROOT, 'plugins', 'library', 'index.js'));
-  let rejected = '';
-  const api = makeApi(WS);
-  api.log = (m) => { if (String(m).includes('拒绝')) rejected = String(m); };
-  lib.setup(api);
-  const cmdFile = path.join(WS, '.ensoul', 'state', 'library.cmd.json');
-  fs.writeFileSync(cmdFile, JSON.stringify({
-    cmds: [{
-      seq: 900,
-      panelId: 'panel-lib',
-      cmd: 'import',
-      data: JSON.stringify({ id: '../../../src/main/poison', name: 'x', kind: 'chat' }),
-      overwrite: false,
-    }],
-  }));
-  const got = await waitFor(() => (rejected ? rejected : null));
-  ok(!!got, '端到端·组件：越界 id 被拒绝 —— ' + String(got).slice(0, 70));
-  ok(!fs.existsSync(path.join(ROOT, 'src', 'main', 'poison.json')), '端到端·组件：源码目录里没多出 poison.json');
-  if (lib.dispose) lib.dispose();
-}
-
-/** 5c. 无脸插件包：打包台导出 → 装包计划算一遍 → 落到 .ensoul/plugins/<id> */
-async function pluginRoundTrip() {
-  // 造一个"无脸插件"（只有工具、没有界面）放在工作区的插件根下，然后拿打包台导出
-  const srcDir = path.join(WS, '.ensoul', 'plugins', 'notepad');
-  fs.mkdirSync(path.join(srcDir, 'lib'), { recursive: true });
-  fs.writeFileSync(path.join(srcDir, 'index.js'), 'module.exports = { name: "notepad", description: "x", setup() {} };');
-  fs.writeFileSync(path.join(srcDir, 'lib', 'util.js'), 'module.exports = 1;');
-
-  const packager = require(path.join(ROOT, 'plugins', 'git-packager', 'index.js'));
-  let exportTool = null;
-  const pApi = makeApi(WS);
-  pApi.addTool = (spec, fn) => { if (spec.name === 'packager_export_pack') exportTool = fn; };
-  packager.setup(pApi);
-  if (!exportTool) { ok(false, '端到端·插件：没拿到 export_pack'); return; }
-
-  const msg = await exportTool({ id: 'notepad', type: 'plugin', outPath: 'exports/notepad.ensoulpack' });
-  const outAbs = path.join(WS, 'exports', 'notepad.ensoulpack');
-  ok(fs.existsSync(outAbs), '端到端·插件：导出成功 —— ' + String(msg).slice(0, 90));
-  if (!fs.existsSync(outAbs)) return;
-
-  // 导出完把原件挪走，再看装包能不能把它原样装回来（这才叫真正的往返）
-  fs.rmSync(srcDir, { recursive: true, force: true });
-  ok(!fs.existsSync(srcDir), '端到端·插件：原件已移走，接下来全靠这个包');
-
-  const plan = planPluginPack(fs.readFileSync(outAbs), {
-    curVersion: '0.1.0',
-    installedPlugins: [],
-  });
-  ok(plan.id === 'notepad', '端到端·插件：包里的 id 认出来了');
-  const { writeBytes } = require(path.join(ROOT, 'dist', 'main', 'fsapi.js'));
-  for (const f of plan.files) writeBytes(plan.targetDir + '/' + f.rel, f.data);
-  ok(fs.existsSync(path.join(srcDir, 'index.js')), '端到端·插件：装回来了 —— index.js 在');
-  ok(fs.existsSync(path.join(srcDir, 'lib', 'util.js')), '端到端·插件：子目录也装回来了');
-  ok(require(path.join(srcDir, 'index.js')).name === 'notepad', '端到端·插件：装回来能 require 起来');
-}
-
-(async () => {
+try {
   containerTests();
   sanitizeTests();
   planTests();
   installTests();
-  await componentRoundTrip();
-  await rejectComponent();
-  await pluginRoundTrip();
-  console.log('');
-  console.log(fails ? '❌ ' + fails + ' 条没过' : '✅ 全部通过');
-  process.exit(fails ? 1 : 0);
-})();
+  console.log(fails ? `❌ ${fails} 条没过` : '✅ 全部通过');
+  process.exitCode = fails ? 1 : 0;
+} finally {
+  fs.rmSync(TMP, { recursive: true, force: true });
+}

@@ -18,8 +18,7 @@ import { t } from '../shared/i18n';
  * ── 这个文件为什么一行 electron 都不 import ──────────────────────────────
  *
  * 因为它要能被**纯 node** 加载。只要这里出现 `import ... from 'electron'`，
- * 整条链（host ← rpc ← server ← boot）在裸 node 里就加载不起来 —— 那正是
- * "后端脱离 Electron"这件事唯一的卡点。
+ * 核心的本地逻辑也就无法在普通 Node.js 测试里加载。
  */
 
 /** 一扇窗 —— 只暴露业务真正用到的那几个动作，不把整个 BrowserWindow 漏出去 */
@@ -63,13 +62,13 @@ export interface SaveOptions {
 
 /**
  * 宿主能力。**每一条都可能返回"没有"** —— 这不是异常，是常态：
- * 在浏览器或裸 node 里本来就没有窗口可控制、没有系统对话框可弹。
+ * 无窗口的测试宿主里没有窗口可控制、没有系统对话框可弹。
  * 所以调用方一律按"拿不到就放弃"处理，不要抛错。
  */
 export interface Host {
-  /** 此刻有焦点的窗口；没有就 null（远程调用、无窗口进程都是 null） */
+  /** 此刻有焦点的窗口；没有就 null */
   focusedWindow(): HostWindow | null;
-  /** 消息是哪扇窗发来的；远程调用时 null —— 于是"控制窗口"这类能力自然失效 */
+  /** 消息是哪扇窗发来的；没有窗口来源时返回 null */
   windowFromEvent(event: unknown): HostWindow | null;
   /** 现在开着几扇窗 */
   allWindows(): HostWindow[];
@@ -78,11 +77,55 @@ export interface Host {
   /** 弹"另存为" */
   pickSaveFile(opts: SaveOptions): Promise<SaveResult>;
   /** 弹"打开" —— 可多选 */
-  pickOpenFile(opts: OpenOptions): Promise<OpenResult>;
+  pickOpenFile(opts: OpenOptions, event?: unknown): Promise<OpenResult>;
   /** 用系统默认程序打开一个文件 / 目录，返回空串表示成功、否则是错误说明 */
   openPath(p: string): Promise<string>;
   /** 在资源管理器 / 访达里高亮这个文件 */
   revealInFolder(p: string): void;
+  /**
+   * 系统那个「打开方式」对话框（挑一个程序来开）。
+   *
+   * 只 Windows 有这个东西（shell32 的 OpenAs_RunDLL）；别的系统老老实实回一句
+   * "这系统没有"，别拿别的动作凑数 —— 界面会照原样把那句话当错误说明显示。
+   */
+  openWith(p: string): Promise<string>;
+  /** 把一张图塞进系统剪贴板（渲染层读不到剪贴板里的图，只有主进程能写） */
+  copyImageToClipboard(p: string): Promise<string>;
+  /**
+   * 把一张图压成"塞得进请求体"的小图，返回新文件路径；压不了就 null。
+   *
+   * 为什么要宿主来干这件事：图像解码要么靠 Electron 的 nativeImage，要么靠
+   * sharp —— 两样都不是纯业务代码该认的东西。业务那边（chat-core）只问
+   * "能不能给我一张小的"，谁压的它不关心；没有窗口的进程里 sharp 顶上，
+   * 两个都没有就返回 null，由调用方按"看不到"处理。
+   */
+  shrinkImage(file: string, edge: number): Promise<string | null>;
+}
+
+/**
+ * 不用 Electron 的压图实现。sharp 是可选的运行依赖。
+ *
+ * 只在**真要压**的那一刻才 require，所以纯 Node 加载 host.ts 时一行都不用碰它；
+ * 没装就是 null，不抛错（"看不到这张图"是常态，不是事故）。
+ */
+export async function shrinkWithSharp(file: string, edge: number): Promise<string | null> {
+  let sharp: any;
+  try {
+    // 故意用 require：ESM 的静态 import 会把"没装 sharp"变成加载期就炸
+    sharp = require('sharp');
+  } catch {
+    return null;
+  }
+  const out = String(file).replace(/\.[a-z0-9]+$/i, '') + '-see.jpg';
+  try {
+    await sharp(file)
+      .resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 78, mozjpeg: true })
+      .toFile(out);
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -101,6 +144,10 @@ const headlessHost: Host = {
   pickOpenFile: async () => ({ canceled: true, filePaths: [] }),
   openPath: async () => t('当前没有窗口，打不开文件'),
   revealInFolder: () => {},
+  openWith: async () => t('当前没有窗口，打不开「打开方式」'),
+  copyImageToClipboard: async () => t('当前没有窗口，写不了剪贴板'),
+  // 没有窗口也能压图（sharp 不走 Electron）；两个都没有就老实说压不了
+  shrinkImage: (file, edge) => shrinkWithSharp(file, edge),
 };
 
 let current: Host = headlessHost;

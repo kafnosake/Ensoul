@@ -3,7 +3,12 @@ import type { PointerEvent, MouseEvent } from 'react';
 
 const HOLD_MS = 900;
 const MOVE_TOLERANCE = 8;
-const INTERACTIVE = 'button, input, textarea, select, a, [role="button"], [contenteditable]:not([contenteditable="false"]), [data-no-float-unlock]';
+/**
+ * 「这是内容自己的控件，别拿它当空白处」的那一串 —— 长按解锁、长按出菜单都按它让路。
+ * 导出是为了**别处不要再抄一份**：抄一份之后两处对"什么算可交互"的判断迟早分叉。
+ */
+export const FLOAT_INTERACTIVE = 'button, input, textarea, select, a, [role="button"], [contenteditable]:not([contenteditable="false"]), [data-no-float-unlock]';
+const INTERACTIVE = FLOAT_INTERACTIVE;
 
 interface Hold {
   pointerId: number;

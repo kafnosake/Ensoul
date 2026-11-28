@@ -1,0 +1,4 @@
+{
+  "工作区经验文件": "Workspace experience file",
+  "可选的工作区相对 Markdown 路径。留空时仅召回员工经验。": "Optional workspace-relative Markdown path. Leave blank to recall employee experience only."
+}

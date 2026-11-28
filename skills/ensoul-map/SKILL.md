@@ -14,10 +14,11 @@ whenToUse: 要改这个软件本身（提示词、面板、插件、工具）时
 | 面板此刻的事实（标题/种类/位置/外观/规格） | `chat-core.ts` 的 `buildPanelSnapshot()`，由 `index.ts` 拼在**本轮用户消息最前面**。不进系统提示 —— 面板一改就会打掉缓存前缀 |
 | 提示里「有哪些面板类型」 | 运行时生成：内置取 `src/shared/types.ts` 的 `BUILTIN_KINDS`，插件取各自 `panel` 声明，拼接点在 `src/main/index.ts` |
 | 模型能用的工具清单 | `src/main/agent.ts` 的 `toolsFor()`。它随每轮请求的 `tools` 字段发出去，**提示里不复述** |
+| **「什么活该动谁」的路由表**（模型总想不起来用哪个插件工具/分身/派单，就靠这张） | `src/main/tool-router.ts` 的 `buildToolRouter(tools)`：**按这块面板实际拿得到的工具**现生成（`need` 里点名的工具不全在场，那一行就不出现），拼进 `buildTurnReferences` 那一段（refs，**变了才追加**），**不进系统提示**。要加一类活就往 `ROUTES` 里塞一条 `{ need, text }` |
 | 内置面板类型 | `src/shared/types.ts` 的 `BUILTIN_KINDS`；渲染注册表 `src/renderer/panel/registry.tsx` |
 | 插件自带的面板类型 | `plugins/<名>/index.js` 里的 `panel: { kind, label, hint }` |
 | 技能 | `src/main/skills.ts`。提示里只有「名字 + 一句话」，正文用 `use_skill` 按需取 |
-| 技能目录优先级 | `<工作区>/.ensoul/skills` → `.dsh/skills` → `.agents/skills` → 用户级同名目录 → 软件自带 `skills/`。重名时**先出现者赢** |
+| 技能目录优先级 | `<工作区>/.ensoul/skills` → 显式登记的插件技能 → Ensoul 用户技能目录 → 软件自带 `skills/`。重名时**先出现者赢** |
 | 插件 | `plugins/<名>/index.js`；状态写 `.ensoul/state/<名>.json` |
 | 面板**私有**的临时产物 | `<工作区>/.ensoul/panels/<面板 id>/`。路径由 `src/main/fsapi.ts` 的 `panelSpaceDir()` 拼、`dropPanelSpace()` 收。核心的 spill（单次输出 >2 万字就落盘）落在这儿 —— 放平铺目录里，任何面板 `list_dir` 一下就能读到别人跑过什么命令。只在「真删」（收纳区删条目 `/` 彻底忘掉最近关闭）时回收；关面板不是删，一个字都不动 |
 | 嵌入（悬浮）面板的位置与缩放 | 位置**按比例**存：`src/shared/types.ts` 的 `PanelFloat.rx/ry` + `floatRatio()`；折成像素、夹进母体在 `src/renderer/panel/FloatPanel.tsx`。缩放由 `src/renderer/panel/FitBox.tsx` **自动**做：滚不动的整块缩放装进容器、滚得动的自己滚（例外 `data-fit="off"`），**面板不用声明任何东西**（规则见技能 `make-plugin` 第四节） |

@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 
 /** 会改动文件内容的两个工具。文件名对不上就是漏防，名字写错就是白防 —— 以核心的工具表为准 */
-const WRITE_TOOLS = new Set(['edit', 'write_file']);
+const WRITE_TOOLS = new Set(['edit', 'write_file', 'restore_backup']);
 
 module.exports = {
   name: 'read-guard',
